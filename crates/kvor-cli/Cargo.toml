@@ -1,0 +1,18 @@
+[package]
+name = "kvor-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kvor"
+path = "src/main.rs"
+
+[dependencies]
+kvor-json = { path = "../kvor-json" }
+kvor-core = { path = "../kvor-core" }
+
+[lints]
+workspace = true

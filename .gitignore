@@ -1,0 +1,22 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+
+# Secrets, environment files & certificates
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pem
+*.key
+*.pfx
+*.p12
+
+# IaC state & variable files
+*.tfvars
+*.tfvars.json
+*.tfstate*
+
