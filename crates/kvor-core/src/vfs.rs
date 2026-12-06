@@ -1,5 +1,6 @@
 use crate::check::{CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, Target, collect_targets, norm_diag, probe_workspace_languages, read_utf8, route_extension, run_group};
 use crate::path::{AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, file_uri_to_path_with_roots, path_to_file_uri, prep_candidate, validate_raw_path_with_roots};
+use crate::telemetry::{StatsStore, TelemetryRecorder, WorkspaceId, bind_trace, cur_trace, estimate_tokens_bytes, trace_base, trace_hit, trace_route, trace_ws};
 use crate::toolchain::{ToolId, resolve_tool};
 use kvor_lsp::{BatchDoc, ByteSpan, CircuitBreaker, DocVersion, LspError, LspLocation, LspPosition, LspServerHandle, LspSpawnConfig, LspTextEdit, OneBasedLine, PositionEncoding, RawLspDiagnostic, SymbolAnchor, TextBuffer, norm_uri};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -114,6 +115,7 @@ pub struct WorkspaceSession {
   allowed: AllowedRoots, active_ws: Mutex<PathBuf>, servers: Mutex<HashMap<(PathBuf, ToolId), Arc<LspServerHandle>>>,
   breakers: Mutex<HashMap<ToolId, Arc<Mutex<CircuitBreaker>>>>, spawner: Option<Arc<CustomSpawner>>,
   leases: Mutex<HashMap<String, LeaseSlot>>, overlay: Mutex<OverlayInner>, overlay_cap: usize,
+  telemetry: TelemetryRecorder,
 }
 
 pub(crate) struct UriLeaseGuard(LeaseSlot);
@@ -165,7 +167,7 @@ impl WorkspaceSession {
   /// Returns [`KvorError`] if `initial_ws` is outside `allowed` or not a directory.
   pub fn new(allowed: AllowedRoots, initial_ws: &Path) -> Result<Self, KvorError> {
     let ws = allowed.validate_workspace_dir(initial_ws)?;
-    Ok(Self { allowed, active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()), spawner: None, leases: Mutex::new(HashMap::new()), overlay: Mutex::new(OverlayInner::default()), overlay_cap: MAX_OVERLAY_BYTES })
+    Ok(Self { allowed, active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()), spawner: None, leases: Mutex::new(HashMap::new()), overlay: Mutex::new(OverlayInner::default()), overlay_cap: MAX_OVERLAY_BYTES, telemetry: TelemetryRecorder::new(StatsStore::from_env().ok()) })
   }
 
   /// # Errors
@@ -174,9 +176,12 @@ impl WorkspaceSession {
     let mut s = Self::new(allowed, initial_ws)?; s.spawner = Some(spawner); s.overlay_cap = cap; Ok(s)
   }
 
+  #[must_use] pub fn with_stats_store(mut self, store: StatsStore) -> Self { self.telemetry = TelemetryRecorder::new(Some(store)); self }
   #[must_use] pub fn allowed_roots(&self) -> &AllowedRoots { &self.allowed }
   #[must_use] pub fn active_workspace(&self) -> PathBuf { lk(&self.active_ws).clone() }
+  #[must_use] pub fn active_workspace_id(&self) -> WorkspaceId { WorkspaceId::from_canonical_dir(&self.active_workspace()) }
   #[must_use] pub fn unleased_overlay_bytes(&self) -> usize { lk(&self.overlay).unleased_bytes }
+  #[must_use] pub fn telemetry(&self) -> &TelemetryRecorder { &self.telemetry }
   pub(crate) fn res_file(&self, ws: &Path, c: &Path) -> Result<ValidatedWorkspacePath, KvorError> { Ok(ValidatedWorkspacePath::resolve_under_canonical_workspace(&self.allowed, ws, c)?) }
 
   /// # Errors
@@ -186,6 +191,7 @@ impl WorkspaceSession {
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
     let next = self.allowed.validate_workspace_dir(&target)?;
+    trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.active_ws), next.clone());
     if prev != next {
       let old: Vec<_> = { let mut s = lk(&self.servers); let ks: Vec<_> = s.keys().filter(|(w, _)| *w == prev).cloned().collect(); ks.into_iter().filter_map(|k| s.remove(&k)).collect() };
@@ -210,17 +216,21 @@ impl WorkspaceSession {
       if !fs::symlink_metadata(prep_candidate(&self.allowed, &ws, raw)?).is_ok_and(|m| m.is_dir()) {
         let vp = self.res_file(&ws, raw)?;
         let (tool, lang, ver, buf, h) = self.ensure_fresh(&ws, &vp)?;
+        trace_base(estimate_tokens_bytes(buf.as_str().as_bytes()));
         let _pin = OverlayPinGuard { sess: self, ws: &ws, uris: vec![vp.file_uri().to_owned()] };
         let (caps, rd) = h.diagnostics_for_open(vp.file_uri(), lang, ver, &buf)?;
         return Ok((mk_rep(&ws, 1, map_diags(&vp, tool, &buf, caps.position_encoding, rd)), false));
       }
     }
     let targets = collect_targets(&self.allowed, &ws, &path.filter(|_| !root).map(|p| vec![p.to_path_buf()]).unwrap_or_default())?;
-    let mut by_tool: BTreeMap<ToolId, Vec<Target>> = BTreeMap::new();
-    for t in &targets { by_tool.entry(t.tool).or_default().push(t.clone()); }
+    let (mut by_tool, mut lset) = (BTreeMap::<ToolId, Vec<Target>>::new(), BTreeSet::<&'static str>::new());
+    for t in &targets { by_tool.entry(t.tool).or_default().push(t.clone()); lset.insert(t.lang); }
+    trace_route(match by_tool.len() { 0 => "-", 1 => by_tool.keys().next().map_or("-", |x| x.bin_name()), _ => "multi" }, match lset.len() { 0 => "-", 1 => lset.iter().next().copied().unwrap_or("-"), _ => "multi" }, true);
+    let tr = cur_trace();
     let results: Vec<Result<Vec<NormalizedDiagnostic>, KvorError>> = thread::scope(|s| {
-      let ws_ref = &ws;
+      let (ws_ref, tr_ref) = (&ws, &tr);
       let hs: Vec<_> = by_tool.into_iter().map(|(tool, grp)| s.spawn(move || -> Result<Vec<NormalizedDiagnostic>, KvorError> {
+        let _tg = bind_trace(tr_ref.clone());
         let h = self.lsp(ws_ref, tool, grp.first().map_or("", |t| t.ext.as_str()))?;
         let (mut warm_tgs, mut cold, mut out) = (Vec::new(), Vec::new(), Vec::new());
         for t in &grp {
@@ -271,11 +281,13 @@ impl WorkspaceSession {
     });
     let (hover, def_locs, ref_locs) = (hv?, df?, rf?);
     let (mut uri_cache, mut buf_cache) = (HashMap::new(), HashMap::new());
+    buf_cache.insert(vp.file_uri().to_owned(), Some(buf.clone()));
     let definitions = self.materialize_locs(&self.dedup_raw_locs(&ws, &def_locs, Some(16), &mut uri_cache), enc, &mut buf_cache);
     let dedup_refs = self.dedup_raw_locs(&ws, &ref_locs, None, &mut uri_cache);
     let total = dedup_refs.len();
     let end = off.saturating_add(max_refs.clamp(1, 50)).min(total);
     let page = self.materialize_locs(if off < total { &dedup_refs[off..end] } else { &[] }, enc, &mut buf_cache);
+    trace_base(buf_cache.values().flatten().fold(0_u64, |a, b| a.saturating_add(estimate_tokens_bytes(b.as_str().as_bytes()))));
     let (mut prod, mut test) = (Vec::new(), Vec::new());
     for l in page { if is_test_path(&l.file) { test.push(l); } else { prod.push(l); } }
     Ok(InspectSymbolReport { file: vp.rel_slash().to_owned(), matched_line: anc.matched_line.get(), hover, definitions, prod_references: prod, test_references: test, total_references: total, next_cursor: (end < total).then(|| end.to_string()) })
@@ -292,6 +304,7 @@ impl WorkspaceSession {
     let ws = self.active_workspace();
     let (vp, exists) = ValidatedWorkspacePath::resolve_allow_missing(&self.allowed, &ws, file)?;
     let Some((tool, lang, ext)) = route_extension(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
+    trace_route(tool.bin_name(), lang, false);
     if let Some(s) = fc {
       if s.len() as u64 > MAX_FILE_BYTES { return Err(KvorError::EditConflict("exceeds 10 MiB".into())); }
       if s.as_bytes().contains(&0) { return Err(KvorError::BinaryOrInvalidUtf8(vp.canonical().to_path_buf())); }
@@ -305,10 +318,8 @@ impl WorkspaceSession {
     };
     let (patched, preloaded) = if exists {
       let stamp = stat_stamp(vp.canonical())?;
-      let dt = match lk(&self.overlay).peek_fresh(vp.file_uri(), stamp) {
-        Some(b) => b,
-        None => TextBuffer::from_string(read_utf8(vp.canonical())?),
-      };
+      let dt = if let Some(b) = lk(&self.overlay).peek_fresh(vp.file_uri(), stamp) { trace_hit(true); b }
+      else { let r = read_utf8(vp.canonical())?; trace_hit(false); TextBuffer::from_string(r) };
       let p = if let Some(s) = fc {
         if !dt.as_str().is_empty() && dt.as_str().lines().count() > MAX_FULL_CONTENT_LINES {
           return Err(KvorError::EditConflict(format!("file > {MAX_FULL_CONTENT_LINES} lines; pass `edits`")));
@@ -321,6 +332,7 @@ impl WorkspaceSession {
     } else {
       (fc.unwrap_or("").to_owned(), None)
     };
+    let base_tok = preloaded.as_ref().map_or(0, |(_, b)| estimate_tokens_bytes(b.as_str().as_bytes()));
 
     let (base_opt, base_d, sv, armed_rb, h) = if let Some(pre) = preloaded {
       let (_, _, bv, dt, h) = self.ensure_fresh_opt(&ws, &vp, Some(pre))?;
@@ -355,10 +367,11 @@ impl WorkspaceSession {
         if was_pinned { ov.unpin(&lease.uri, None); }
       });
     }
+    if fc.is_none() { trace_base(base_tok.saturating_mul(if committed { 2 } else { 1 })); }
     Ok(ValidateEditReport { file: vp.rel_slash().to_owned(), clean, committed, introduced_error_count, resolved_count, pre_existing_count, introduced_diagnostics: intro })
   }
 
-  pub fn shutdown(&self) { let v: Vec<_> = lk(&self.servers).drain().map(|(_, h)| h).collect(); drop(v); }
+  pub fn shutdown(&self) { let v: Vec<_> = lk(&self.servers).drain().map(|(_, h)| h).collect(); drop(v); self.telemetry.shutdown(); }
 
   pub(crate) fn lock_uri(&self, uri: &str) -> Result<UriLeaseGuard, KvorError> {
     let slot = { let mut m = lk(&self.leases); if m.len() > 4096 { m.retain(|_, s| Arc::strong_count(s) > 1 || *lk(&s.0)); } Arc::clone(m.entry(uri.to_owned()).or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new())))) };
@@ -391,20 +404,21 @@ impl WorkspaceSession {
 
   pub(crate) fn ensure_fresh_opt(&self, ws: &Path, vp: &ValidatedWorkspacePath, preloaded: Option<(FileStamp, TextBuffer)>) -> Result<(ToolId, &'static str, DocVersion, TextBuffer, Arc<LspServerHandle>), KvorError> {
     let Some((tool, lang, ext)) = route_extension(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
+    trace_route(tool.bin_name(), lang, false);
     let h = self.lsp(ws, tool, &ext)?;
-    let uri = vp.file_uri();
+    let (uri, track) = (vp.file_uri(), preloaded.is_none());
     let stamp = match &preloaded { Some((st, _)) => *st, None => stat_stamp(vp.canonical())? };
     let hit = lk(&self.overlay).touch_hit(uri, stamp);
     if let Some((ver, buf)) = hit {
+      if track { trace_hit(true); }
       if let Err(e) = h.ensure_open(uri, lang, ver, buf.as_str()) {
         self.unpin_uris(ws, &[uri.to_owned()]);
         return Err(e.into());
       }
       return Ok((tool, lang, ver, buf, h));
     }
-    let buf = match preloaded {
-      Some((_, b)) => b,
-      None => TextBuffer::from_string(read_utf8(vp.canonical())?),
+    let buf = if let Some((_, b)) = preloaded { b } else {
+      let raw = read_utf8(vp.canonical())?; trace_hit(false); TextBuffer::from_string(raw)
     };
     let ver = lk(&self.overlay).next_ver(uri);
     h.sync_document(uri, lang, ver, buf.as_str())?;
@@ -448,7 +462,8 @@ impl WorkspaceSession {
     let (mut seen, mut out) = (BTreeSet::new(), Vec::with_capacity(items.len()));
     for (vp, start) in items {
       let b_opt = buf_cache.entry(vp.file_uri().to_owned()).or_insert_with(|| {
-        lk(&self.overlay).get_truth(vp.file_uri()).or_else(|| read_utf8(vp.canonical()).ok().map(TextBuffer::from_string))
+        if let Some(b) = lk(&self.overlay).get_truth(vp.file_uri()) { trace_hit(true); Some(b) }
+        else { read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false)) }
       });
       let (l, c) = b_opt.as_ref().map_or((start.line.saturating_add(1), start.character.saturating_add(1)), |b| {
         let (l, c, _) = b.lsp_to_human_line_col(*start, enc);

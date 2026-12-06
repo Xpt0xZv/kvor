@@ -1,5 +1,5 @@
-use kvor_core::{DiagSeverity, HunkEdit, KvorError, MAX_HUNK_EDITS, NormalizedDiagnostic, SymbolLocation, WorkspaceSession};
-use kvor_json::{JsonValue, obj, to_json_string};
+use kvor_core::{DiagSeverity, HunkEdit, KvorError, MAX_HUNK_EDITS, NormalizedDiagnostic, SymbolLocation, WorkspaceSession, estimate_tokens, trace_base};
+use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -77,6 +77,7 @@ fn get_diags(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> 
   };
   let max_n = match opt_u(a, "max_items")? { None => 25, Some(0) => return Err(InvalidParams("max_items >= 1").into()), Some(n) => usize::try_from(n.min(100)).unwrap_or(100) };
   let (rep, is_dir) = s.get_diagnostics(path.map(Path::new))?;
+  trace_base(estimate_diag_array_tokens(&rep.diagnostics));
   let min_s = sev.unwrap_or(if is_dir { DiagSeverity::Error } else { DiagSeverity::Warning });
   let flt: Vec<_> = rep.diagnostics.into_iter().filter(|d| d.severity <= min_s).map(cap_msg).collect();
   Ok(budget(rep.checked_files, rep.error_count, rep.warning_count, &flt, max_n))
@@ -182,6 +183,17 @@ fn budget(checked: usize, ec: usize, wc: usize, flt: &[NormalizedDiagnostic], ma
   }
 }
 
+fn estimate_diag_array_tokens(diags: &[NormalizedDiagnostic]) -> u64 {
+  let mut total = if diags.is_empty() { 2 } else { 1_u64.saturating_add(diags.len() as u64) };
+  let mut scratch = Vec::with_capacity(256);
+  for d in diags {
+    scratch.clear();
+    write_json(&mut scratch, &d.to_json());
+    total = total.saturating_add(estimate_tokens(&scratch));
+  }
+  total
+}
+
 fn err_json(e: &KvorError) -> JsonValue {
   if let KvorError::SymbolNotFound(SymbolResolveError::SymbolNotFoundOnLine { searched_line, symbol, snippet }) = e {
     return obj([("error", "symbol_not_found".into()), ("message", e.to_string().into()), ("searched_line", (*searched_line).into()), ("symbol", symbol.as_str().into()), ("snippet", snippet.as_str().into())]);
@@ -194,4 +206,36 @@ fn err_json(e: &KvorError) -> JsonValue {
     KvorError::WalkLimitExceeded(_) => "walk_limit_exceeded", KvorError::Io(..) => "io_error",
   };
   obj([("error", c.into()), ("message", e.to_string().into())])
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use kvor_lsp::ByteSpan;
+
+  #[test]
+  fn streaming_diag_token_sum_matches_full_json_array() {
+    let sample = |file: &str, code: Option<&str>, msg: &str| NormalizedDiagnostic {
+      file: file.into(),
+      line: 12,
+      column: 4,
+      end_line: 12,
+      end_column: 19,
+      byte_span: ByteSpan { start: 10, end: 25 },
+      severity: DiagSeverity::Error,
+      source: "tvek".into(),
+      code: code.map(Into::into),
+      message: msg.into(),
+    };
+    let items = [
+      sample("a.json", Some("E001"), "unexpected trailing comma"),
+      sample("dir/b.json", None, "unicode 🦀 diagnostic payload"),
+      sample("c.json", Some("LONG_CODE_IDENTIFIER"), &"word_token ".repeat(40)),
+    ];
+    for len in 0..=items.len() {
+      let slice = &items[..len];
+      let full = to_json_string(&JsonValue::Array(slice.iter().map(NormalizedDiagnostic::to_json).collect()));
+      assert_eq!(estimate_diag_array_tokens(slice), estimate_tokens(full.as_bytes()), "len={len}");
+    }
+  }
 }

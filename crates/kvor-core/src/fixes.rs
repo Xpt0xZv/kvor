@@ -1,4 +1,5 @@
 use crate::check::KvorError;
+use crate::telemetry::{estimate_tokens_bytes, trace_base};
 use crate::vfs::{RollbackMode, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file, map_diags, stat_stamp};
 use kvor_lsp::{LspPosition, LspRange, TextBuffer};
 use std::path::Path;
@@ -42,6 +43,7 @@ impl WorkspaceSession {
     }
     let changed = cur.as_str() != dt.as_str();
     let (dc, raw) = if changed {
+      trace_base(estimate_tokens_bytes(cur.as_str().as_bytes()));
       atomic_write_file(vp.canonical(), cur.as_str().as_bytes())?;
       let st = stat_stamp(vp.canonical())?;
       if dirty { h.sync_document(&lease.uri, lang, ver, cur.as_str())?; }
