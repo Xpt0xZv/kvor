@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HEX_U: &[u8; 16] = b"0123456789ABCDEF";
-const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker"];
+pub(crate) const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2"];
 
 #[derive(Debug)]
 pub enum PathError {
@@ -70,8 +70,22 @@ impl AllowedRoots {
   /// Returns [`PathError`] if `dir` escapes allowed roots or is not a directory.
   pub fn validate_workspace_dir(&self, dir: &Path) -> Result<PathBuf, PathError> {
     validate_raw_path_with_roots(dir, Some(self))?;
-    let c = canon_dir(dir, Some(self))?;
-    self.contains(&c).then_some(c.clone()).ok_or(PathError::OutsideAllowedRoots(c))
+    let abs = if dir.is_absolute() {
+      dir.to_path_buf()
+    } else {
+      std::env::current_dir().map_err(|e| PathError::Io(dir.to_path_buf(), e))?.join(dir)
+    };
+    validate_raw_path_with_roots(&abs, Some(self))?;
+    let canon = match canon_clean(&abs) {
+      Ok(c) => c,
+      Err(_) if !self.roots.iter().any(|r| lex_starts_with(&abs, r)) => return Err(PathError::OutsideAllowedRoots(abs)),
+      Err(e) => return Err(e),
+    };
+    if !self.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
+    if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
+    if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
+    let meta = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
+    meta.is_dir().then_some(canon.clone()).ok_or(PathError::NotADirectory(canon))
   }
 
   #[must_use] pub fn contains(&self, p: &Path) -> bool { self.roots.iter().any(|r| p.starts_with(r)) }
@@ -100,20 +114,47 @@ impl ValidatedWorkspacePath {
   /// # Errors
   /// Returns [`PathError`] if confinement or file-safety invariants fail.
   pub fn resolve_under_canonical_workspace(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<Self, PathError> {
-    validate_raw_path_with_roots(candidate, Some(allowed))?;
-    let joined = if candidate.is_absolute() { candidate.to_path_buf() } else { ws.join(candidate) };
-    validate_raw_path_with_roots(&joined, Some(allowed))?;
-    if is_secret_or_vcs_path(&joined) { return Err(PathError::DeniedSecretPath(joined)); }
-    let canon = canon_clean(&joined)?;
-    if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
-    if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
-    if !canon.starts_with(ws) { return Err(PathError::OutsideWorkspace(canon)); }
-    if !allowed.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
+    let joined = prep_candidate(allowed, ws, candidate)?;
+    let canon = match canon_clean(&joined) {
+      Ok(c) => c,
+      Err(_) if !lex_starts_with(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
+      Err(e) => return Err(e),
+    };
+    check_canon(allowed, ws, &canon)?;
     let m = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
     if !m.is_file() { return Err(PathError::NotARegularFile(canon)); }
     if m.len() > MAX_FILE_BYTES { return Err(PathError::FileTooLarge(canon, m.len())); }
+    Self::from_canon_in_ws(ws, canon)
+  }
 
+  /// # Errors
+  /// Returns [`PathError`] if confinement, symlink ancestor, device-name, or secret invariants fail.
+  pub fn resolve_allow_missing(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<(Self, bool), PathError> {
+    let joined = prep_candidate(allowed, ws, candidate)?;
+    match fs::symlink_metadata(&joined) {
+      Ok(_) => Self::resolve_under_canonical_workspace(allowed, ws, candidate).map(|v| (v, true)),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        if !lex_starts_with(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
+        let lex = lex_norm(&joined).ok_or_else(|| PathError::OutsideWorkspace(joined.clone()))?;
+        let (mut tail, mut cur) = (Vec::new(), lex.as_path());
+        while fs::symlink_metadata(cur).is_err() {
+          tail.push(cur.file_name().ok_or_else(|| PathError::OutsideWorkspace(lex.clone()))?.to_os_string());
+          cur = cur.parent().ok_or_else(|| PathError::OutsideWorkspace(lex.clone()))?;
+        }
+        if tail.is_empty() { return Err(PathError::NotARegularFile(lex)); }
+        let mut canon = canon_dir(cur, Some(allowed))?;
+        if !canon.starts_with(ws) { return Err(PathError::OutsideWorkspace(canon)); }
+        for seg in tail.into_iter().rev() { canon.push(seg); }
+        check_canon(allowed, ws, &canon)?;
+        Ok((Self::from_canon_in_ws(ws, canon)?, false))
+      }
+      Err(e) => Err(PathError::Io(joined, e)),
+    }
+  }
+
+  fn from_canon_in_ws(ws: &Path, canon: PathBuf) -> Result<Self, PathError> {
     let rel = canon.strip_prefix(ws).map_err(|_| PathError::OutsideWorkspace(canon.clone()))?;
+    if rel.as_os_str().is_empty() { return Err(PathError::NotARegularFile(canon)); }
     let mut rs = String::new();
     for c in rel.components() {
       let Component::Normal(seg) = c else { return Err(PathError::InvalidUri(rel.display().to_string())); };
@@ -130,23 +171,44 @@ impl ValidatedWorkspacePath {
   #[must_use] pub fn file_uri(&self) -> &str { &self.file_uri }
 }
 
+pub(crate) fn prep_candidate(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
+  validate_raw_path_with_roots(candidate, Some(allowed))?;
+  if !candidate.is_absolute() { check_rel_escape(candidate)?; }
+  let joined = if candidate.is_absolute() { candidate.to_path_buf() } else { ws.join(candidate) };
+  validate_raw_path_with_roots(&joined, Some(allowed))?;
+  if is_secret_or_vcs_path(&joined) { return Err(PathError::DeniedSecretPath(joined)); }
+  Ok(joined)
+}
+
+fn check_canon(allowed: &AllowedRoots, ws: &Path, canon: &Path) -> Result<(), PathError> {
+  if has_reserved_device_name(canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
+  if is_secret_or_vcs_path(canon) { return Err(PathError::DeniedSecretPath(canon.to_path_buf())); }
+  if !canon.starts_with(ws) { return Err(PathError::OutsideWorkspace(canon.to_path_buf())); }
+  if !allowed.contains(canon) { return Err(PathError::OutsideAllowedRoots(canon.to_path_buf())); }
+  Ok(())
+}
+
 #[must_use]
 pub fn is_secret_or_vcs_path(p: &Path) -> bool {
   for c in p.components() {
     if let Component::Normal(s) = c {
       let ls = s.to_string_lossy();
-      if SECRET_DIRS.iter().any(|d| ls.eq_ignore_ascii_case(d)) { return true; }
+      let tr = ls.trim_end_matches([' ', '.']);
+      if !tr.is_empty() && SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
     }
   }
-  let Some(l) = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
-  if l.starts_with(".env") { return !matches!(l.as_str(), ".env.example" | ".env.sample" | ".env.template"); }
-  let ext = Path::new(&l).extension().and_then(|e| e.to_str());
-  matches!(l.as_str(), ".npmrc" | ".pypirc" | ".netrc" | "credentials.json" | ".tfvars" | ".tfvars.json")
+  let Some(raw_n) = p.file_name() else { return false };
+  let l_raw = raw_n.to_string_lossy().to_ascii_lowercase();
+  let l = l_raw.trim_end_matches([' ', '.']);
+  if l.is_empty() { return false; }
+  if l.starts_with(".env") { return !matches!(l, ".env.example" | ".env.sample" | ".env.template"); }
+  let ext = Path::new(l).extension().and_then(|e| e.to_str());
+  matches!(l, ".npmrc" | ".pypirc" | ".netrc" | "credentials.json" | "application_default_credentials.json" | "settings-security.xml" | "auth.json" | ".tfvars" | ".tfvars.json")
     || l.starts_with("id_rsa") || l.starts_with("id_ed25519") || l.starts_with("id_ecdsa")
     || (l.starts_with("client_secret") && ext == Some("json"))
     || l.contains(".tfstate")
     || (ext == Some("json") && l[..l.len() - 5].ends_with(".tfvars"))
-    || matches!(ext, Some("pem" | "key" | "pfx" | "p12" | "tfvars"))
+    || matches!(ext, Some("env" | "pem" | "key" | "pfx" | "p12" | "tfvars"))
 }
 
 /// # Errors
@@ -264,7 +326,7 @@ pub fn is_safe_cli_rel_probe(p: &Path) -> bool {
   let raw = p.as_os_str().to_string_lossy();
   if raw.is_empty() || raw.contains('\0') { return false; }
   let norm = to_backslashes(&raw);
-  !norm.starts_with('\\') && check_device_or_ads(&norm).is_none()
+  !norm.starts_with('\\') && !is_drive_relative(&norm) && check_device_or_ads(&norm).is_none()
 }
 
 pub(crate) fn validate_raw_path_with_roots(p: &Path, allowed: Option<&AllowedRoots>) -> Result<(), PathError> {
@@ -273,6 +335,7 @@ pub(crate) fn validate_raw_path_with_roots(p: &Path, allowed: Option<&AllowedRoo
   if raw.contains('\0') { return Err(PathError::NullByte); }
   let norm = to_backslashes(&raw);
   if let Some(bad) = check_device_or_ads(&norm) { return Err(PathError::ReservedDeviceName(bad)); }
+  if is_drive_relative(&norm) { return Err(PathError::OutsideWorkspace(p.to_path_buf())); }
   if let Some((srv, sh)) = unc_share(&norm) {
     if srv.is_empty() || sh.is_empty() { return Err(PathError::OutsideAllowedRoots(p.to_path_buf())); }
     if let Some(al) = allowed {
@@ -280,6 +343,60 @@ pub(crate) fn validate_raw_path_with_roots(p: &Path, allowed: Option<&AllowedRoo
     }
   }
   Ok(())
+}
+
+fn is_drive_relative(norm: &str) -> bool {
+  let b = norm.as_bytes();
+  b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b.get(2) != Some(&b'\\')
+}
+
+pub(crate) fn check_rel_escape(candidate: &Path) -> Result<(), PathError> {
+  if candidate.has_root() { return Err(PathError::OutsideWorkspace(candidate.to_path_buf())); }
+  let mut depth = 0usize;
+  for c in candidate.components() {
+    match c {
+      Component::CurDir => {}
+      Component::Normal(_) => depth += 1,
+      Component::ParentDir => {
+        let Some(next) = depth.checked_sub(1) else { return Err(PathError::OutsideWorkspace(candidate.to_path_buf())); };
+        depth = next;
+      }
+      Component::Prefix(_) | Component::RootDir => return Err(PathError::OutsideWorkspace(candidate.to_path_buf())),
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
+  let mut segs: Vec<Component<'_>> = Vec::new();
+  for c in p.components() {
+    match c {
+      Component::Prefix(pfx) => { segs.clear(); segs.push(Component::Prefix(pfx)); }
+      Component::RootDir => { segs.retain(|x| matches!(x, Component::Prefix(_))); segs.push(Component::RootDir); }
+      Component::CurDir => {}
+      Component::Normal(s) => segs.push(Component::Normal(s)),
+      Component::ParentDir => match segs.last() {
+        Some(Component::Normal(_)) => { segs.pop(); }
+        _ => return None,
+      },
+    }
+  }
+  Some(segs.into_iter().collect())
+}
+
+pub(crate) fn lex_starts_with(child: &Path, base: &Path) -> bool {
+  let (Some(cn), Some(bn)) = (lex_norm(child), lex_norm(base)) else { return false };
+  let mut ci = cn.components();
+  for bc in bn.components() {
+    let Some(cc) = ci.next() else { return false };
+    let eq = if cfg!(windows) {
+      cc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&bc.as_os_str().to_string_lossy())
+    } else {
+      cc == bc
+    };
+    if !eq { return false; }
+  }
+  true
 }
 
 fn check_device_or_ads(norm: &str) -> Option<String> {
@@ -303,6 +420,7 @@ fn check_device_or_ads(norm: &str) -> Option<String> {
 
   for seg in body.split('\\') {
     if seg.is_empty() { continue; }
+    if seg != "." && seg != ".." && seg.ends_with([' ', '.']) { return Some(seg.to_owned()); }
     let no_ads = seg.split(':').next().unwrap_or("");
     let stem = no_ads.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
     if is_reserved_stem(stem) || seg.contains(':') { return Some(seg.to_owned()); }
@@ -369,14 +487,19 @@ mod tests {
     for u_bad in ["file://evil.example/share/a.json", "file:////evil.example/share/a.json", "file:///%5c%5cevil.example/share/a.json"] {
       assert!(matches!(file_uri_to_path(u_bad), Err(PathError::InvalidUri(_))), "accepted {u_bad}");
     }
-    for bad in [".env", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json"] {
+    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json"] {
       assert!(is_secret_or_vcs_path(Path::new(bad)), "missed secret {bad}");
     }
     for ok in [".env.example", ".env.sample", ".env.template", "a.json"] { assert!(!is_secret_or_vcs_path(Path::new(ok))); }
-    for dev in ["CON.json", "CLOCK$.json", "ok.json:$DATA", r"/\.\pipe\evil", r"\\?\pipe\x", r"\\?\GLOBALROOT\x", r"\??\UNC\198.51.100.7\share", r"\??\pipe\x"] {
+    for dev in ["CON.json", "CLOCK$.json", "ok.json:$DATA", ".docker./config.json", ".azure /x.json", "foo.", "bar ", r"/\.\pipe\evil", r"\\?\pipe\x", r"\\?\GLOBALROOT\x", r"\??\UNC\198.51.100.7\share", r"\??\pipe\x"] {
       assert!(has_reserved_device_name(Path::new(dev)), "missed device {dev}");
     }
     let al = AllowedRoots::new([std::env::temp_dir()])?;
+    for dr in ["C:foo.json", "c:../x.json", "D:"] {
+      assert!(!is_safe_cli_rel_probe(Path::new(dr)));
+      assert!(matches!(ValidatedWorkspacePath::resolve(&al, &std::env::temp_dir(), Path::new(dr)), Err(PathError::OutsideWorkspace(_))));
+    }
+    assert!(matches!(ValidatedWorkspacePath::resolve(&al, &std::env::temp_dir(), Path::new("../definitely_missing_kvor_host_probe_99999.json")), Err(PathError::OutsideWorkspace(_))));
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\??\UNC\198.51.100.7\share")), Err(PathError::ReservedDeviceName(_))));
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\\198.51.100.7\share")), Err(PathError::OutsideAllowedRoots(_))));
     assert!(!PathError::OutsideWorkspace(PathBuf::from("/etc/shadow")).to_string().contains("shadow"));

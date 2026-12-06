@@ -41,6 +41,52 @@ fn cli_doctor_check_batch_tvek_and_cwd_decoy_e2e() -> Result<(), Box<dyn std::er
     assert_eq!((cb.status.code(), jb.get("checked_files").and_then(JsonValue::as_u64)), (Some(1), Some(25)));
     assert!(jb.get("error_count").and_then(JsonValue::as_u64).unwrap_or(0) >= 1);
     assert!(elapsed < Duration::from_millis(2500), "25-file batch took {elapsed:?}");
+    // Relative CLI target must resolve against --workspace first even when CWD has a decoy
+    fs::write(root.0.join("ok.json"), "{\"cwd_decoy_broken\": }\n")?;
+    let c_ws = Command::new(bin).current_dir(&root.0).arg("check").arg("ok.json").arg("--workspace").arg(&ws).arg("--json").output()?;
+    assert_eq!((c_ws.status.code(), parse_json_bytes(&c_ws.stdout)?.get("error_count").and_then(JsonValue::as_u64)), (Some(0), Some(0)));
+
+    // Live `kvor mcp` stdio round-trip (all tools, notifications, errors, formatting & stdout purity)
+    fs::write(ws.join("fmt.json"), "{\"alpha\":1,\"beta\":[2,3]}")?;
+    let mut mcp = Command::new(bin)
+      .args(["mcp", "--workspace"]).arg(&ws).arg("--allowed-root").arg(&root.0)
+      .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let tc = |id: u64, n: &str, a: JsonValue| kvor_json::to_json_string(&kvor_json::rpc_request(id, "tools/call", kvor_json::obj([("name", n.into()), ("arguments", a)])));
+    let ve = |n: &str, w: bool| kvor_json::obj([("file", "fmt.json".into()), ("edits", JsonValue::Array(vec![kvor_json::obj([("old_text", "[2,3]".into()), ("new_text", n.into())])])), ("write_if_clean", w.into())]);
+    if let Some(mut si) = mcp.stdin.take() {
+      use std::io::Write as _;
+      for f in [
+        String::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#),
+        String::from(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#),
+        String::from(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#),
+        String::from("{malformed"),
+        String::from(r#"{"jsonrpc":"2.0","id":2,"method":"unknown/method","params":null}"#),
+        String::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#),
+        tc(4, "set_workspace", kvor_json::obj([("path", bws.display().to_string().into())])),
+        tc(5, "get_diagnostics", kvor_json::obj([("path", "f24.json".into())])),
+        tc(6, "set_workspace", kvor_json::obj([("path", ws.display().to_string().into())])),
+        tc(7, "validate_edit", ve("[2,]", true)),
+        tc(8, "validate_edit", ve("[2,3,4]", false)),
+        tc(9, "validate_edit", ve("[2,3,4]", true)),
+        tc(10, "apply_safe_fixes", kvor_json::obj([("path", "fmt.json".into()), ("format", true.into())])),
+      ] { si.write_all(f.as_bytes())?; si.write_all(b"\n")?; }
+      si.flush()?;
+    }
+    let mcp_out = mcp.wait_with_output()?;
+    assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+    let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
+    for l in &replies { assert_eq!(l.get("jsonrpc").and_then(JsonValue::as_str), Some("2.0")); }
+    assert_eq!((replies.len(), replies[1].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), replies[2].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64)), (11, Some(-32700), Some(-32601)));
+    let tp = |r: &JsonValue| -> Result<(bool, JsonValue), Box<dyn std::error::Error>> {
+      let res = r.get("result").ok_or("no res")?;
+      let t = res.get("content").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("no txt")?;
+      Ok((res.get("isError").and_then(JsonValue::as_bool).unwrap_or(false), parse_json_bytes(t.as_bytes())?))
+    };
+    assert!(!tp(&replies[4])?.0 && tp(&replies[5])?.1.get("error_count").and_then(JsonValue::as_u64).unwrap_or(0) >= 1 && !tp(&replies[6])?.0);
+    assert!(tp(&replies[7])?.1.get("committed").and_then(JsonValue::as_bool) == Some(false) && tp(&replies[8])?.1.get("committed").and_then(JsonValue::as_bool) == Some(false));
+    assert!(tp(&replies[9])?.1.get("committed").and_then(JsonValue::as_bool) == Some(true) && tp(&replies[10])?.1.get("changed").and_then(JsonValue::as_bool) == Some(true));
+    let fmt_disk = fs::read_to_string(ws.join("fmt.json"))?;
+    assert!(fmt_disk.contains("  \"alpha\": 1") && fmt_disk.contains("\"beta\": [2, 3, 4]"));
   }
 
   let home = root.0.join("h"); fs::create_dir_all(&home)?;

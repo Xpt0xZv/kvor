@@ -1,10 +1,13 @@
 use crate::path::{
-  AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, is_secret_or_vcs_path,
-  path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
+  AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
+  is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
 use crate::toolchain::{ToolId, resolve_tool};
 use kvor_json::{JsonValue, obj};
-use kvor_lsp::{BatchDoc, ByteSpan, DocVersion, LspError, LspServerHandle, LspSpawnConfig, PositionEncoding, RawLspDiagnostic, TextBuffer};
+use kvor_lsp::{
+  BatchDoc, ByteSpan, DocVersion, LspError, LspServerHandle, LspSpawnConfig, PositionEncoding,
+  RawLspDiagnostic, SymbolResolveError, TextBuffer,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -14,8 +17,8 @@ use std::thread;
 
 const MAX_CHUNK_FILES: usize = 64;
 const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
-const PRUNED: &[&str] = &[
-  ".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker",
+pub(crate) const PRUNED: &[&str] = &[
+  ".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2",
   "target", "node_modules", ".venv", "__pycache__", "dist", "build",
 ];
 
@@ -25,6 +28,9 @@ pub enum KvorError {
   ToolNotInstalled { tool: &'static str, extension: String },
   UnsupportedFileType(PathBuf),
   BinaryOrInvalidUtf8(PathBuf),
+  Busy(String),
+  EditConflict(String),
+  SymbolNotFound(SymbolResolveError),
   Lsp(LspError),
   WalkLimitExceeded(usize),
   Io(PathBuf, std::io::Error),
@@ -36,6 +42,8 @@ impl fmt::Display for KvorError {
       Self::Path(e) => write!(f, "{e}"),
       Self::UnsupportedFileType(_) => f.write_str("unsupported file extension"),
       Self::BinaryOrInvalidUtf8(_) => f.write_str("binary or non-UTF-8 file rejected"),
+      Self::Busy(m) | Self::EditConflict(m) => f.write_str(m),
+      Self::SymbolNotFound(e) => write!(f, "{e}"),
       Self::Lsp(e) => write!(f, "{e}"),
       Self::WalkLimitExceeded(n) => write!(f, "directory walk limit ({n}) exceeded"),
       Self::Io(_, e) => write!(f, "filesystem I/O error: {}", e.kind()),
@@ -45,6 +53,7 @@ impl fmt::Display for KvorError {
 impl std::error::Error for KvorError {}
 impl From<PathError> for KvorError { fn from(v: PathError) -> Self { Self::Path(v) } }
 impl From<LspError> for KvorError { fn from(v: LspError) -> Self { Self::Lsp(v) } }
+impl From<SymbolResolveError> for KvorError { fn from(v: SymbolResolveError) -> Self { Self::SymbolNotFound(v) } }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiagSeverity { Error = 1, Warning = 2, Information = 3, Hint = 4 }
@@ -83,7 +92,9 @@ impl CheckReport {
   }
 }
 
-#[derive(Clone, Debug)] struct Target { path: ValidatedWorkspacePath, tool: ToolId, lang: &'static str, ext: String }
+#[derive(Clone, Debug)] pub(crate) struct Target { pub path: ValidatedWorkspacePath, pub tool: ToolId, pub lang: &'static str, pub ext: String }
+
+pub(crate) const ROUTABLE_LANG_COUNT: usize = 3;
 
 #[must_use]
 pub fn route_extension(p: &Path) -> Option<(ToolId, &'static str, String)> {
@@ -147,7 +158,7 @@ pub fn run_check(ws_dir: &Path, raw_targets: &[PathBuf]) -> Result<CheckReport, 
 
 type DiagKey = (String, ByteSpan, DiagSeverity, Option<String>, String, String);
 
-fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Result<Vec<NormalizedDiagnostic>, KvorError> {
+pub(crate) fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Result<Vec<NormalizedDiagnostic>, KvorError> {
   let (mut out, mut pending) = (Vec::new(), None::<(&Target, TextBuffer)>);
   let mut it = grp.iter();
   loop {
@@ -183,7 +194,7 @@ fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Result<Vec<No
   Ok(out)
 }
 
-fn norm_diag(file: &str, def_src: &str, buf: &TextBuffer, enc: PositionEncoding, raw: RawLspDiagnostic) -> NormalizedDiagnostic {
+pub(crate) fn norm_diag(file: &str, def_src: &str, buf: &TextBuffer, enc: PositionEncoding, raw: RawLspDiagnostic) -> NormalizedDiagnostic {
   let (line, column, sb) = buf.lsp_to_human_line_col(raw.range.start, enc);
   let (end_line, end_column, eb) = buf.lsp_to_human_line_col(raw.range.end, enc);
   NormalizedDiagnostic {
@@ -193,7 +204,7 @@ fn norm_diag(file: &str, def_src: &str, buf: &TextBuffer, enc: PositionEncoding,
   }
 }
 
-fn read_utf8(p: &Path) -> Result<String, KvorError> {
+pub(crate) fn read_utf8(p: &Path) -> Result<String, KvorError> {
   let mut b = Vec::new();
   File::open(p).map_err(|e| KvorError::Io(p.to_path_buf(), e))?.take(MAX_FILE_BYTES + 1).read_to_end(&mut b).map_err(|e| KvorError::Io(p.to_path_buf(), e))?;
   if b.len() as u64 > MAX_FILE_BYTES { return Err(KvorError::Path(PathError::FileTooLarge(p.to_path_buf(), b.len() as u64))); }
@@ -201,11 +212,12 @@ fn read_utf8(p: &Path) -> Result<String, KvorError> {
   String::from_utf8(b).map_err(|_| KvorError::BinaryOrInvalidUtf8(p.to_path_buf()))
 }
 
-fn collect_targets(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf]) -> Result<Vec<Target>, KvorError> {
+pub(crate) fn collect_targets(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf]) -> Result<Vec<Target>, KvorError> {
   let inputs = if raw_targets.is_empty() { vec![ws.to_path_buf()] } else { raw_targets.to_vec() };
   let (mut seen, mut out, mut visited) = (HashSet::new(), Vec::new(), 0usize);
   for raw in &inputs {
     validate_raw_path_with_roots(raw, Some(allowed))?;
+    if !raw.is_absolute() { check_rel_escape(raw)?; }
     let joined = if raw.is_absolute() { raw.clone() } else { ws.join(raw) };
     validate_raw_path_with_roots(&joined, Some(allowed))?;
     if fs::symlink_metadata(&joined).is_ok_and(|m| m.is_dir()) {
@@ -234,7 +246,9 @@ fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, visited: &mut usize
       if ft.is_symlink() { continue; }
       let nm = entry.file_name();
       if ft.is_dir() {
-        if PRUNED.iter().any(|p| nm.to_string_lossy().eq_ignore_ascii_case(p)) { continue; }
+        let ls = nm.to_string_lossy();
+        let tr = ls.trim_end_matches([' ', '.']);
+        if tr.is_empty() || PRUNED.iter().any(|p| tr.eq_ignore_ascii_case(p)) { continue; }
         let sub = strip_windows_verbatim_prefix(&entry.path());
         if sub.starts_with(ws) { stack.push((sub, d + 1)); }
         continue;
@@ -253,6 +267,43 @@ fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, visited: &mut usize
     }
   }
   Ok(())
+}
+
+pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path) -> ( std::collections::BTreeSet<String>, std::collections::BTreeSet<ToolId> ) {
+  let (mut stack, mut visited) = (vec![(ws.to_path_buf(), 0usize)], 0usize);
+  let (mut langs, mut tools) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+  while let Some((dir, d)) = stack.pop() {
+    if d > 32 { continue; }
+    let Ok(rd) = fs::read_dir(&dir) else { continue };
+    for er in rd {
+      visited += 1;
+      if visited > 50_000 { return (langs, tools); }
+      let Ok(entry) = er else { continue };
+      let Ok(ft) = entry.file_type() else { continue };
+      if ft.is_symlink() { continue; }
+      let nm = entry.file_name();
+      if ft.is_dir() {
+        let ls = nm.to_string_lossy();
+        let tr = ls.trim_end_matches([' ', '.']);
+        if tr.is_empty() || PRUNED.iter().any(|p| tr.eq_ignore_ascii_case(p)) { continue; }
+        let sub = strip_windows_verbatim_prefix(&entry.path());
+        if sub.starts_with(ws) { stack.push((sub, d + 1)); }
+        continue;
+      }
+      if !ft.is_file() { continue; }
+      let nm_path = Path::new(&nm);
+      let Some((tool, lang, _)) = route_extension(nm_path) else { continue };
+      if langs.contains(lang) && tools.contains(&tool) { continue; }
+      if is_secret_or_vcs_path(nm_path) { continue; }
+      let path = entry.path();
+      if is_secret_or_vcs_path(&path) { continue; }
+      if ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, &path).is_err() { continue; }
+      langs.insert(lang.to_owned());
+      tools.insert(tool);
+      if langs.len() >= ROUTABLE_LANG_COUNT { return (langs, tools); }
+    }
+  }
+  (langs, tools)
 }
 
 #[cfg(test)]

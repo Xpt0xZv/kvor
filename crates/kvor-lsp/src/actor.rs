@@ -16,6 +16,8 @@ pub const SCRUB_ENV: &[&str] = &[
   "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
   "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN", "KVOR_MCP_TOKEN", "NPM_TOKEN", "PYPI_TOKEN", "CARGO_REGISTRY_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_RUNTIME_TOKEN", "CI_JOB_TOKEN",
+  "AZURE_CLIENT_SECRET", "HF_TOKEN", "DATABASE_URL",
 ];
 
 const BATCH_CAP: usize = 64;
@@ -39,10 +41,21 @@ fn spawn_t(n: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ServerCapabilities { pub position_encoding: PositionEncoding, pub diagnostic_provider: bool }
+#[allow(clippy::struct_excessive_bools)]
+pub struct ServerCapabilities {
+  pub position_encoding: PositionEncoding, pub diagnostic_provider: bool,
+  pub hover_provider: bool, pub definition_provider: bool, pub references_provider: bool,
+  pub code_action_provider: bool, pub formatting_provider: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawLspDiagnostic { pub range: LspRange, pub severity: u8, pub code: Option<String>, pub source: Option<String>, pub message: String }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspLocation { pub uri: String, pub range: LspRange }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspTextEdit { pub range: LspRange, pub new_text: String }
 
 #[derive(Clone, Debug)]
 pub struct LspSpawnConfig {
@@ -96,10 +109,12 @@ impl std::error::Error for LspError {}
 
 #[derive(Clone, Debug)] enum State { Cold, Init, Ready(ServerCapabilities), Closed(String) }
 type PushEntry = (u64, Option<i32>, Vec<RawLspDiagnostic>, Instant);
-type PushState = (HashMap<String, PushEntry>, bool);
+#[derive(Default)]
+struct PushState { entries: HashMap<String, PushEntry>, min_seq: HashMap<String, u64>, next_seq: u64, closed: bool }
 
 struct Shared {
   state: (Mutex<State>, Condvar), pending: Mutex<HashMap<u64, SyncSender<Result<JsonValue, LspError>>>>,
+  draining: (Mutex<HashMap<u64, Instant>>, Condvar),
   push: (Mutex<PushState>, Condvar), pull: Mutex<HashMap<String, (String, Vec<RawLspDiagnostic>)>>,
   open: Mutex<HashSet<String>>, err: Mutex<(VecDeque<String>, usize)>,
   cb: Arc<Mutex<CircuitBreaker>>, stopping: AtomicBool, w_close: AtomicBool, w_abort: AtomicBool, crashed: AtomicBool,
@@ -112,7 +127,8 @@ impl Shared {
     }
     let LspError::ServerClosed(t) = self.closed() else { return };
     *lk(&self.state.0) = State::Closed(if t.is_empty() { why.into() } else { format!("{why}: {t}") });
-    self.state.1.notify_all(); lk(&self.push.0).1 = true; self.push.1.notify_all();
+    self.state.1.notify_all(); lk(&self.push.0).closed = true; self.push.1.notify_all();
+    lk(&self.draining.0).clear(); self.draining.1.notify_all();
     for (_, tx) in std::mem::take(&mut *lk(&self.pending)) { let _ = tx.try_send(Err(LspError::ServerClosed(t.clone()))); }
   }
 }
@@ -138,11 +154,21 @@ impl LspServerHandle {
     Self::start(cfg, so, si, Some(se), Some(ch))
   }
 
+  /// # Errors
+  /// Returns [`LspError`] if actor threads fail to spawn.
+  pub fn from_io<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W) -> Result<Self, LspError> {
+    Self::start(cfg, r, w, None, None)
+  }
+
+  #[must_use]
+  pub fn is_closed(&self) -> bool { self.stopped.load(Ordering::Relaxed) || matches!(&*lk(&self.sh.state.0), State::Closed(_)) }
+
   fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>) -> Result<Self, LspError> {
     let ((w_tx, w_rx), (s_tx, s_rx)) = (mpsc::sync_channel(256), mpsc::sync_channel(16));
     let sh = Arc::new(Shared {
       state: (Mutex::new(State::Cold), Condvar::new()), pending: Mutex::new(HashMap::new()),
-      push: (Mutex::new((HashMap::new(), false)), Condvar::new()), pull: Mutex::new(HashMap::new()),
+      draining: (Mutex::new(HashMap::new()), Condvar::new()),
+      push: (Mutex::new(PushState::default()), Condvar::new()), pull: Mutex::new(HashMap::new()),
       open: Mutex::new(HashSet::new()), err: Mutex::new((VecDeque::new(), 0)),
       cb: Arc::clone(&cfg.circuit_breaker), stopping: AtomicBool::new(false),
       w_close: AtomicBool::new(false), w_abort: AtomicBool::new(false), crashed: AtomicBool::new(false),
@@ -175,19 +201,203 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
     let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
-      let diag = c.and_then(|x| x.get("diagnosticProvider")).is_some_and(|x| !x.is_null() && x.as_bool() != Some(false));
       self.send(Some(rpc_notification("initialized", obj(Vec::<(&str, JsonValue)>::new()))))?;
-      Ok(ServerCapabilities { position_encoding: enc, diagnostic_provider: diag })
+      Ok(ServerCapabilities {
+        position_encoding: enc, diagnostic_provider: cap_on(c, "diagnosticProvider"),
+        hover_provider: cap_on(c, "hoverProvider"), definition_provider: cap_on(c, "definitionProvider"),
+        references_provider: cap_on(c, "referencesProvider"), code_action_provider: cap_on(c, "codeActionProvider"),
+        formatting_provider: cap_on(c, "documentFormattingProvider"),
+      })
     });
     let (lock, cvar) = &self.sh.state;
     match res {
       Ok(c) => { *lk(lock) = State::Ready(c); cvar.notify_all(); Ok(c) }
       Err(e) => { *lk(lock) = State::Closed(e.to_string()); cvar.notify_all(); Err(e) }
     }
+  }
+
+  fn mark_sync(&self, key: &str) -> (u64, Option<u64>) {
+    let mut pm = lk(&self.sh.push.0);
+    let s0 = pm.next_seq;
+    if !pm.min_seq.contains_key(key) && pm.min_seq.len() >= PUSH_MAP_CAP {
+      if let Some(ek) = pm.min_seq.iter().min_by_key(|(_, s)| **s).map(|(k, _)| k.clone()) { pm.min_seq.remove(&ek); }
+    }
+    let prev = pm.min_seq.insert(key.to_owned(), s0);
+    (s0, prev)
+  }
+
+  fn restore_sync(&self, key: &str, prev: Option<u64>) {
+    let mut pm = lk(&self.sh.push.0);
+    if let Some(p) = prev { pm.min_seq.insert(key.to_owned(), p); } else { pm.min_seq.remove(key); }
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on handshake or transport failure.
+  pub fn ensure_open(&self, uri: &str, lang: &str, ver: DocVersion, text: &str) -> Result<ServerCapabilities, LspError> {
+    let caps = self.ensure_initialized()?;
+    let key = norm_uri(uri);
+    if lk(&self.sh.open).contains(&key) { return Ok(caps); }
+    let (_, prev) = self.mark_sync(&key);
+    let msg = rpc_notification("textDocument/didOpen", obj([("textDocument", obj([("uri", uri.into()), ("languageId", lang.into()), ("version", ver.get().into()), ("text", text.into())]))]));
+    if let Err(e) = self.send(Some(msg)) {
+      self.restore_sync(&key, prev);
+      return Err(e);
+    }
+    lk(&self.sh.open).insert(key);
+    Ok(caps)
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on handshake or transport failure.
+  pub fn sync_document(&self, uri: &str, lang: &str, ver: DocVersion, text: &str) -> Result<ServerCapabilities, LspError> {
+    let caps = self.ensure_initialized()?;
+    let key = norm_uri(uri);
+    let was_open = lk(&self.sh.open).contains(&key);
+    let (_, prev) = self.mark_sync(&key);
+    let msg = if was_open {
+      rpc_notification("textDocument/didChange", obj([("textDocument", obj([("uri", uri.into()), ("version", ver.get().into())])), ("contentChanges", JsonValue::Array(vec![obj([("text", text.into())])]))]))
+    } else {
+      rpc_notification("textDocument/didOpen", obj([("textDocument", obj([("uri", uri.into()), ("languageId", lang.into()), ("version", ver.get().into()), ("text", text.into())]))]))
+    };
+    if let Err(e) = self.send(Some(msg)) {
+      self.restore_sync(&key, prev);
+      return Err(e);
+    }
+    if !was_open { lk(&self.sh.open).insert(key); }
+    Ok(caps)
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn diagnostics_for_open(&self, uri: &str, lang: &str, ver: DocVersion, buf: &TextBuffer) -> Result<(ServerCapabilities, Vec<RawLspDiagnostic>), LspError> {
+    let (caps, mut batch) = self.diagnostics_for_open_batch(&[(uri, lang, ver, buf)])?;
+    Ok((caps, batch.pop().unwrap_or_default()))
+  }
+
+  /// Queries diagnostics for warm documents in `<= 64`-file chunks without closing them.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn diagnostics_for_open_batch(&self, docs: &[BatchDoc<'_>]) -> Result<(ServerCapabilities, Vec<Vec<RawLspDiagnostic>>), LspError> {
+    let caps = self.ensure_initialized()?;
+    if docs.is_empty() { return Ok((caps, Vec::new())); }
+    let mut out = Vec::with_capacity(docs.len());
+    for chunk in docs.chunks(BATCH_CAP) {
+      let keys: Vec<String> = chunk.iter().map(|(u, _, _, _)| norm_uri(u)).collect();
+      for ((uri, lang, ver, buf), key) in chunk.iter().zip(&keys) {
+        if !lk(&self.sh.open).contains(key) {
+          self.ensure_open(uri, lang, *ver, buf.as_str())?;
+        }
+      }
+      if caps.diagnostic_provider {
+        match self.pull_chunk(chunk, &keys) {
+          Ok(mut d) => { out.append(&mut d); continue; }
+          Err(LspError::RpcError(-32601, _)) => {}
+          Err(e) => return Err(e),
+        }
+      }
+      let (mut slots, mut waits) = (vec![Vec::new(); chunk.len()], Vec::new());
+      {
+        let pm = lk(&self.sh.push.0);
+        for (idx, ((_, _, ver, _), key)) in chunk.iter().zip(&keys).enumerate() {
+          let ms = pm.min_seq.get(key).copied().unwrap_or(0);
+          if let Some(r) = pm.entries.get(key).filter(|r| r.0 > ms && r.1.is_none_or(|v| v >= ver.get()) && (r.1.is_some() || r.3.elapsed() >= PUSH_QUIET)) {
+            slots[idx].clone_from(&r.2);
+          } else {
+            waits.push((idx, (key.clone(), ms, ver.get())));
+          }
+        }
+      }
+      if !waits.is_empty() {
+        let targets: Vec<_> = waits.iter().map(|(_, t)| t.clone()).collect();
+        for ((idx, _), diags) in waits.into_iter().zip(self.wait_push_batch(&targets)?) {
+          slots[idx] = diags;
+        }
+      }
+      out.append(&mut slots);
+    }
+    Ok((caps, out))
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport failure.
+  pub fn did_save(&self, uri: &str) -> Result<(), LspError> {
+    let _ = self.ensure_initialized()?;
+    self.send(Some(rpc_notification("textDocument/didSave", obj([("textDocument", obj([("uri", uri.into())]))]))))
+  }
+
+  fn opt_req<T>(&self, en: fn(ServerCapabilities) -> bool, method: &'static str, params: JsonValue, def: T, parse: impl FnOnce(JsonValue) -> Result<T, LspError>) -> Result<T, LspError> {
+    if !en(self.ensure_initialized()?) { return Ok(def); }
+    match self.req(method, params, self.cfg.rpc_timeout) {
+      Ok(JsonValue::Null) | Err(LspError::RpcError(-32601, _)) => Ok(def),
+      Ok(val) => parse(val),
+      Err(err) => Err(err),
+    }
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn hover(&self, uri: &str, pos: LspPosition) -> Result<Option<String>, LspError> {
+    self.opt_req(|c| c.hover_provider, "textDocument/hover", td_pos(uri, pos), None, |v| {
+      let s = v.get("contents").map(extract_hover).unwrap_or_default();
+      let t = s.trim();
+      Ok((!t.is_empty()).then(|| cap_utf8(t.to_owned(), 4096)))
+    })
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn goto_definition(&self, uri: &str, pos: LspPosition) -> Result<Vec<LspLocation>, LspError> {
+    self.opt_req(|c| c.definition_provider, "textDocument/definition", td_pos(uri, pos), Vec::new(), |v| match v {
+      JsonValue::Array(a) => Ok(a.iter().take(256).filter_map(parse_loc).collect()),
+      o => Ok(parse_loc(&o).into_iter().collect()),
+    })
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn references(&self, uri: &str, pos: LspPosition) -> Result<Vec<LspLocation>, LspError> {
+    let p = obj([("textDocument", obj([("uri", uri.into())])), ("position", pos_json(pos)), ("context", obj([("includeDeclaration", false.into())]))]);
+    self.opt_req(|c| c.references_provider, "textDocument/references", p, Vec::new(), |v| {
+      Ok(v.as_array().ok_or(LspError::Protocol("invalid references"))?.iter().take(5000).filter_map(parse_loc).collect())
+    })
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed edits, or cross-URI `WorkspaceEdit`s.
+  pub fn code_action_edits(&self, uri: &str, range: LspRange) -> Result<Vec<LspTextEdit>, LspError> {
+    let p = obj([("textDocument", obj([("uri", uri.into())])), ("range", range_json(range)), ("context", obj([("diagnostics", JsonValue::Array(Vec::new())), ("only", JsonValue::Array(vec!["source.fixAll".into(), "source.organizeImports".into()]))]))]);
+    let tgt = norm_uri(uri);
+    self.opt_req(|c| c.code_action_provider, "textDocument/codeAction", p, Vec::new(), |v| {
+      let mut acts = Vec::new();
+      for a in v.as_array().ok_or(LspError::Protocol("invalid codeAction"))? {
+        let ok_kind = a.get("kind").and_then(JsonValue::as_str).is_some_and(|k| {
+          k.starts_with("source.fixAll") || k.starts_with("source.organizeImports")
+            || (k.starts_with("quickfix") && a.get("isPreferred").and_then(JsonValue::as_bool) == Some(true))
+        });
+        if !ok_kind { continue; }
+        let Some(ed) = a.get("edit").filter(|x| !x.is_null()) else { continue };
+        let e = extract_ws_edits(ed, &tgt)?;
+        if !e.is_empty() { acts.push((a.get("kind").and_then(JsonValue::as_str).is_some_and(|k| k.starts_with("source.fixAll")), e)); }
+      }
+      acts.sort_by_key(|(f, _)| !*f);
+      let mut out: Vec<LspTextEdit> = Vec::new();
+      for (_, e) in acts {
+        if out.is_empty() { out = e; } else if e.iter().all(|c| out.iter().all(|x| !ranges_overlap(c.range, x.range))) { out.extend(e); }
+      }
+      Ok(out)
+    })
+  }
+
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or malformed `TextEdit`s.
+  pub fn formatting_edits(&self, uri: &str) -> Result<Vec<LspTextEdit>, LspError> {
+    let p = obj([("textDocument", obj([("uri", uri.into())])), ("options", obj([("tabSize", 2.into()), ("insertSpaces", true.into())]))]);
+    self.opt_req(|c| c.formatting_provider, "textDocument/formatting", p, Vec::new(), |v| parse_text_edits(Some(&v)))
   }
 
   /// # Errors
@@ -208,17 +418,21 @@ impl LspServerHandle {
 
     for chunk in docs.chunks(BATCH_CAP) {
       let keys: Vec<String> = chunk.iter().map(|(u, _, _, _)| norm_uri(u)).collect();
-      let seqs: Vec<(String, u64, i32)> = {
-        let pm = lk(&self.sh.push.0);
-        chunk.iter().zip(&keys).map(|((_, _, ver, _), k)| (k.clone(), pm.0.get(k).map_or(0, |r| r.0), ver.get())).collect()
-      };
+      let mut seqs = Vec::with_capacity(chunk.len());
       for ((uri, lang, ver, buf), key) in chunk.iter().zip(&keys) {
-        let msg = if lk(&self.sh.open).insert(key.clone()) {
-          rpc_notification("textDocument/didOpen", obj([("textDocument", obj([("uri", (*uri).into()), ("languageId", (*lang).into()), ("version", ver.get().into()), ("text", buf.as_str().into())]))]))
-        } else {
+        let was_open = lk(&self.sh.open).contains(key);
+        let (s0, prev) = self.mark_sync(key);
+        let msg = if was_open {
           rpc_notification("textDocument/didChange", obj([("textDocument", obj([("uri", (*uri).into()), ("version", ver.get().into())])), ("contentChanges", JsonValue::Array(vec![obj([("text", buf.as_str().into())])]))]))
+        } else {
+          rpc_notification("textDocument/didOpen", obj([("textDocument", obj([("uri", (*uri).into()), ("languageId", (*lang).into()), ("version", ver.get().into()), ("text", buf.as_str().into())]))]))
         };
-        self.send(Some(msg))?;
+        if let Err(e) = self.send(Some(msg)) {
+          self.restore_sync(key, prev);
+          return Err(e);
+        }
+        if !was_open { lk(&self.sh.open).insert(key.clone()); }
+        seqs.push((key.clone(), s0, ver.get()));
       }
       if caps.diagnostic_provider {
         match self.pull_chunk(chunk, &keys) {
@@ -238,12 +452,16 @@ impl LspServerHandle {
   /// Returns [`LspError`] if writing `didClose` fails.
   pub fn close_document(&self, uri: &str) -> Result<(), LspError> {
     let key = norm_uri(uri);
-    let was_open = lk(&self.sh.open).remove(&key);
-    lk(&self.sh.push.0).0.remove(&key);
-    lk(&self.sh.pull).remove(&key);
-    if was_open {
+    if lk(&self.sh.open).contains(&key) {
       self.send(Some(rpc_notification("textDocument/didClose", obj([("textDocument", obj([("uri", uri.into())]))]))))?;
+      lk(&self.sh.open).remove(&key);
     }
+    {
+      let mut pm = lk(&self.sh.push.0);
+      pm.entries.remove(&key);
+      pm.min_seq.remove(&key);
+    }
+    lk(&self.sh.pull).remove(&key);
     Ok(())
   }
 
@@ -268,6 +486,29 @@ impl LspServerHandle {
     for h in self.joins.drain(..) { let _ = h.join(); }
   }
 
+  pub fn wait_drained(&self, max_wait: Duration) {
+    let ttl = self.cfg.rpc_timeout.max(Duration::from_millis(250));
+    let (dl, (lock, cvar)) = (Instant::now() + max_wait, &self.sh.draining);
+    let mut g = lk(lock);
+    loop {
+      let now = Instant::now();
+      g.retain(|_, t| now.saturating_duration_since(*t) < ttl);
+      if g.is_empty() || now >= dl { break; }
+      let exp = g.values().map(|t| *t + ttl).min().unwrap_or(dl);
+      let wait = dl.min(exp).saturating_duration_since(now);
+      g = cvar.wait_timeout(g, wait).unwrap_or_else(PoisonError::into_inner).0;
+    }
+  }
+
+  fn mark_draining(&self, ids: impl IntoIterator<Item = u64>) {
+    let (now, ttl) = (Instant::now(), self.cfg.rpc_timeout.max(Duration::from_millis(250)));
+    let mut dr = lk(&self.sh.draining.0);
+    dr.retain(|_, t| now.saturating_duration_since(*t) < ttl);
+    for id in ids {
+      if dr.len() < 256 { dr.insert(id, now); }
+    }
+  }
+
   fn req(&self, m: &'static str, p: JsonValue, timeout: Duration) -> Result<JsonValue, LspError> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -275,17 +516,28 @@ impl LspServerHandle {
     if let Err(e) = self.send(Some(rpc_request(id, m, p))) { lk(&self.sh.pending).remove(&id); return Err(e); }
     match rx.recv_timeout(timeout) {
       Ok(r) => r,
-      Err(RecvTimeoutError::Timeout) => { lk(&self.sh.pending).remove(&id); Err(LspError::Timeout(m)) }
+      Err(RecvTimeoutError::Timeout) => { lk(&self.sh.pending).remove(&id); self.mark_draining([id]); Err(LspError::Timeout(m)) }
       Err(RecvTimeoutError::Disconnected) => Err(self.sh.closed()),
     }
   }
 
-  fn send(&self, f: Option<JsonValue>) -> Result<(), LspError> {
+  fn send(&self, mut f: Option<JsonValue>) -> Result<(), LspError> {
     let Some(tx) = &self.w_tx else { return Err(self.sh.closed()); };
-    match tx.try_send(f) {
-      Ok(()) => Ok(()),
-      Err(TrySendError::Full(_)) => Err(LspError::OutboundQueueFull),
-      Err(TrySendError::Disconnected(_)) => Err(self.sh.closed()),
+    let dl = Instant::now() + self.cfg.rpc_timeout;
+    let mut wait = Duration::from_micros(100);
+    loop {
+      match tx.try_send(f) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Disconnected(_)) => return Err(self.sh.closed()),
+        Err(TrySendError::Full(ret)) => {
+          if self.sh.stopping.load(Ordering::Relaxed) { return Err(LspError::OutboundQueueFull); }
+          let now = Instant::now();
+          if now >= dl { return Err(LspError::OutboundQueueFull); }
+          f = ret;
+          thread::sleep(wait.min(dl.saturating_duration_since(now)));
+          wait = (wait * 2).min(Duration::from_millis(2));
+        }
+      }
     }
   }
 
@@ -318,9 +570,12 @@ impl LspServerHandle {
           return Err(e);
         }
         Err(RecvTimeoutError::Timeout) => {
-          let mut pend = lk(&self.sh.pending);
-          pend.remove(id);
-          for (oid, _, _) in &waiters[idx + 1..] { pend.remove(oid); }
+          {
+            let mut pend = lk(&self.sh.pending);
+            pend.remove(id);
+            for (oid, _, _) in &waiters[idx + 1..] { pend.remove(oid); }
+          }
+          self.mark_draining(std::iter::once(*id).chain(waiters[idx + 1..].iter().map(|(oid, _, _)| *oid)));
           return Err(LspError::Timeout("textDocument/diagnostic"));
         }
         Err(RecvTimeoutError::Disconnected) => return Err(self.sh.closed()),
@@ -342,14 +597,14 @@ impl LspServerHandle {
     let (st, (lock, cvar)) = (Instant::now(), &self.sh.push);
     let (dl, mut pm) = (st + PUSH_MAX, lk(lock));
     loop {
-      if pm.1 { return Err(self.sh.closed()); }
+      if pm.closed { return Err(self.sh.closed()); }
       let now = Instant::now();
       if now >= dl { break; }
       let rem = dl.saturating_duration_since(now);
       let (mut all_pushed, mut need_quiet, mut latest_at) = (true, false, st);
 
       for (key, seq0, exp) in targets {
-        if let Some(r) = pm.0.get(key).filter(|r| r.0 > *seq0) {
+        if let Some(r) = pm.entries.get(key).filter(|r| r.0 > *seq0) {
           if r.3 > latest_at { latest_at = r.3; }
           match r.1 {
             Some(v) if v >= *exp => {}
@@ -373,7 +628,7 @@ impl LspServerHandle {
       };
       pm = cvar.wait_timeout(pm, wait).unwrap_or_else(PoisonError::into_inner).0;
     }
-    Ok(targets.iter().map(|(k, _, _)| pm.0.get(k).map(|r| r.2.clone()).unwrap_or_default()).collect())
+    Ok(targets.iter().map(|(k, seq0, _)| pm.entries.get(k).filter(|r| r.0 > *seq0).map(|r| r.2.clone()).unwrap_or_default()).collect())
   }
 }
 
@@ -425,7 +680,9 @@ fn r_loop<R: Read>(r: R, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
 fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
   match (msg.get("method").and_then(JsonValue::as_str), msg.get("id")) {
     (None, Some(id_v)) => {
-      let Some(tx) = id_v.as_u64().and_then(|id| lk(&sh.pending).remove(&id)) else { return };
+      let Some(id) = id_v.as_u64() else { return };
+      if lk(&sh.draining.0).remove(&id).is_some() { sh.draining.1.notify_all(); }
+      let Some(tx) = lk(&sh.pending).remove(&id) else { return };
       let out = msg.get("error").map_or_else(
         || Ok(msg.get("result").cloned().unwrap_or(JsonValue::Null)),
         |eo| Err(LspError::RpcError(eo.get("code").and_then(JsonValue::as_i64).unwrap_or(-32603), eo.get("message").and_then(JsonValue::as_str).map_or_else(|| to_json_string(eo), str::to_owned))),
@@ -438,14 +695,15 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
       let ver = p.get("version").and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok());
       let diags = p.get("diagnostics").and_then(JsonValue::as_array).map(parse_diags).unwrap_or_default();
       let (mut pm, k) = (lk(&sh.push.0), norm_uri(u));
-      if let (Some((_, Some(pv), _, _)), Some(nv)) = (pm.0.get(&k), ver) {
-        if nv < *pv { return; }
+      if let (Some((pseq, Some(pv), _, _)), Some(nv)) = (pm.entries.get(&k), ver) {
+        if *pseq > pm.min_seq.get(&k).copied().unwrap_or(0) && nv < *pv { return; }
       }
-      if !pm.0.contains_key(&k) && pm.0.len() >= PUSH_MAP_CAP {
-        if let Some(evict) = pm.0.iter().min_by_key(|(_, v)| v.3).map(|(ek, _)| ek.clone()) { pm.0.remove(&evict); }
+      if !pm.entries.contains_key(&k) && pm.entries.len() >= PUSH_MAP_CAP {
+        if let Some(evict) = pm.entries.iter().min_by_key(|(_, v)| v.3).map(|(ek, _)| ek.clone()) { pm.entries.remove(&evict); }
       }
-      let seq = pm.0.get(&k).map_or(1, |r| r.0 + 1);
-      pm.0.insert(k, (seq, ver, diags, Instant::now()));
+      pm.next_seq = pm.next_seq.saturating_add(1);
+      let seq = pm.next_seq;
+      pm.entries.insert(k, (seq, ver, diags, Instant::now()));
       sh.push.1.notify_all();
     }
     (Some(m), Some(id_v)) => {
@@ -496,22 +754,107 @@ fn s_loop(mut ch: Child, rx: &Receiver<(bool, SyncSender<()>)>, sh: &Shared) {
   }
 }
 
+fn cap_on(c: Option<&JsonValue>, k: &str) -> bool { c.and_then(|x| x.get(k)).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) }
+fn pos_json(p: LspPosition) -> JsonValue { obj([("line", p.line.into()), ("character", p.character.into())]) }
+fn range_json(r: LspRange) -> JsonValue { obj([("start", pos_json(r.start)), ("end", pos_json(r.end))]) }
+fn td_pos(uri: &str, p: LspPosition) -> JsonValue { obj([("textDocument", obj([("uri", uri.into())])), ("position", pos_json(p))]) }
+
+fn parse_range(r: &JsonValue) -> Option<LspRange> {
+  let (s, e) = (r.get("start")?, r.get("end")?);
+  Some(LspRange {
+    start: LspPosition { line: s.get("line")?.as_u32()?, character: s.get("character")?.as_u32()? },
+    end: LspPosition { line: e.get("line")?.as_u32()?, character: e.get("character")?.as_u32()? },
+  })
+}
+
+fn parse_loc(it: &JsonValue) -> Option<LspLocation> {
+  if let Some(u) = it.get("uri").and_then(JsonValue::as_str) { return Some(LspLocation { uri: u.to_owned(), range: parse_range(it.get("range")?)? }); }
+  let u = it.get("targetUri")?.as_str()?;
+  Some(LspLocation { uri: u.to_owned(), range: it.get("targetSelectionRange").or_else(|| it.get("targetRange")).and_then(parse_range)? })
+}
+
+fn extract_hover(c: &JsonValue) -> String {
+  match c {
+    JsonValue::Str(s) => s.clone(),
+    JsonValue::Object(_) => match (c.get("language").and_then(JsonValue::as_str), c.get("value").and_then(JsonValue::as_str)) {
+      (Some(l), Some(v)) if !v.trim().is_empty() => format!("```{l}\n{v}\n```"),
+      (_, Some(v)) => v.to_owned(),
+      _ => String::new(),
+    },
+    JsonValue::Array(a) => a.iter().take(32).map(extract_hover).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n"),
+    _ => String::new(),
+  }
+}
+
+fn cap_utf8(mut s: String, max_b: usize) -> String {
+  if s.len() <= max_b { return s; }
+  let mut c = max_b.saturating_sub(3);
+  while c > 0 && !s.is_char_boundary(c) { c -= 1; }
+  s.truncate(c); if max_b >= 3 { s.push_str("..."); }
+  s
+}
+
+fn parse_text_edits(v: Option<&JsonValue>) -> Result<Vec<LspTextEdit>, LspError> {
+  let Some(arr) = v.and_then(JsonValue::as_array) else { return Err(LspError::Protocol("invalid TextEdit[]")) };
+  arr.iter().map(|it| Ok(LspTextEdit {
+    range: it.get("range").and_then(parse_range).ok_or(LspError::Protocol("invalid TextEdit.range"))?,
+    new_text: it.get("newText").and_then(JsonValue::as_str).ok_or(LspError::Protocol("invalid TextEdit.newText"))?.to_owned(),
+  })).collect()
+}
+
+fn extract_ws_edits(ed: &JsonValue, target: &str) -> Result<Vec<LspTextEdit>, LspError> {
+  let mut ch = Vec::new();
+  if let Some(JsonValue::Object(entries)) = ed.get("changes") {
+    for (u, v) in entries {
+      if norm_uri(u) != target { return Err(LspError::Protocol("cross-URI workspace edit rejected")); }
+      ch.extend(parse_text_edits(Some(v))?);
+    }
+  }
+  if let Some(JsonValue::Array(dcs)) = ed.get("documentChanges") {
+    let mut dc_out = Vec::new();
+    for dc in dcs {
+      if dc.get("kind").is_some() { return Err(LspError::Protocol("workspace resource operation rejected")); }
+      let du = dc.get("textDocument").and_then(|t| t.get("uri")).and_then(JsonValue::as_str).ok_or(LspError::Protocol("missing textDocument.uri"))?;
+      if norm_uri(du) != target { return Err(LspError::Protocol("cross-URI workspace edit rejected")); }
+      dc_out.extend(parse_text_edits(dc.get("edits"))?);
+    }
+    return Ok(dc_out);
+  }
+  Ok(ch)
+}
+
+fn ranges_overlap(a: LspRange, b: LspRange) -> bool {
+  let pt = |p: LspPosition| (p.line, p.character);
+  (pt(a.start) == pt(a.end) && pt(b.start) == pt(b.end) && pt(a.start) == pt(b.start)) || (pt(a.start) < pt(b.end) && pt(b.start) < pt(a.end))
+}
+
 fn parse_diags(items: &[JsonValue]) -> Vec<RawLspDiagnostic> {
   items.iter().filter_map(|it| {
-    let r = it.get("range")?;
-    let (s, e) = (r.get("start")?, r.get("end")?);
-    let range = LspRange {
-      start: LspPosition { line: s.get("line")?.as_u32()?, character: s.get("character")?.as_u32()? },
-      end: LspPosition { line: e.get("line")?.as_u32()?, character: e.get("character")?.as_u32()? },
-    };
+    let range = parse_range(it.get("range")?)?;
     let severity = it.get("severity").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(1);
     let code = it.get("code").and_then(|c| c.as_str().map(str::to_owned).or_else(|| c.as_i64().map(|i| i.to_string())));
     Some(RawLspDiagnostic { range, severity, code, source: it.get("source").and_then(JsonValue::as_str).map(str::to_owned), message: it.get("message").and_then(JsonValue::as_str).unwrap_or("").to_owned() })
   }).collect()
 }
 
-fn norm_uri(uri: &str) -> String {
-  let s = uri.replace("%3a", ":").replace("%3A", ":");
+#[must_use]
+pub fn norm_uri(uri: &str) -> String {
+  const HEX: &[u8; 16] = b"0123456789ABCDEF";
+  let hx = |b: u8| match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
+  let (bytes, mut out, mut i) = (uri.as_bytes(), Vec::with_capacity(uri.len()), 0);
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      if let (Some(hi), Some(lo)) = (hx(bytes[i + 1]), hx(bytes[i + 2])) {
+        let v = (hi << 4) | lo;
+        if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') { out.push(v); }
+        else { out.extend_from_slice(&[b'%', HEX[usize::from(hi)], HEX[usize::from(lo)]]); }
+        i += 3; continue;
+      }
+    }
+    out.push(bytes[i]); i += 1;
+  }
+  let mut s = String::from_utf8(out).unwrap_or_else(|_| uri.to_owned()).replace("%3A", ":");
+  if s.len() >= 17 && s.as_bytes()[..17].eq_ignore_ascii_case(b"file://localhost/") { s = format!("file:///{}", &s[17..]); }
   if let Some(r) = s.strip_prefix("file:///") {
     if r.len() >= 2 && r.as_bytes()[0].is_ascii_alphabetic() && r.as_bytes()[1] == b':' {
       return format!("file:///{}{}", char::from(r.as_bytes()[0]).to_ascii_uppercase(), &r[1..]);
@@ -593,7 +936,9 @@ mod tests {
 
     // Saturated w_tx(256) shutdown must not deadlock lsp-w
     let (gate, sat_r) = (Arc::new((Mutex::new(false), Condvar::new())), MemPipe::default());
-    let mut sh_h = LspServerHandle::start(LspSpawnConfig::new("s", PathBuf::from("/s"), Vec::new(), "file:///w", PathBuf::from(".")), sat_r.clone(), GateW(Arc::clone(&gate)), None, None)?;
+    let mut sat_cfg = LspSpawnConfig::new("s", PathBuf::from("/s"), Vec::new(), "file:///w", PathBuf::from("."));
+    sat_cfg.rpc_timeout = Duration::from_millis(20);
+    let mut sh_h = LspServerHandle::start(sat_cfg, sat_r.clone(), GateW(Arc::clone(&gate)), None, None)?;
     let big = JsonValue::Str("x".repeat(70_000));
     let mut full = false;
     for _ in 0..300 {
@@ -604,6 +949,47 @@ mod tests {
     let unblocker = thread::spawn({ let g = Arc::clone(&gate); move || { thread::sleep(Duration::from_millis(10)); *lk(&g.0) = true; g.1.notify_all(); sat_r.close(); } });
     sh_h.shutdown();
     let _ = unblocker.join();
+    Ok(())
+  }
+
+  #[test]
+  fn semantic_ops_shortcircuit_and_cross_uri_rejection() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(norm_uri("file://localhost/c%3a/my%20dir/%61%2ejson"), "file:///C:/my%20dir/a.json");
+    assert_eq!(norm_uri("file:///C:/caf%c3%a9/x%7e1.json"), "file:///C:/caf%C3%A9/x~1.json");
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut b, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _ = rd()?;
+      write_content_length_frame(&mut sw, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8","hoverProvider":true,"definitionProvider":true,"codeActionProvider":true,"documentFormattingProvider":true}}}"#)?, &mut b)?;
+      let _ = rd()?;
+      let hv = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(hv.get("id").cloned().unwrap_or(JsonValue::Null), obj([("contents", obj([("kind", "markdown".into()), ("value", format!("🦀{}", "a".repeat(5000)).into())]))])), &mut b)?;
+      let df = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(df.get("id").cloned().unwrap_or(JsonValue::Null), parse_json(r#"[{"targetUri":"file:///w/b.json","targetSelectionRange":{"start":{"line":2,"character":1},"end":{"line":2,"character":4}}}]"#)?), &mut b)?;
+      let ca_bad = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(ca_bad.get("id").cloned().unwrap_or(JsonValue::Null), parse_json(r#"[{"kind":"source.fixAll","edit":{"changes":{"file:///w/evil.json":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"}]}}}]"#)?), &mut b)?;
+      let ca_ok = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(ca_ok.get("id").cloned().unwrap_or(JsonValue::Null), parse_json(r#"[{"kind":"source.fixAll","edit":{"changes":{"file:///c%3a/w/%61.json":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"{}"}]}}}]"#)?), &mut b)?;
+      let fm = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(fm.get("id").cloned().unwrap_or(JsonValue::Null), parse_json(r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"{}\n"}]"#)?), &mut b)?;
+      assert_eq!(rd()?.get("method").and_then(JsonValue::as_str), Some("textDocument/didSave"));
+      let sd = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut b)?;
+      drop(rd); let _ = read_content_length_frame(&mut sr, &mut rb); sc.close(); Ok(())
+    });
+    let mut h = LspServerHandle::from_io(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone())?;
+    let p0 = LspPosition { line: 0, character: 0 };
+    assert_eq!(h.references("file:///C:/w/a.json", p0)?, Vec::new());
+    let hov = h.hover("file:///C:/w/a.json", p0)?.ok_or("hover")?;
+    assert!(hov.len() <= 4096 && hov.ends_with("..."));
+    assert_eq!(h.goto_definition("file:///C:/w/a.json", p0)?.len(), 1);
+    assert!(matches!(h.code_action_edits("file:///C:/w/a.json", LspRange { start: p0, end: p0 }), Err(LspError::Protocol(_))));
+    assert_eq!(h.code_action_edits("file:///C:/w/a.json", LspRange { start: p0, end: p0 })?.len(), 1);
+    assert_eq!(h.formatting_edits("file:///C:/w/a.json")?.len(), 1);
+    h.did_save("file:///C:/w/a.json")?;
+    h.shutdown(); c2s.close(); let _ = srv.join();
     Ok(())
   }
 }

@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+kvor-json = { path = "../kvor-json" }
+kvor-lsp = { path = "../kvor-lsp" }
+kvor-core = { path = "../kvor-core" }
 
 [lints]
 workspace = true
