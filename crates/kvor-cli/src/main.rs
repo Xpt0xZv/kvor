@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
-//! `kvor` zero-dependency CLI (`doctor`, `check`).
+//! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`).
 
-use kvor_core::{CheckReport, DoctorToolReport, KvorError, is_safe_cli_rel_probe, run_check, run_doctor};
+use kvor_core::{AllowedRoots, CheckReport, DoctorToolReport, KvorError, WorkspaceSession, is_safe_cli_rel_probe, run_check, run_doctor};
 use kvor_json::{JsonValue, obj, to_json_string};
+use kvor_mcp::run_stdio_server;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--json]\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...]\n    kvor --version | --help";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Cmd { Help, Version, Doctor(bool), Check(Vec<PathBuf>, Option<PathBuf>, bool) }
+enum Cmd { Help, Version, Doctor(bool), Check(Vec<PathBuf>, Option<PathBuf>, bool), Mcp(Option<PathBuf>, Vec<PathBuf>) }
 
 fn main() -> ExitCode {
   let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -36,8 +38,13 @@ fn main() -> ExitCode {
       let ws = ws_opt.unwrap_or_else(|| cwd.clone());
       let targets: Vec<PathBuf> = paths.into_iter().map(|p| {
         if is_safe_cli_rel_probe(&p) {
+          if fs::symlink_metadata(ws.join(&p)).is_ok() { return p; }
           let from_cwd = cwd.join(&p);
-          if fs::symlink_metadata(&from_cwd).is_ok() { return from_cwd; }
+          if cwd != ws && fs::symlink_metadata(&from_cwd).is_ok() {
+            if let (Ok(wc), Ok(fc)) = (fs::canonicalize(&ws), fs::canonicalize(&from_cwd)) {
+              if fc.starts_with(&wc) { return from_cwd; }
+            }
+          }
         }
         p
       }).collect();
@@ -54,6 +61,25 @@ fn main() -> ExitCode {
           ExitCode::from(2)
         }
       }
+    }
+    Cmd::Mcp(ws_opt, roots) => {
+      let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
+      let ws = ws_opt.unwrap_or(cwd);
+      let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
+      let allowed = match allowed {
+        Ok(a) => a,
+        Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
+      };
+      let session = match WorkspaceSession::new(allowed, &ws) {
+        Ok(s) => Arc::new(s),
+        Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
+      };
+      let stdin = BufReader::with_capacity(64 * 1024, io::stdin().lock());
+      if let Err(e) = run_stdio_server(stdin, io::stdout().lock(), session) {
+        eprintln!("error: {}", clean_term(&e.to_string()));
+        return ExitCode::from(2);
+      }
+      ExitCode::SUCCESS
     }
   }
 }
@@ -93,6 +119,29 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
         paths.push(PathBuf::from(&args[i])); i += 1;
       }
       if paths.is_empty() { Err("`kvor check` requires <path...>".into()) } else { Ok(Cmd::Check(paths, ws, json)) }
+    }
+    "mcp" => {
+      let (mut ws, mut roots, mut i) = (None, Vec::new(), 1);
+      while i < args.len() {
+        let s = args[i].to_str().ok_or("invalid UTF-8")?;
+        match s {
+          "-h" | "--help" => return Ok(Cmd::Help),
+          "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
+          "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
+          _ if s.starts_with("--workspace=") => {
+            let d = &s["--workspace=".len()..];
+            if d.is_empty() { return Err("empty --workspace=".into()); }
+            ws = Some(PathBuf::from(d)); i += 1;
+          }
+          _ if s.starts_with("--allowed-root=") || s.starts_with("--allowed-roots=") => {
+            let (_, d) = s.split_once('=').unwrap_or(("", ""));
+            if d.is_empty() { return Err("empty --allowed-root=".into()); }
+            roots.push(PathBuf::from(d)); i += 1;
+          }
+          _ => return Err(format!("unknown argument `{s}`")),
+        }
+      }
+      Ok(Cmd::Mcp(ws, roots))
     }
     x => Err(format!("unknown subcommand `{x}`")),
   }

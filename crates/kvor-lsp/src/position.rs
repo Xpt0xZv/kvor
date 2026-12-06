@@ -14,7 +14,7 @@ impl OneBasedLine {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DocVersion(NonZeroI32);
 impl DocVersion {
-  pub const INITIAL: Self = Self(NonZeroI32::MIN);
+  pub const INITIAL: Self = match NonZeroI32::new(1) { Some(n) => Self(n), None => Self(NonZeroI32::MAX) };
   #[must_use] pub const fn get(self) -> i32 { self.0.get() }
   #[must_use] pub const fn next(self) -> Self { match NonZeroI32::new(self.0.get().saturating_add(1)) { Some(n) => Self(n), None => self } }
 }
@@ -75,6 +75,12 @@ impl TextBuffer {
 
   #[must_use] pub fn as_str(&self) -> &str { &self.0.text }
   #[must_use] pub fn line_count(&self) -> usize { self.0.starts.len() }
+  #[must_use]
+  pub fn resident_bytes(&self) -> usize {
+    self.0.text.len()
+      .saturating_add(self.0.starts.len().saturating_mul(std::mem::size_of::<u32>()))
+      .saturating_add(self.0.checkpoints.len().saturating_mul(std::mem::size_of::<LineCheckpoint>()))
+  }
 
   #[must_use]
   pub fn line_bounds(&self, l: usize) -> Option<(usize, usize)> {
@@ -250,13 +256,21 @@ impl SymbolAnchor<'_> {
     for d in [0isize, -1, 1, -2, 2] {
       let Some(ci) = tgt.checked_add_signed(d).filter(|&i| i <= mx) else { continue };
       let Some((ls, le)) = buf.line_bounds(ci) else { continue };
-      let hits = ident_hits(&buf.0.text[ls..le], sym);
+      let max_hits = if self.occurrence == 0 && self.col_hint.is_some() { usize::MAX } else { self.occurrence.saturating_add(1) };
+      let hits = ident_hits(&buf.0.text[ls..le], sym, max_hits);
       if hits.is_empty() { continue; }
       let rel = if self.occurrence > 0 {
         let Some(&m) = hits.get(self.occurrence) else { continue };
         m
       } else if let Some(h) = self.col_hint {
-        hits.iter().copied().min_by_key(|&r| buf.byte_offset_to_lsp(ls + r, enc).character.abs_diff(h)).unwrap_or(hits[0])
+        let h_rel = buf.lsp_to_byte_offset(LspPosition { line: u32::try_from(ci).unwrap_or(0), character: h }, enc).saturating_sub(ls);
+        let idx = hits.partition_point(|&r| r < h_rel);
+        match (idx.checked_sub(1).and_then(|k| hits.get(k)), hits.get(idx)) {
+          (Some(&l), Some(&r)) => if h_rel.abs_diff(l) <= h_rel.abs_diff(r) { l } else { r },
+          (Some(&l), None) => l,
+          (None, Some(&r)) => r,
+          (None, None) => hits[0],
+        }
       } else { hits[0] };
       let bo = ls + rel;
       let lp = buf.byte_offset_to_lsp(bo, enc);
@@ -285,11 +299,15 @@ impl SymbolAnchor<'_> {
 }
 
 fn ic(c: char) -> bool { c.is_alphanumeric() || c == '_' || c == '$' }
-fn ident_hits(line: &str, id: &str) -> Vec<usize> {
+fn ident_hits(line: &str, id: &str, max_hits: usize) -> Vec<usize> {
+  if max_hits == 0 { return Vec::new(); }
   let (mut hits, mut f, cl, cr) = (Vec::new(), 0, id.chars().next().is_some_and(ic), id.chars().next_back().is_some_and(ic));
   while let Some(r) = line[f..].find(id) {
     let (s, e) = (f + r, f + r + id.len());
-    if (!cl || line[..s].chars().next_back().is_none_or(|c| !ic(c))) && (!cr || line[e..].chars().next().is_none_or(|c| !ic(c))) { hits.push(s); }
+    if (!cl || line[..s].chars().next_back().is_none_or(|c| !ic(c))) && (!cr || line[e..].chars().next().is_none_or(|c| !ic(c))) {
+      hits.push(s);
+      if hits.len() >= max_hits { break; }
+    }
     f = s + line[s..].chars().next().map_or(1, char::len_utf8);
   }
   hits

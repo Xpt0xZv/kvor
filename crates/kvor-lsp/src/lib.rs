@@ -5,8 +5,8 @@ pub mod actor;
 pub mod position;
 
 pub use actor::{
-    BatchDoc, CircuitBreaker, LspError, LspServerHandle, LspSpawnConfig, RawLspDiagnostic,
-    SCRUB_ENV, ServerCapabilities, scrub_command_env,
+    BatchDoc, CircuitBreaker, LspError, LspLocation, LspServerHandle, LspSpawnConfig, LspTextEdit,
+    RawLspDiagnostic, SCRUB_ENV, ServerCapabilities, norm_uri, scrub_command_env,
 };
 pub use position::{
     ByteSpan, DocVersion, LspPosition, LspRange, OneBasedLine, PositionEncoding, ResolvedAnchor,
