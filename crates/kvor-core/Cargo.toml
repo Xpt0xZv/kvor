@@ -1,0 +1,14 @@
+[package]
+name = "kvor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kvor-json = { path = "../kvor-json" }
+kvor-lsp = { path = "../kvor-lsp" }
+
+[lints]
+workspace = true
