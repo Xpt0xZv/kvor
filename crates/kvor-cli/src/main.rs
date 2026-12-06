@@ -1,21 +1,22 @@
 #![forbid(unsafe_code)]
 //! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`).
 
-use kvor_core::{AllowedRoots, CheckReport, DoctorToolReport, KvorError, WorkspaceSession, is_safe_cli_rel_probe, run_check, run_doctor};
+use kvor_core::{AllowedRoots, CheckReport, DoctorToolReport, KvorError, StatsReport, StatsStore, WorkspaceId, WorkspaceSession, is_safe_cli_rel_probe, run_check, run_doctor};
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::run_stdio_server;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...]\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor --version | --help";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Cmd { Help, Version, Doctor(bool), Check(Vec<PathBuf>, Option<PathBuf>, bool), Mcp(Option<PathBuf>, Vec<PathBuf>) }
+enum Cmd { Help, Version, Doctor(bool), Check(Vec<PathBuf>, Option<PathBuf>, bool), Mcp(Option<PathBuf>, Vec<PathBuf>), Stats(bool, Option<PathBuf>, bool) }
 
 fn main() -> ExitCode {
   let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -81,12 +82,35 @@ fn main() -> ExitCode {
       }
       ExitCode::SUCCESS
     }
+    Cmd::Stats(json, ws, reset) => run_stats(json, ws.as_deref(), reset),
+  }
+}
+
+#[allow(clippy::print_stdout)]
+fn run_stats(json: bool, ws: Option<&Path>, reset: bool) -> ExitCode {
+  let se = |e: io::Error| ("stats_error", e.to_string());
+  let r: Result<(), (&str, String)> = (|| {
+    let st = StatsStore::from_env().map_err(se)?;
+    if reset {
+      st.reset().map_err(se)?;
+      return if json { write_json_out(&obj([("status", "ok".into()), ("reset", true.into())])).map_err(se) } else { println!("kvor {VERSION} reset."); Ok(()) };
+    }
+    let rep = st.query(ws.map(WorkspaceId::resolve_dir).transpose().map_err(|e| ("path_error", e.to_string()))?.as_ref()).map_err(se)?;
+    if json { write_json_out(&rep.to_json()).map_err(se) } else { print!("{}", fmt_stats(&rep)); Ok(()) }
+  })();
+  match r {
+    Ok(()) => ExitCode::SUCCESS,
+    Err((c, m)) => {
+      let m = clean_term(&m);
+      if json { let _ = write_json_out(&obj([("status", "error".into()), ("code", c.into()), ("message", m.into())])); } else { eprintln!("error: {m}"); }
+      ExitCode::from(2)
+    }
   }
 }
 
 fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
-  let f = args.first().ok_or("missing subcommand")?.to_str().ok_or("invalid UTF-8")?;
-  match f {
+  let subcmd = args.first().ok_or("missing subcommand")?.to_str().ok_or("invalid UTF-8")?;
+  match subcmd {
     "-h" | "--help" | "help" => Ok(Cmd::Help),
     "-V" | "-v" | "--version" | "version" => Ok(Cmd::Version),
     "doctor" => {
@@ -143,6 +167,20 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
       }
       Ok(Cmd::Mcp(ws, roots))
     }
+    "stats" => {
+      let (mut json_out, mut ws_dir, mut reset_flag, mut args_iter) = (false, None, false, args[1..].iter());
+      while let Some(arg) = args_iter.next() {
+        match arg.to_str().ok_or("invalid UTF-8")? {
+          "-h" | "--help" => return Ok(Cmd::Help),
+          "--json" => json_out = true,
+          "--reset" => reset_flag = true,
+          "--workspace" => ws_dir = Some(args_iter.next().ok_or("missing dir")?.into()),
+          flag if flag.starts_with("--workspace=") && flag.len() > 12 => ws_dir = Some(flag[12..].into()),
+          flag => return Err(format!("unknown `{flag}`")),
+        }
+      }
+      if reset_flag && ws_dir.is_some() { Err("bad flags".into()) } else { Ok(Cmd::Stats(json_out, ws_dir, reset_flag)) }
+    }
     x => Err(format!("unknown subcommand `{x}`")),
   }
 }
@@ -158,6 +196,34 @@ fn write_json_out(v: &JsonValue) -> io::Result<()> {
 
 #[allow(clippy::print_stdout)] fn print_version() { println!("kvor {VERSION}"); }
 #[allow(clippy::print_stdout)] fn print_help() { println!("{USAGE}"); }
+
+fn fmt_stats(rep: &StatsReport) -> String {
+  let (tot, (hit_pct, avg_us, red_pct)) = (rep.totals.0, rep.totals.rates());
+  let scope = rep.workspace_filter.as_ref().map_or_else(
+    || format!("workspaces: {}", rep.workspaces.len()),
+    |ws| clean_term(&format!("{}#{}", ws.leaf, ws.hash.get(..8).unwrap_or(&ws.hash))),
+  );
+  let mut out = format!(
+    "kvor {VERSION} telemetry ({scope})\nCalls: {} (errors: {}) | VFS Hit: {hit_pct:.1}% ({}/{}) | Latency: avg {avg_us}us max {}us | Wire: {}/{} B\nTokens: {} used | {} saved | Net Reduction: {red_pct:.1}%\n",
+    tot[0], tot[1], tot[2], tot[3], tot[5], tot[6], tot[7], tot[8], tot[9]
+  );
+  if tot[0] == 0 {
+    out.push_str("(no recorded MCP tool calls)\n");
+    return out;
+  }
+  out.push_str("\nBy MCP Tool / Child LSP:\n  BUCKET                 CALLS   ERR   HIT%  AVG_US     USED    SAVED   RED%\n");
+  let write_row = |buf: &mut String, label: &str, row: &kvor_core::CounterRow| {
+    let (hp, av, rp) = row.rates();
+    let _ = writeln!(buf, "  {label:<20} {:>7} {:>5} {hp:>5.1}% {av:>7} {:>8} {:>8} {rp:>5.1}%", row.0[0], row.0[1], row.0[8], row.0[9]);
+  };
+  for (tool, row) in &rep.by_mcp_tool {
+    write_row(&mut out, &clean_term(tool), row);
+  }
+  for ((lsp, lang), row) in &rep.by_lsp_language {
+    write_row(&mut out, &format!("{}/{}", clean_term(lsp), clean_term(lang)), row);
+  }
+  out
+}
 
 #[allow(clippy::print_stdout)]
 fn print_doctor(reps: &[DoctorToolReport]) {
@@ -196,8 +262,12 @@ mod tests {
   #[test]
   fn cli_and_live_tvek_smoke() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(parse_cli(&["doctor".into(), "--json".into()])?, Cmd::Doctor(true));
+    assert!(parse_cli(&["stats".into(), "--json".into(), "--workspace=d".into()])? == Cmd::Stats(true, Some("d".into()), false) && parse_cli(&["stats".into(), "--reset".into()]).is_ok() && parse_cli(&["stats".into(), "--reset".into(), "--workspace=d".into()]).is_err());
     assert_eq!(clean_term("a\x1b[31mb\u{202E}c"), "a[31mbc");
     let t = Tmp::new()?;
+    let st = StatsStore::new(t.0.join("st"))?;
+    assert!(fmt_stats(&st.query(None)?).contains("Calls: 0"));
+    assert!(fmt_stats(&st.query(Some(&WorkspaceId { leaf: "w".into(), hash: "abc".into() }))?).contains("w#abc"));
     let (ok_f, bad_f, env_f, xml_f) = (t.0.join("ok.json"), t.0.join("bad.json"), t.0.join(".env"), t.0.join("a.xml"));
     fs::write(&ok_f, "{\"ok\": true}\n")?; fs::write(&bad_f, "{\"bad\": }\n")?; fs::write(&env_f, "K=1\n")?;
     assert_eq!(run_doctor().len(), 4);

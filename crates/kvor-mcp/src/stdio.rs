@@ -1,11 +1,12 @@
 use crate::schema::tools_list_result;
 use crate::tools::dispatch_tool_call;
-use kvor_core::WorkspaceSession;
+use kvor_core::{Trace, WorkspaceSession, with_call_trace};
 use kvor_json::framing::MAX_HEADER_BYTES;
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_response_err, rpc_response_ok, write_json};
 use std::fmt;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -27,6 +28,8 @@ impl fmt::Display for McpWireError {
 impl std::error::Error for McpWireError {}
 impl From<io::Error> for McpWireError { fn from(v: io::Error) -> Self { Self::Io(v) } }
 
+type PendingCall = (Arc<Trace>, bool, Duration);
+
 pub struct McpDispatcher { session: Arc<WorkspaceSession> }
 impl McpDispatcher {
   #[must_use] pub fn new(session: Arc<WorkspaceSession>) -> Self { Self { session } }
@@ -42,29 +45,43 @@ impl McpDispatcher {
   }
 
   fn one(&self, msg: &JsonValue) -> Option<JsonValue> {
-    if !matches!(msg, JsonValue::Object(_)) { return Some(rpc_response_err(JsonValue::Null, -32600, "Invalid Request")); }
+    let (rep, pending) = self.eval_one(msg)?;
+    if let Some((tr, err, dur)) = pending {
+      self.session.telemetry().record_mcp(&tr, err, dur, None, msg, &rep);
+    }
+    Some(rep)
+  }
+
+  fn eval_one(&self, msg: &JsonValue) -> Option<(JsonValue, Option<PendingCall>)> {
+    if !matches!(msg, JsonValue::Object(_)) { return Some((rpc_response_err(JsonValue::Null, -32600, "Invalid Request"), None)); }
     let id_opt = msg.get("id").cloned();
     if msg.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
-      return Some(rpc_response_err(id_opt.unwrap_or(JsonValue::Null), -32600, "Invalid Request"));
+      return Some((rpc_response_err(id_opt.unwrap_or(JsonValue::Null), -32600, "Invalid Request"), None));
     }
-    let Some(m) = msg.get("method").and_then(JsonValue::as_str) else { return id_opt.map(|id| rpc_response_err(id, -32600, "Invalid Request")) };
+    let Some(m) = msg.get("method").and_then(JsonValue::as_str) else {
+      return id_opt.map(|id| (rpc_response_err(id, -32600, "Invalid Request"), None));
+    };
     let id = id_opt?;
     match m {
       "initialize" => {
         let pv = msg.get("params").and_then(|p| p.get("protocolVersion")).and_then(JsonValue::as_str)
           .filter(|&v| matches!(v, "2024-11-05" | "2025-03-26" | "2025-06-18")).unwrap_or("2025-06-18");
-        Some(rpc_response_ok(id, obj([
+        Some((rpc_response_ok(id, obj([
           ("protocolVersion", pv.into()), ("capabilities", obj([("tools", obj([("listChanged", false.into())]))])),
           ("serverInfo", obj([("name", "kvor".into()), ("version", env!("CARGO_PKG_VERSION").into())])),
-        ])))
+        ])), None))
       }
-      "ping" => Some(rpc_response_ok(id, obj(Vec::<(&str, JsonValue)>::new()))),
-      "tools/list" => Some(rpc_response_ok(id, tools_list_result())),
-      "tools/call" => match dispatch_tool_call(&self.session, msg.get("params")) {
-        Ok(r) => Some(rpc_response_ok(id, r)),
-        Err(e) => Some(rpc_response_err(id, -32602, e.0)),
-      },
-      _ => Some(rpc_response_err(id, -32601, "Method not found")),
+      "ping" => Some((rpc_response_ok(id, obj(Vec::<(&str, JsonValue)>::new())), None)),
+      "tools/list" => Some((rpc_response_ok(id, tools_list_result()), None)),
+      "tools/call" => {
+        let (t0, p) = (Instant::now(), msg.get("params"));
+        let (out, tr) = with_call_trace(self.session.active_workspace_id(), || dispatch_tool_call(&self.session, p));
+        let dur = t0.elapsed();
+        let err = out.as_ref().map_or(true, |v| v.get("isError").and_then(JsonValue::as_bool) == Some(true));
+        let rep = match out { Ok(r) => rpc_response_ok(id, r), Err(e) => rpc_response_err(id, -32602, e.0) };
+        Some((rep, Some((tr, err, dur))))
+      }
+      _ => Some((rpc_response_err(id, -32601, "Method not found"), None)),
     }
   }
 }
@@ -76,7 +93,38 @@ pub fn run_stdio_server<R: BufRead, W: Write>(mut reader: R, writer: W, session:
   let res = (|| -> Result<(), McpWireError> {
     while let Some((st, parsed)) = read_frame(&mut reader, &mut rb)? {
       match parsed {
-        Ok(v) => if let Some(rep) = disp.handle_value(&v) { write_mcp_frame(&mut bw, &rep, st, &mut wb)?; },
+        Ok(JsonValue::Array(batch)) => {
+          if batch.is_empty() || batch.len() > 64 {
+            write_mcp_frame(&mut bw, &rpc_response_err(JsonValue::Null, -32600, "Invalid Request"), st, &mut wb)?;
+          } else {
+            let (mut replies, mut deferred) = (Vec::with_capacity(batch.len()), Vec::new());
+            for item in &batch {
+              if let Some((rep, pending)) = disp.eval_one(item) {
+                if let Some(call) = pending {
+                  deferred.push((call, item, replies.len()));
+                }
+                replies.push(rep);
+              }
+            }
+            if !replies.is_empty() {
+              let arr_rep = JsonValue::Array(replies);
+              write_mcp_frame(&mut bw, &arr_rep, st, &mut wb)?;
+              if let JsonValue::Array(ref sent) = arr_rep {
+                for ((tr, err, dur), item, idx) in deferred {
+                  disp.session.telemetry().record_mcp_wire(&tr, err, dur, None, item, None, &sent[idx]);
+                }
+              }
+            }
+          }
+        }
+        Ok(v) => {
+          if let Some((rep, pending)) = disp.eval_one(&v) {
+            write_mcp_frame(&mut bw, &rep, st, &mut wb)?;
+            if let Some((tr, err, dur)) = pending {
+              disp.session.telemetry().record_mcp_wire(&tr, err, dur, Some(rb.trim_ascii()), &v, Some(&wb), &rep);
+            }
+          }
+        }
         Err(()) => write_mcp_frame(&mut bw, &rpc_response_err(JsonValue::Null, -32700, "Parse error"), st, &mut wb)?,
       }
       if rb.capacity() > 1_048_576 { rb.shrink_to(65_536); }
@@ -137,4 +185,80 @@ pub fn write_mcp_frame<W: Write>(w: &mut W, val: &JsonValue, style: WireStyle, s
     WireStyle::ContentLength => { write!(w, "Content-Length: {}\r\n\r\n", sc.len())?; w.write_all(sc)?; }
   }
   w.flush().map_err(McpWireError::from)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  #[test]
+  fn wire_purity_and_privacy() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = std::env::temp_dir().join(format!("km-{}", std::process::id()));
+    let (ws_dir, stats_dir) = (temp_dir.join("secret_parent/repo"), temp_dir.join("stats"));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&ws_dir)?;
+    std::fs::write(ws_dir.join("secret_cfg.json"), format!("{{\"secret_key\":\"secret_val\",\"pad\":\"{}\"}}\n", "abcd ".repeat(200)))?;
+    let store = kvor_core::StatsStore::new(stats_dir.clone())?;
+    let session = Arc::new(WorkspaceSession::new(kvor_core::AllowedRoots::new([&ws_dir])?, &ws_dir)?.with_stats_store(store.clone()));
+    let has_tvek = kvor_core::resolve_tool(kvor_core::ToolId::Tvek).is_some();
+    let mut input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_diagnostics\",\"arguments\":{\"path\":\"secret_cfg.json\"}}}\n".repeat(usize::from(has_tvek) * 2);
+    input += "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_workspace\",\"arguments\":{\"path\":\"missing_dir\"}}}\n";
+    let mut wire_out = Vec::new();
+    run_stdio_server(io::Cursor::new(input), &mut wire_out, session)?;
+    for line in String::from_utf8(wire_out)?.lines() {
+      if let JsonValue::Object(fields) = kvor_json::parse_json(line)? {
+        assert!(fields.iter().all(|(key, _)| matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error")));
+      }
+    }
+    let report = store.query(None)?;
+    assert_eq!(report.by_mcp_tool["set_workspace"].0[1], 1);
+    if has_tvek {
+      assert!(report.totals.0[9] > 0 && report.totals.0[2] >= 1);
+    }
+    for entry in std::fs::read_dir(&stats_dir)? {
+      let raw = std::fs::read_to_string(entry?.path())?;
+      assert!(!raw.contains("secret_parent") && !raw.contains("secret_cfg") && !raw.contains("secret_val"));
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+  }
+
+  #[test]
+  fn stdout_flushes_before_telemetry_disk_write() -> Result<(), Box<dyn std::error::Error>> {
+    struct FlushSpy {
+      buf: Vec<u8>,
+      stats_dir: std::path::PathBuf,
+      saw_pre_telemetry_flush: bool,
+    }
+    impl Write for FlushSpy {
+      fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+      }
+      fn flush(&mut self) -> io::Result<()> {
+        let has_shard = std::fs::read_dir(&self.stats_dir)
+          .is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("live-")));
+        if !self.buf.is_empty() && !has_shard {
+          self.saw_pre_telemetry_flush = true;
+        }
+        Ok(())
+      }
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!("km-order-{}", std::process::id()));
+    let (ws_dir, stats_dir) = (temp_dir.join("ws"), temp_dir.join("stats"));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&ws_dir)?;
+    let store = kvor_core::StatsStore::new(stats_dir.clone())?;
+    let session = Arc::new(WorkspaceSession::new(kvor_core::AllowedRoots::new([&ws_dir])?, &ws_dir)?.with_stats_store(store.clone()));
+    let req_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_workspace\",\"arguments\":{\"path\":\".\"}}}\n";
+    let mut spy = FlushSpy { buf: Vec::new(), stats_dir, saw_pre_telemetry_flush: false };
+    run_stdio_server(io::Cursor::new(req_line), &mut spy, session)?;
+    assert!(spy.saw_pre_telemetry_flush, "MCP frame must flush to stdout before first telemetry shard write");
+    let out_trimmed = spy.buf.trim_ascii();
+    let totals = store.query(None)?.totals;
+    assert_eq!(totals.0[6], req_line.trim_ascii().len() as u64);
+    assert_eq!(totals.0[7], out_trimmed.len() as u64);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+  }
 }

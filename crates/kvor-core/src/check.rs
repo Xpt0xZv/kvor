@@ -2,6 +2,7 @@ use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
   is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
+use crate::telemetry::trace_hit;
 use crate::toolchain::{ToolId, resolve_tool};
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{
@@ -171,6 +172,7 @@ pub(crate) fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Re
     while chunk.len() < MAX_CHUNK_FILES && bytes < MAX_CHUNK_BYTES {
       let Some(t) = it.next() else { break };
       let buf = TextBuffer::from_string(read_utf8(t.path.canonical())?);
+      trace_hit(false);
       let len = buf.as_str().len();
       if !chunk.is_empty() && bytes + len > MAX_CHUNK_BYTES {
         pending = Some((t, buf));
