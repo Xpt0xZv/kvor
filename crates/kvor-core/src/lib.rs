@@ -2,23 +2,52 @@
 //! Workspace confinement, safe tool discovery, and multi-LSP diagnostic runner.
 
 pub mod check;
+pub mod diagnostics;
 pub mod fixes;
 pub mod path;
+pub mod routing;
+pub mod scanner;
 pub mod telemetry;
 pub mod toolchain;
+pub mod trust;
 pub mod vfs;
 
-pub use check::{CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, route_extension, run_check};
+pub use check::{
+    CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, route_extension, run_check,
+    run_check_with_limit, run_check_with_trust,
+};
+pub use diagnostics::{
+    DiagFingerprint, DiagnosticKey, classify_diagnostic_delta, diagnostic_fingerprint,
+    diagnostic_key, fnv1a_64, merge_and_dedup_diagnostics, merge_source_label,
+};
 pub use fixes::SafeFixReport;
 pub use path::{
     AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, file_uri_to_path,
     file_uri_to_path_with_roots, has_reserved_device_name, is_safe_cli_rel_probe,
     path_to_file_uri, strip_windows_verbatim_prefix,
 };
-pub use telemetry::{CounterRow, StatsReport, StatsStore, TelemetryRecorder, Trace, WorkspaceId, estimate_tokens, estimate_tokens_bytes, trace_base, with_call_trace};
-pub use toolchain::{DoctorToolReport, ResolvedTool, ToolId, ToolSource, resolve_tool, run_doctor};
+pub use routing::{ROUTABLE_LANG_COUNT, RouteSpec, resolve_subroot, root_markers, route_path};
+pub use scanner::{
+    DEFAULT_SCAN_INTERVAL, IgnoreStack, MAX_IGNORE_FILE_BYTES, MAX_PATTERN_BYTES,
+    MAX_PATTERN_STARS, MAX_RULES_PER_FILE, MAX_SCAN_STATS, MAX_TOTAL_RULES, MAX_TRACKED_STAMPS,
+    MAX_WALK_DEPTH, PRUNED, is_pruned_dir_name, match_segment,
+};
+pub use telemetry::{
+    CounterRow, StatsReport, StatsStore, TelemetryRecorder, Trace, WorkspaceId, estimate_tokens,
+    estimate_tokens_bytes, trace_base, with_call_trace,
+};
+pub use toolchain::{
+    DoctorToolReport, ResolvedTool, ToolId, ToolSource, resolve_tool, resolve_tool_in_dirs,
+    run_doctor,
+};
+pub use trust::{
+    MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES, TRUST_STORE_FILE_NAME, TrustPolicy,
+    TrustRoot, TrustRootError, TrustStoreError, add_trusted_root, default_kvor_dir, load_store,
+    remove_trusted_root, strip_control_and_bidi, untrusted_hint, write_store,
+};
 pub use vfs::{
-    CustomSpawner, HunkEdit, InspectSymbolReport, LEASE_TIMEOUT, MAX_FULL_CONTENT_LINES,
-    MAX_HUNK_EDITS, MAX_OVERLAY_BYTES, SymbolLocation, ValidateEditReport, WorkspaceSession,
-    WorkspaceSummary, apply_hunk_edits, apply_lsp_text_edits,
+    CustomSpawner, DEFAULT_MAX_LSP_PROCS, HunkEdit, InspectSymbolReport, LEASE_TIMEOUT,
+    MAX_FULL_CONTENT_LINES, MAX_HUNK_EDITS, MAX_MAX_LSP_PROCS, MAX_OVERLAY_BYTES,
+    MIN_MAX_LSP_PROCS, SymbolLocation, ValidateEditReport, WorkspaceSession, WorkspaceSummary,
+    apply_hunk_edits, apply_lsp_text_edits,
 };

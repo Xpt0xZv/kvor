@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-use kvor_core::{ToolId, resolve_tool};
-use kvor_json::{JsonValue, parse_json_bytes};
-use std::{fs, path::PathBuf, process::Command, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use kvor_core::{TRUST_STORE_FILE_NAME, ToolId, TrustRoot, add_trusted_root, load_store, resolve_tool};
+use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_request, to_json_string};
+use std::{fs, io::Write as _, path::PathBuf, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 struct Tmp(PathBuf);
 impl Tmp {
@@ -16,7 +16,7 @@ impl Drop for Tmp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } 
 fn cli_doctor_check_batch_tvek_and_cwd_decoy_e2e() -> Result<(), Box<dyn std::error::Error>> {
   let bin = env!("CARGO_BIN_EXE_kvor");
   let doc = Command::new(bin).args(["doctor", "--json"]).output()?;
-  assert_eq!((doc.status.code(), parse_json_bytes(&doc.stdout)?.get("tools").and_then(JsonValue::as_array).map(<[JsonValue]>::len)), (Some(0), Some(4)));
+  assert_eq!((doc.status.code(), parse_json_bytes(&doc.stdout)?.get("tools").and_then(JsonValue::as_array).map(<[JsonValue]>::len)), (Some(0), Some(ToolId::ALL.len())));
   let root = Tmp::new()?;
   let ws = root.0.join("ws"); fs::create_dir_all(&ws)?;
   fs::write(ws.join("ok.json"), "{\"valid\":[1,2]}\n")?; fs::write(ws.join("bad.json"), "{\"broken\": }\n")?; fs::write(root.0.join("out_secret_host.json"), "{}\n")?;
@@ -93,5 +93,157 @@ fn cli_doctor_check_batch_tvek_and_cwd_decoy_e2e() -> Result<(), Box<dyn std::er
   fs::write(ws.join("tvek.cmd"), "@exit /b 99\r\n")?; fs::copy(bin, ws.join(if cfg!(windows) { "tvek.exe" } else { "tvek" }))?;
   let p = Command::new(bin).current_dir(&ws).env("PATH", ".").env("USERPROFILE", &home).env("HOME", &home).args(["check", "ok.json", "--json"]).output()?;
   assert_eq!((p.status.code(), parse_json_bytes(&p.stdout)?.get("code").and_then(JsonValue::as_str)), (Some(2), Some("tool_not_installed")));
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> Result<(), Box<dyn std::error::Error>> {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let root = Tmp::new()?;
+  let (home, stats_dir, bin_dir) = (root.0.join("home"), root.0.join("stats"), root.0.join("bin"));
+  let (ws_a, ws_b) = (root.0.join("ws_a"), root.0.join("ws_b"));
+  fs::create_dir_all(&home)?;
+  fs::create_dir_all(&stats_dir)?;
+  fs::create_dir_all(&bin_dir)?;
+  for ws in [&ws_a, &ws_b] {
+    fs::create_dir_all(ws.join("src"))?;
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"qa\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")?;
+    fs::write(ws.join("src/lib.rs"), "pub fn f() {}\n")?;
+  }
+  fs::copy(bin, bin_dir.join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" }))?;
+
+  let kvor_dir = home.join(".kvor");
+  let store_file = kvor_dir.join(TRUST_STORE_FILE_NAME);
+
+  // 1. `kvor trust <dir>` with piped stdin (`y\n`) must be refused with exit 2 and never create a store.
+  let mut piped = Command::new(bin)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .arg("trust")
+    .arg(&ws_a)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+  if let Some(mut stdin) = piped.stdin.take() {
+    stdin.write_all(b"y\n")?;
+    stdin.flush()?;
+  }
+  let piped_out = piped.wait_with_output()?;
+  assert_eq!(piped_out.status.code(), Some(2), "piped `kvor trust` must exit 2: {}", String::from_utf8_lossy(&piped_out.stderr));
+  assert!(String::from_utf8_lossy(&piped_out.stderr).contains("terminal"), "stderr={}", String::from_utf8_lossy(&piped_out.stderr));
+  assert!(!store_file.exists(), "piped `kvor trust` must never write store");
+
+  // 2. `--yes` is rejected with exit 2.
+  let yes_out = Command::new(bin)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .args(["trust", "--yes"])
+    .arg(&ws_a)
+    .output()?;
+  assert_eq!(yes_out.status.code(), Some(2));
+  assert!(!store_file.exists());
+
+  // 3. `kvor trust --list` on missing store succeeds cleanly with empty output.
+  let list_empty = Command::new(bin)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .args(["trust", "--list"])
+    .output()?;
+  assert_eq!(list_empty.status.code(), Some(0));
+  assert_eq!(list_empty.stdout, b"");
+
+  // 4. Untrusted `kvor check` on Rust-only workspace skips rust-analyzer BEFORE PATH/spawn and exits 3.
+  let chk_untrusted = Command::new(bin)
+    .current_dir(&ws_a)
+    .env("PATH", &bin_dir)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .args(["check", "src/lib.rs", "--json"])
+    .output()?;
+  assert_eq!(chk_untrusted.status.code(), Some(3), "stderr={}", String::from_utf8_lossy(&chk_untrusted.stderr));
+  let chk_json = parse_json_bytes(&chk_untrusted.stdout)?;
+  assert_eq!(chk_json.get("checked_files").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(chk_json.get("skipped_files").and_then(JsonValue::as_u64), Some(1));
+  assert_eq!(
+    chk_json.get("skipped_untrusted").and_then(JsonValue::as_array).map(|a| a.iter().filter_map(JsonValue::as_str).collect::<Vec<_>>()),
+    Some(vec!["rust-analyzer"])
+  );
+  assert!(chk_json.get("hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("kvor trust")));
+
+  // 5. `--trust-workspace` unblocks reaching the decoy rust-analyzer (exits 2 check_error, not 3), without persisting trust.
+  let chk_trusted = Command::new(bin)
+    .current_dir(&ws_a)
+    .env("PATH", &bin_dir)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .args(["check", "src/lib.rs", "--trust-workspace", "--json"])
+    .output()?;
+  assert_eq!(chk_trusted.status.code(), Some(2), "trusted check should attempt spawn and fail handshake: {}", String::from_utf8_lossy(&chk_trusted.stdout));
+  assert_eq!(parse_json_bytes(&chk_trusted.stdout)?.get("code").and_then(JsonValue::as_str), Some("check_error"));
+  assert!(!store_file.exists(), "`--trust-workspace` must never persist trust");
+
+  // 6. `kvor mcp --trust-workspace` trusts only ws_a, keeps ws_b untrusted after set_workspace, and never writes store.
+  let mut mcp = Command::new(bin)
+    .env("PATH", &bin_dir)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .env("KVOR_STATS_DIR", &stats_dir)
+    .args(["mcp", "--workspace"])
+    .arg(&ws_a)
+    .arg("--allowed-root")
+    .arg(&root.0)
+    .arg("--trust-workspace")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+  if let Some(mut si) = mcp.stdin.take() {
+    for req in [
+      rpc_request(1, "initialize", obj([("protocolVersion", "2025-06-18".into())])),
+      rpc_request(2, "tools/call", obj([("name", "set_workspace".into()), ("arguments", obj([("path", ws_b.display().to_string().into())]))])),
+      rpc_request(3, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", obj([("path", "src/lib.rs".into())]))])),
+    ] {
+      si.write_all(to_json_string(&req).as_bytes())?;
+      si.write_all(b"\n")?;
+    }
+    si.flush()?;
+  }
+  let mcp_out = mcp.wait_with_output()?;
+  assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+  let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
+  let ws_b_txt = replies[2].get("result").and_then(|r| r.get("content")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("missing text")?;
+  let ws_b_json = parse_json_bytes(ws_b_txt.as_bytes())?;
+  assert_eq!(ws_b_json.get("skipped_files").and_then(JsonValue::as_u64), Some(1));
+  assert!(ws_b_json.get("hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("kvor trust")));
+  assert!(!store_file.exists());
+
+  // 7. Corrupt store causes `kvor trust --list`/`--remove` to refuse (exit 2) and `kvor check` to fail closed (exit 3).
+  fs::create_dir_all(&kvor_dir)?;
+  fs::write(&store_file, b"{corrupt")?;
+  let bad_list = Command::new(bin).env("USERPROFILE", &home).env("HOME", &home).args(["trust", "--list"]).output()?;
+  assert_eq!(bad_list.status.code(), Some(2));
+  let bad_rm = Command::new(bin).env("USERPROFILE", &home).env("HOME", &home).args(["trust", "--remove"]).arg(&ws_a).output()?;
+  assert_eq!(bad_rm.status.code(), Some(2));
+  let chk_corrupt = Command::new(bin)
+    .current_dir(&ws_a)
+    .env("PATH", &bin_dir)
+    .env("USERPROFILE", &home)
+    .env("HOME", &home)
+    .args(["check", "src/lib.rs", "--json"])
+    .output()?;
+  assert_eq!(chk_corrupt.status.code(), Some(3));
+  fs::remove_file(&store_file)?;
+
+  // 8. `--list` and `--remove` work on a valid store.
+  let root_a = TrustRoot::from_dir(&ws_a)?;
+  assert!(add_trusted_root(&kvor_dir, &root_a)?);
+  let list_ok = Command::new(bin).env("USERPROFILE", &home).env("HOME", &home).args(["trust", "--list"]).output()?;
+  assert_eq!(list_ok.status.code(), Some(0));
+  assert_eq!(String::from_utf8(list_ok.stdout)?.trim(), root_a.as_path().display().to_string());
+  let rm_ok = Command::new(bin).env("USERPROFILE", &home).env("HOME", &home).args(["trust", "--remove"]).arg(&ws_a).output()?;
+  assert_eq!(rm_ok.status.code(), Some(0));
+  assert_eq!(load_store(&kvor_dir)?, Vec::<String>::new());
   Ok(())
 }
