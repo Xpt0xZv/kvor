@@ -1,0 +1,481 @@
+use crate::check::read_utf8;
+use crate::path::{AllowedRoots, MAX_FILE_BYTES, ValidatedWorkspacePath, is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix};
+use crate::routing::{resolve_subroot_cached, route_path};
+use crate::toolchain::ToolId;
+use crate::vfs::{FileStamp, SessionShared};
+use kvor_lsp::{FILE_CHANGE_CHANGED, FILE_CHANGE_CREATED, FILE_CHANGE_DELETED, TextBuffer};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MAX_IGNORE_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_RULES_PER_FILE: usize = 512;
+pub const MAX_TOTAL_RULES: usize = 4_096;
+pub const MAX_PATTERN_BYTES: usize = 256;
+pub const MAX_PATTERN_STARS: usize = 16;
+pub const MAX_WALK_DEPTH: usize = 32;
+pub const MAX_SCAN_STATS: usize = 5_000;
+pub const MAX_TRACKED_STAMPS: usize = 10_000;
+pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_WATCHED_BATCH: usize = 64;
+const MAX_PATTERN_SEGMENTS: usize = 62;
+
+pub const PRUNED: &[&str] = &[
+  ".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2",
+  "target", "node_modules", ".venv", "__pycache__", "dist", "build",
+];
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(PoisonError::into_inner) }
+
+#[must_use]
+pub fn is_pruned_dir_name(name: &str) -> bool {
+  let tr = name.trim_end_matches([' ', '.']);
+  tr.is_empty() || PRUNED.iter().any(|p| tr.eq_ignore_ascii_case(p))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PatSeg { DoubleStar, Glob(String) }
+
+#[derive(Clone, Debug)]
+struct IgnoreRule { base_depth: usize, negated: bool, dir_only: bool, anchored: bool, segments: Vec<PatSeg> }
+
+impl IgnoreRule {
+  fn parse(base_depth: usize, raw_line: &str) -> Option<Self> {
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    if line.is_empty() || line.starts_with('#') { return None; }
+    let trimmed_end = trim_unescaped_trailing_spaces(line);
+    if trimmed_end.is_empty() { return None; }
+    let (negated, pat) = if let Some(rest) = trimmed_end.strip_prefix('!') { (true, rest) } else { (false, trimmed_end) };
+    if pat.is_empty() || pat.len() > MAX_PATTERN_BYTES || pat.bytes().filter(|&b| b == b'*').count() > MAX_PATTERN_STARS {
+      return None;
+    }
+    let dir_only = pat.ends_with('/');
+    let core = pat.trim_end_matches('/');
+    if core.is_empty() { return None; }
+    let anchored = core.contains('/');
+    let body = core.trim_start_matches('/');
+    if body.is_empty() { return None; }
+    let mut segments = Vec::new();
+    for part in body.split('/').filter(|s| !s.is_empty()) {
+      if part == "**" {
+        if segments.last() != Some(&PatSeg::DoubleStar) { segments.push(PatSeg::DoubleStar); }
+      } else {
+        segments.push(PatSeg::Glob(part.to_owned()));
+      }
+      if segments.len() > MAX_PATTERN_SEGMENTS { return None; }
+    }
+    (!segments.is_empty()).then_some(Self { base_depth, negated, dir_only, anchored, segments })
+  }
+
+  fn matches_rel(&self, rel_segs: &[&str], is_dir: bool) -> bool {
+    if (self.dir_only && !is_dir) || rel_segs.is_empty() { return false; }
+    if !self.anchored {
+      return match self.segments.first() {
+        Some(PatSeg::DoubleStar) => true,
+        Some(PatSeg::Glob(glob)) => rel_segs.last().is_some_and(|leaf| match_segment(glob, leaf)),
+        None => false,
+      };
+    }
+    match_segments_nfa(&self.segments, rel_segs)
+  }
+}
+
+fn trim_unescaped_trailing_spaces(line: &str) -> &str {
+  let bytes = line.as_bytes();
+  let mut end = bytes.len();
+  while end > 0 && bytes[end - 1] == b' ' {
+    let (mut slashes, mut idx) = (0usize, end - 1);
+    while idx > 0 && bytes[idx - 1] == b'\\' { slashes += 1; idx -= 1; }
+    if slashes % 2 == 1 { break; }
+    end -= 1;
+  }
+  &line[..end]
+}
+
+const fn utf8_char_len(first: u8) -> usize {
+  match first { 0x00..=0x7F => 1, 0xC0..=0xDF => 2, 0xE0..=0xEF => 3, _ => 4 }
+}
+
+#[must_use]
+pub fn match_segment(pattern: &str, text: &str) -> bool {
+  let (pat_bytes, text_bytes) = (pattern.as_bytes(), text.as_bytes());
+  let (mut pat_idx, mut text_idx) = (0usize, 0usize);
+  let (mut star_pat_idx, mut star_text_idx) = (None::<usize>, 0usize);
+  while text_idx < text_bytes.len() {
+    if pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'*' {
+      while pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'*' { pat_idx += 1; }
+      star_pat_idx = Some(pat_idx);
+      star_text_idx = text_idx;
+    } else if pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'?' {
+      pat_idx += 1;
+      text_idx += utf8_char_len(text_bytes[text_idx]).min(text_bytes.len() - text_idx);
+    } else if pat_idx < pat_bytes.len() {
+      let mut pat_next = pat_idx;
+      if pat_bytes[pat_next] == b'\\' && pat_next + 1 < pat_bytes.len() { pat_next += 1; }
+      if pat_bytes[pat_next] == text_bytes[text_idx] {
+        pat_idx = pat_next + 1; text_idx += 1;
+      } else if let Some(saved) = star_pat_idx {
+        pat_idx = saved;
+        star_text_idx += utf8_char_len(text_bytes[star_text_idx]).min(text_bytes.len() - star_text_idx);
+        text_idx = star_text_idx;
+      } else { return false; }
+    } else if let Some(saved) = star_pat_idx {
+      pat_idx = saved;
+      star_text_idx += utf8_char_len(text_bytes[star_text_idx]).min(text_bytes.len() - star_text_idx);
+      text_idx = star_text_idx;
+    } else { return false; }
+  }
+  while pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'*' { pat_idx += 1; }
+  pat_idx == pat_bytes.len()
+}
+
+fn epsilon_close(mut mask: u64, pattern_parts: &[PatSeg]) -> u64 {
+  let len = pattern_parts.len();
+  for (idx, seg) in pattern_parts.iter().enumerate() {
+    if !(len > 1 && idx + 1 == len) && (mask & (1_u64 << idx)) != 0 && matches!(seg, PatSeg::DoubleStar) {
+      mask |= 1_u64 << (idx + 1);
+    }
+  }
+  mask
+}
+
+fn match_segments_nfa(pattern_parts: &[PatSeg], candidate_parts: &[&str]) -> bool {
+  let pat_len = pattern_parts.len();
+  if pat_len == 0 || pat_len > MAX_PATTERN_SEGMENTS { return false; }
+  let mut state = epsilon_close(1_u64, pattern_parts);
+  for &cand_seg in candidate_parts {
+    let mut next = 0_u64;
+    for (idx, pat_seg) in pattern_parts.iter().enumerate() {
+      if (state & (1_u64 << idx)) == 0 { continue; }
+      match pat_seg {
+        PatSeg::DoubleStar => next |= (1_u64 << idx) | (1_u64 << (idx + 1)),
+        PatSeg::Glob(glob) => if match_segment(glob, cand_seg) { next |= 1_u64 << (idx + 1); },
+      }
+    }
+    state = epsilon_close(next, pattern_parts);
+    if state == 0 { return false; }
+  }
+  (state & (1_u64 << pat_len)) != 0
+}
+
+#[derive(Clone, Debug)]
+pub struct IgnoreStack { workspace_root: PathBuf, rules: Vec<IgnoreRule> }
+
+impl IgnoreStack {
+  #[must_use] pub fn empty(workspace_root: &Path) -> Self { Self { workspace_root: workspace_root.to_path_buf(), rules: Vec::new() } }
+  #[must_use] pub fn new(workspace_root: &Path) -> Self { let mut s = Self::empty(workspace_root); let _ = s.push_dir(workspace_root); s }
+
+  #[must_use]
+  pub fn for_ancestors(workspace_root: &Path, start_dir: &Path) -> Self {
+    let mut stack = Self::empty(workspace_root);
+    let Ok(rel) = start_dir.strip_prefix(workspace_root) else { return stack };
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() { return stack; }
+    let _ = stack.push_dir(workspace_root);
+    let mut cur = workspace_root.to_path_buf();
+    for comp in &comps[..comps.len() - 1] { cur.push(comp); let _ = stack.push_dir(&cur); }
+    stack
+  }
+
+  pub fn push_dir(&mut self, dir: &Path) -> usize {
+    let checkpoint = self.rules.len();
+    let Some(base_depth) = self.rel_depth(dir).filter(|&d| d <= MAX_WALK_DEPTH) else { return checkpoint };
+    for filename in [".gitignore", ".kvorignore"] {
+      if self.rules.len() >= MAX_TOTAL_RULES { break; }
+      if let Some(content) = read_ignore_file(&dir.join(filename)) { self.add_rules_at_depth(base_depth, &content); }
+    }
+    checkpoint
+  }
+
+  pub fn add_rules(&mut self, dir: &Path, content: &str) {
+    if let Some(d) = self.rel_depth(dir).filter(|&d| d <= MAX_WALK_DEPTH) { self.add_rules_at_depth(d, content); }
+  }
+
+  fn add_rules_at_depth(&mut self, base_depth: usize, content: &str) {
+    let mut added = 0usize;
+    for line in content.split('\n') {
+      if added >= MAX_RULES_PER_FILE || self.rules.len() >= MAX_TOTAL_RULES { break; }
+      if let Some(rule) = IgnoreRule::parse(base_depth, line) { self.rules.push(rule); added += 1; }
+    }
+  }
+
+  pub fn truncate(&mut self, checkpoint: usize) { self.rules.truncate(checkpoint); }
+  #[must_use] pub fn rule_count(&self) -> usize { self.rules.len() }
+
+  #[must_use]
+  pub fn is_ignored(&self, candidate: &Path, is_dir: bool) -> bool {
+    let rel = candidate.strip_prefix(&self.workspace_root).unwrap_or(candidate);
+    if is_secret_or_vcs_path(rel) { return true; }
+    let mut seg_buf: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
+    for comp in rel.components() {
+      match comp {
+        Component::Normal(os) => {
+          let lossy = os.to_string_lossy();
+          if is_pruned_dir_name(&lossy) { return true; }
+          seg_buf.push(lossy);
+        }
+        Component::CurDir => {}
+        _ => return true,
+      }
+    }
+    if seg_buf.is_empty() || seg_buf.len() > MAX_WALK_DEPTH + 1 { return seg_buf.len() > MAX_WALK_DEPTH + 1; }
+    let seg_refs: Vec<&str> = seg_buf.iter().map(AsRef::as_ref).collect();
+    for anc_len in 1..seg_refs.len() { if self.eval_segments(&seg_refs[..anc_len], true) { return true; } }
+    self.eval_segments(&seg_refs, is_dir)
+  }
+
+  fn eval_segments(&self, full_rel_segs: &[&str], is_dir: bool) -> bool {
+    for rule in self.rules.iter().rev() {
+      if rule.base_depth < full_rel_segs.len() && rule.matches_rel(&full_rel_segs[rule.base_depth..], is_dir) {
+        return !rule.negated;
+      }
+    }
+    false
+  }
+
+  fn rel_depth(&self, dir: &Path) -> Option<usize> {
+    let mut depth = 0usize;
+    for comp in dir.strip_prefix(&self.workspace_root).ok()?.components() {
+      match comp { Component::Normal(_) => depth += 1, Component::CurDir => {} _ => return None }
+    }
+    Some(depth)
+  }
+}
+
+fn read_ignore_file(path: &Path) -> Option<String> {
+  let meta = fs::symlink_metadata(path).ok()?;
+  if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES as u64 { return None; }
+  let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(MAX_IGNORE_FILE_BYTES));
+  File::open(path).ok()?.take((MAX_IGNORE_FILE_BYTES as u64) + 1).read_to_end(&mut bytes).ok()?;
+  if bytes.len() > MAX_IGNORE_FILE_BYTES || bytes.contains(&0) { return None; }
+  String::from_utf8(bytes).ok()
+}
+
+#[derive(Default)]
+pub(crate) struct ScannerState { active_ws: Option<PathBuf>, initialized_baseline: bool, tracked: HashMap<PathBuf, FileStamp> }
+
+pub(crate) struct WorkspaceScanner {
+  ctl: Arc<(Mutex<bool>, Condvar)>, state: Arc<Mutex<ScannerState>>, join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WorkspaceScanner {
+  pub(crate) fn spawn(shared: &Arc<SessionShared>, interval: Duration) -> Self {
+    let ctl = Arc::new((Mutex::new(false), Condvar::new()));
+    let state = Arc::new(Mutex::new(ScannerState::default()));
+    let (weak, ctl_bg, st_bg) = (Arc::downgrade(shared), Arc::clone(&ctl), Arc::clone(&state));
+    let jh = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg, interval)).ok();
+    Self { ctl, state, join: Mutex::new(jh) }
+  }
+
+  pub(crate) fn restart_with_interval(&self, shared: &Arc<SessionShared>, interval: Duration) {
+    self.shutdown();
+    *lock_unpoison(&self.ctl.0) = false;
+    let (weak, ctl_bg, st_bg) = (Arc::downgrade(shared), Arc::clone(&self.ctl), Arc::clone(&self.state));
+    *lock_unpoison(&self.join) = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg, interval)).ok();
+  }
+
+  pub(crate) fn scan_once(&self, shared: &SessionShared) { run_scan_sweep(shared, &mut lock_unpoison(&self.state), &self.ctl.0); }
+
+  pub(crate) fn shutdown(&self) {
+    *lock_unpoison(&self.ctl.0) = true;
+    self.ctl.1.notify_all();
+    if let Some(jh) = lock_unpoison(&self.join).take() { let _ = jh.join(); }
+  }
+}
+
+fn scanner_loop(weak: &Weak<SessionShared>, ctl: &(Mutex<bool>, Condvar), state: &Mutex<ScannerState>, interval: Duration) {
+  loop {
+    let stopped = {
+      let g = lock_unpoison(&ctl.0);
+      if *g { true } else { *ctl.1.wait_timeout(g, interval).unwrap_or_else(PoisonError::into_inner).0 }
+    };
+    if stopped { break; }
+    let Some(shared) = weak.upgrade() else { break };
+    run_scan_sweep(&shared, &mut lock_unpoison(state), &ctl.0);
+  }
+}
+
+enum ScanWalkStep { Enter { dir: PathBuf, depth: usize }, Leave { checkpoint: usize } }
+
+#[allow(clippy::too_many_lines)]
+fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &Mutex<bool>) {
+  shared.reap_idle_servers(Instant::now());
+  if *lock_unpoison(stop_flag) { return; }
+  let ws = shared.active_workspace();
+  if state.active_ws.as_deref() != Some(ws.as_path()) {
+    state.active_ws = Some(ws.clone()); state.initialized_baseline = false; state.tracked.clear();
+  }
+
+  let (mut stats_used, mut statted_paths, mut watched) = (0usize, HashSet::new(), HashMap::<(ToolId, PathBuf), Vec<(String, u8)>>::new());
+
+  for (uri, canon_path, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
+    if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { break; }
+    let Some(_lease) = shared.try_lock_uri(&uri) else { statted_paths.insert(canon_path); continue };
+    if shared.is_uri_pinned(&uri) { statted_paths.insert(canon_path); continue; }
+    stats_used += 1; statted_paths.insert(canon_path.clone());
+    let fresh_meta = fs::symlink_metadata(&canon_path).ok().filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_FILE_BYTES);
+    let Some(m) = fresh_meta else {
+      evict_deleted(shared, &mut state.tracked, &mut watched, &canon_path, &uri, &routes);
+      continue;
+    };
+    let new_stamp = FileStamp(m.modified().ok(), m.len());
+    if new_stamp == old_stamp {
+      if state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path) { state.tracked.insert(canon_path, new_stamp); }
+      continue;
+    }
+    if ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &ws, &canon_path).is_ok()
+      && let Ok(raw) = read_utf8(&canon_path)
+    {
+      let new_buf = TextBuffer::from_string(raw);
+      if let Some(ver) = shared.refresh_unpinned_overlay(&uri, &canon_path, lang, &routes, new_buf.clone(), new_stamp) {
+        if state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path) { state.tracked.insert(canon_path, new_stamp); }
+        shared.sync_open_warm_servers(&routes, &uri, lang, ver, new_buf.as_str());
+        push_watched(&mut watched, &routes, &uri, FILE_CHANGE_CHANGED);
+      }
+    } else {
+      evict_deleted(shared, &mut state.tracked, &mut watched, &canon_path, &uri, &routes);
+    }
+  }
+
+  if shared.active_server_count() == 0 {
+    state.initialized_baseline = false;
+    state.tracked.clear();
+    return;
+  }
+
+  let mut subroot_cache: HashMap<(PathBuf, ToolId), PathBuf> = HashMap::new();
+  let mut ignore_stack = IgnoreStack::empty(&ws);
+  let (mut walk_stack, mut visited, mut walk_complete) = (vec![ScanWalkStep::Enter { dir: ws.clone(), depth: 0 }], 0usize, stats_used < MAX_SCAN_STATS);
+  while let Some(step) = walk_stack.pop() {
+    match step {
+      ScanWalkStep::Leave { checkpoint } => ignore_stack.truncate(checkpoint),
+      ScanWalkStep::Enter { dir, depth } => {
+        if depth > MAX_WALK_DEPTH { continue; }
+        if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { walk_complete = false; break; }
+        let checkpoint = ignore_stack.push_dir(&dir);
+        walk_stack.push(ScanWalkStep::Leave { checkpoint });
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry_res in rd {
+          visited += 1;
+          if visited > 50_000 || stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { walk_complete = false; break; }
+          let Ok(entry) = entry_res else { continue };
+          let Ok(ft) = entry.file_type() else { continue };
+          if ft.is_symlink() { continue; }
+          let name = entry.file_name();
+          if ft.is_dir() {
+            if is_pruned_dir_name(&name.to_string_lossy()) { continue; }
+            let sub = strip_windows_verbatim_prefix(&entry.path());
+            if sub.starts_with(&ws) && !ignore_stack.is_ignored(&sub, true) { walk_stack.push(ScanWalkStep::Enter { dir: sub, depth: depth + 1 }); }
+            continue;
+          }
+          if !ft.is_file() { continue; }
+          let name_path = Path::new(&name);
+          let Some((spec, _)) = route_path(name_path) else { continue };
+          if is_secret_or_vcs_path(name_path) { continue; }
+          let clean_path = strip_windows_verbatim_prefix(&entry.path());
+          if statted_paths.contains(&clean_path) || is_secret_or_vcs_path(&clean_path) || ignore_stack.is_ignored(&clean_path, false) { continue; }
+          stats_used += 1;
+          let Ok(meta) = entry.metadata() else { continue };
+          if !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
+          let stamp = FileStamp(meta.modified().ok(), meta.len());
+          statted_paths.insert(clean_path.clone());
+          let prev = state.tracked.get(&clean_path).copied();
+          if prev == Some(stamp) { continue; }
+          let Ok(vp) = ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &ws, &clean_path) else { continue };
+          let canon = vp.canonical().to_path_buf();
+          statted_paths.insert(canon.clone());
+          if prev.is_some() {
+            let Some(_lease) = shared.try_lock_uri(vp.file_uri()) else { continue };
+            state.tracked.insert(canon, stamp);
+            push_watched(&mut watched, &compute_routes(&shared.allowed, &ws, vp.canonical(), spec.tools, &mut subroot_cache), vp.file_uri(), FILE_CHANGE_CHANGED);
+          } else {
+            if state.tracked.len() < MAX_TRACKED_STAMPS { state.tracked.insert(canon, stamp); }
+            if state.initialized_baseline {
+              push_watched(&mut watched, &compute_routes(&shared.allowed, &ws, vp.canonical(), spec.tools, &mut subroot_cache), vp.file_uri(), FILE_CHANGE_CREATED);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if walk_complete {
+    let missing: Vec<PathBuf> = state.tracked.keys().filter(|p| !statted_paths.contains(*p)).cloned().collect();
+    for del_path in missing {
+      let Ok(uri) = path_to_file_uri(&del_path) else { state.tracked.remove(&del_path); continue };
+      let Some(_lease) = shared.try_lock_uri(&uri) else { continue };
+      if let Some((spec, _)) = route_path(&del_path) {
+        let routes = compute_routes(&shared.allowed, &ws, &del_path, spec.tools, &mut subroot_cache);
+        evict_deleted(shared, &mut state.tracked, &mut watched, &del_path, &uri, &routes);
+      } else {
+        state.tracked.remove(&del_path);
+        let _ = shared.remove_unpinned_overlay(&uri);
+      }
+    }
+    state.initialized_baseline = true;
+  }
+
+  for ((tool, subroot), events) in watched {
+    if !events.is_empty() && let Some(h) = shared.peek_warm_server(tool, &subroot) && h.is_ready() {
+      let _ = h.did_change_watched_files(&events[..events.len().min(MAX_WATCHED_BATCH)]);
+    }
+  }
+}
+
+fn evict_deleted(shared: &SessionShared, tracked: &mut HashMap<PathBuf, FileStamp>, watched: &mut HashMap<(ToolId, PathBuf), Vec<(String, u8)>>, path: &Path, uri: &str, routes: &[(ToolId, PathBuf)]) {
+  tracked.remove(path);
+  if shared.remove_unpinned_overlay(uri) { shared.close_on_warm_servers(routes, uri); }
+  push_watched(watched, routes, uri, FILE_CHANGE_DELETED);
+}
+
+fn compute_routes(allowed: &AllowedRoots, ws: &Path, canon_file: &Path, tools: &[ToolId], subroot_cache: &mut HashMap<(PathBuf, ToolId), PathBuf>) -> Vec<(ToolId, PathBuf)> {
+  tools.iter().map(|&t| (t, resolve_subroot_cached(allowed, ws, canon_file, t, subroot_cache))).collect()
+}
+
+fn push_watched(watched: &mut HashMap<(ToolId, PathBuf), Vec<(String, u8)>>, routes: &[(ToolId, PathBuf)], uri: &str, kind: u8) {
+  for k in routes {
+    let slot = watched.entry(k.clone()).or_default();
+    if slot.len() < MAX_WATCHED_BATCH && !slot.iter().any(|(u, _)| u == uri) { slot.push((uri.to_owned(), kind)); }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  #[test]
+  fn adversarial_glob_speed_negation_denylist_and_symlink_ignore() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let root = std::env::temp_dir().join(format!("kv-ig-{}-{nonce}", std::process::id()));
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("src/deep/sub"))?;
+    fs::write(ws.join(".gitignore"), "*.gen.py\nbuild_out/\nabc/**\n!abc/keep.py\na*a*a*a*a*a*a*b\n**/**/**/**.tmp\n")?;
+    fs::write(ws.join(".kvorignore"), "!.env\n!.git/config\n!target/out.rs\n!node_modules/pkg/index.js\nsecret_local.py\n")?;
+
+    let t0 = Instant::now();
+    let stack = IgnoreStack::new(&ws);
+    assert!(!stack.is_ignored(&ws.join("src/deep/sub").join(format!("{}.txt", "a".repeat(240))), false));
+    assert!(stack.is_ignored(&ws.join("src/deep/sub/x.tmp"), false));
+    assert!(t0.elapsed() < Duration::from_millis(5), "adversarial glob took {:?}", t0.elapsed());
+
+    assert!(stack.is_ignored(&ws.join("src/foo.gen.py"), false) && stack.is_ignored(&ws.join("build_out/app.py"), false));
+    assert!(stack.is_ignored(&ws.join("abc/drop.py"), false) && !stack.is_ignored(&ws.join("abc/keep.py"), false));
+    assert!(stack.is_ignored(&ws.join("secret_local.py"), false));
+    for denied in [".env", ".git/config", "target/out.rs", "node_modules/pkg/index.js"] {
+      assert!(stack.is_ignored(&ws.join(denied), false), "negation bypassed {denied}");
+    }
+
+    let (outside_ig, sub_ws) = (root.join("outside_ignore"), root.join("ws_sym"));
+    fs::write(&outside_ig, "*.py\n")?; fs::create_dir_all(&sub_ws)?;
+    #[cfg(windows)] let _ = std::os::windows::fs::symlink_file(&outside_ig, sub_ws.join(".gitignore"));
+    #[cfg(unix)] let _ = std::os::unix::fs::symlink(&outside_ig, sub_ws.join(".gitignore"));
+    assert!(!IgnoreStack::new(&sub_ws).is_ignored(&sub_ws.join("main.py"), false));
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+  }
+}

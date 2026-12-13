@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HEX_U: &[u8; 16] = b"0123456789ABCDEF";
-pub(crate) const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2"];
+pub(crate) const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
+/// `~/.kvor` holds the trust store and telemetry; agent-driven tools must never read or write it.
+pub(crate) const KVOR_STATE_DIR: &str = ".kvor";
 
 #[derive(Debug)]
 pub enum PathError {
@@ -189,12 +191,20 @@ fn check_canon(allowed: &AllowedRoots, ws: &Path, canon: &Path) -> Result<(), Pa
 }
 
 #[must_use]
-pub fn is_secret_or_vcs_path(p: &Path) -> bool {
+pub fn is_secret_or_vcs_path(p: &Path) -> bool { is_secret_path_impl(p, false) }
+
+/// Same as [`is_secret_or_vcs_path`] but permits the `.kvor` state directory component, so kvor's own
+/// telemetry store under `~/.kvor/stats` stays usable while every other secret rule still applies.
+pub(crate) fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool { is_secret_path_impl(p, true) }
+
+fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
   for c in p.components() {
     if let Component::Normal(s) = c {
       let ls = s.to_string_lossy();
       let tr = ls.trim_end_matches([' ', '.']);
-      if !tr.is_empty() && SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
+      if tr.is_empty() { continue; }
+      if allow_kvor_state && tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
+      if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
     }
   }
   let Some(raw_n) = p.file_name() else { return false };
@@ -487,9 +497,11 @@ mod tests {
     for u_bad in ["file://evil.example/share/a.json", "file:////evil.example/share/a.json", "file:///%5c%5cevil.example/share/a.json"] {
       assert!(matches!(file_uri_to_path(u_bad), Err(PathError::InvalidUri(_))), "accepted {u_bad}");
     }
-    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json"] {
+    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", ".KVOR./bin/x.json"] {
       assert!(is_secret_or_vcs_path(Path::new(bad)), "missed secret {bad}");
     }
+    assert!(!is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/stats")) && is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/.ssh")));
+    assert!(!is_secret_or_vcs_path(Path::new(".kvorignore")));
     for ok in [".env.example", ".env.sample", ".env.template", "a.json"] { assert!(!is_secret_or_vcs_path(Path::new(ok))); }
     for dev in ["CON.json", "CLOCK$.json", "ok.json:$DATA", ".docker./config.json", ".azure /x.json", "foo.", "bar ", r"/\.\pipe\evil", r"\\?\pipe\x", r"\\?\GLOBALROOT\x", r"\??\UNC\198.51.100.7\share", r"\??\pipe\x"] {
       assert!(has_reserved_device_name(Path::new(dev)), "missed device {dev}");

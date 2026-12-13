@@ -1,12 +1,21 @@
-use crate::check::KvorError;
-use crate::telemetry::{estimate_tokens_bytes, trace_base};
-use crate::vfs::{RollbackMode, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file, map_diags, stat_stamp};
-use kvor_lsp::{LspPosition, LspRange, TextBuffer};
+use crate::check::{KvorError, NormalizedDiagnostic};
+use crate::routing::route_path;
+use crate::telemetry::{estimate_tokens_bytes, trace_base, trace_route};
+use crate::vfs::{
+  RollbackMode, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file,
+  combine_fanout_outcomes, map_diags_raw, stat_stamp, sync_or_open,
+};
+use kvor_lsp::{LspError, LspPosition, LspRange, TextBuffer};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SafeFixReport { pub path: String, pub changed: bool, pub edits_applied: usize, pub remaining_diagnostics: Vec<crate::check::NormalizedDiagnostic> }
+pub struct SafeFixReport {
+  pub path: String, pub changed: bool, pub edits_applied: usize, pub remaining_diagnostics: Vec<NormalizedDiagnostic>,
+  /// Trust-gated servers skipped for this file.
+  pub skipped_untrusted: Vec<&'static str>,
+}
 
 impl WorkspaceSession {
   /// # Errors
@@ -14,65 +23,104 @@ impl WorkspaceSession {
   pub fn apply_safe_fixes(&self, candidate: &Path, format: bool) -> Result<SafeFixReport, KvorError> {
     let ws = self.active_workspace();
     let vp = self.res_file(&ws, candidate)?;
-    let guard = self.lock_uri(vp.file_uri())?;
+    let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
+    let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
+    let skipped_untrusted = selection.skipped_bins();
+    let routes = selection.routes;
+    if routes.is_empty() {
+      trace_route("-", spec.lang, true);
+      return Ok(SafeFixReport { path: vp.rel_slash().to_owned(), changed: false, edits_applied: 0, remaining_diagnostics: Vec::new(), skipped_untrusted });
+    }
+    let guard = self.inner.lock_uri(vp.file_uri())?;
     let mut lease = SpeculativeLease {
-      sess: self, ws: ws.clone(), uri: vp.file_uri().to_owned(),
-      h: None, lang: "", rb: RollbackMode::Unarmed, pinned: false, committed: false, _guard: guard,
+      sess: self, uri: vp.file_uri().to_owned(),
+      handles: Vec::new(), lang: spec.lang, rb: RollbackMode::Unarmed, pinned: false, committed: false, _guard: guard,
     };
-    let (tool, lang, mut ver, dt, h) = self.ensure_fresh(&ws, &vp)?;
+    let (mut ver, dt, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None)?;
     lease.pinned = true;
-    lease.h = Some(Arc::clone(&h));
-    lease.lang = lang;
-    let enc = h.ensure_initialized()?.position_encoding;
-    let (mut cur, mut n_ed, mut dirty) = (dt.clone(), 0usize, false);
-    let ca = h.code_action_edits(&lease.uri, LspRange { start: LspPosition { line: 0, character: 0 }, end: cur.byte_offset_to_lsp(cur.as_str().len(), enc) })?;
+
+    let fixer_cands = self.active_routes_for_tools(&ws, vp.canonical(), spec.fixer, &ext)?.routes;
+    let skip_replay = updated.then_some(vp.file_uri());
+    let (mut chosen, mut last_err) = (None, None);
+    for fk in &fixer_cands {
+      let single = [fk.clone()];
+      let attempt = (|| -> Result<_, KvorError> {
+        let h = self.inner.acquire_lsp(&ws, &fk.1, fk.0, &ext, &single, skip_replay)?;
+        let caps = sync_or_open(&h, &lease.uri, spec.lang, ver, dt.as_str(), updated)?;
+        let full_rng = LspRange { start: LspPosition { line: 0, character: 0 }, end: dt.byte_offset_to_lsp(dt.as_str().len(), caps.position_encoding) };
+        let ca = h.code_action_edits(&lease.uri, full_rng)?;
+        Ok((fk.clone(), h, caps.position_encoding, ca))
+      })();
+      match attempt {
+        Ok(ok) => { chosen = Some(ok); break; }
+        Err(err) if matches!(&err, KvorError::Lsp(LspError::Protocol(_))) => return Err(err),
+        Err(err) => last_err = Some(err),
+      }
+    }
+    let Some((fixer_key, fixer_h, enc, ca)) = chosen else {
+      return Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.fixer[0].bin_name(), extension: ext }));
+    };
+
+    trace_route(if routes.len() > 1 { "multi" } else { fixer_key.0.bin_name() }, spec.lang, true);
+    lease.handles.push(Arc::clone(&fixer_h));
+
+    let (mut cur, mut n_ed) = (dt.clone(), 0usize);
     if !ca.is_empty() {
       let next = apply_lsp_text_edits(&cur, enc, &ca)?;
       if next != cur.as_str() {
         n_ed += ca.len(); cur = TextBuffer::from_string(next); ver = ver.next();
         lease.rb = RollbackMode::Restore { truth: dt.clone(), ver: ver.next() };
-        h.sync_document(&lease.uri, lang, ver, cur.as_str())?;
+        fixer_h.sync_document(&lease.uri, spec.lang, ver, cur.as_str())?;
       }
     }
     if format {
-      let fm = h.formatting_edits(&lease.uri)?;
+      let fm = fixer_h.formatting_edits(&lease.uri)?;
       if !fm.is_empty() {
         let next = apply_lsp_text_edits(&cur, enc, &fm)?;
-        if next != cur.as_str() { n_ed += fm.len(); cur = TextBuffer::from_string(next); ver = ver.next(); dirty = true; }
+        if next != cur.as_str() {
+          n_ed += fm.len(); cur = TextBuffer::from_string(next); ver = ver.next();
+          lease.rb = RollbackMode::Restore { truth: dt.clone(), ver: ver.next() };
+        }
       }
     }
+
     let changed = cur.as_str() != dt.as_str();
-    let (dc, raw) = if changed {
+    let remaining_diagnostics = if changed {
       trace_base(estimate_tokens_bytes(cur.as_str().as_bytes()));
       atomic_write_file(vp.canonical(), cur.as_str().as_bytes())?;
       let st = stat_stamp(vp.canonical())?;
-      if dirty { h.sync_document(&lease.uri, lang, ver, cur.as_str())?; }
-      let _ = h.did_save(&lease.uri);
-      let res = h.diagnostics_for_open(&lease.uri, lang, ver, &cur)?;
-      let cb = cur.clone();
       let was_pinned = lease.pinned;
-      lease.pinned = false;
-      lease.committed = true;
-      self.mut_ov(&ws, |ov| {
-        ov.upsert(vp.file_uri().to_owned(), tool, cb, st, ver, false);
+      lease.pinned = false; lease.committed = true;
+      self.mut_ov(|ov| {
+        ov.upsert(vp.file_uri().to_owned(), vp.canonical().to_path_buf(), spec.lang, routes.clone(), cur.clone(), st, ver, false);
         if was_pinned { ov.unpin(&lease.uri, None); }
       });
-      res
-    } else if matches!(lease.rb, RollbackMode::Unarmed) {
-      let res = h.diagnostics_for_open(&lease.uri, lang, ver, &cur)?;
-      if lease.pinned {
-        lease.pinned = false;
-        self.unpin_uris(&ws, std::slice::from_ref(&lease.uri));
-      }
-      lease.committed = true;
-      res
+      lease.handles.clear(); drop(fixer_h);
+      let outcomes = self.run_across_routes(&ws, &routes, &ext, Some(vp.file_uri()), |tool, _, h| {
+        h.ensure_open(&lease.uri, spec.lang, ver, cur.as_str())?;
+        let _ = h.did_save(&lease.uri);
+        let (dc, raw) = h.diagnostics_for_open(&lease.uri, spec.lang, ver, &cur)?;
+        Ok(map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw))
+      });
+      combine_fanout_outcomes(outcomes)?.0
     } else {
-      drop(lease);
-      let (_, _, rv, rcur, rh) = self.ensure_fresh(&ws, &vp)?;
-      let res = rh.diagnostics_for_open(vp.file_uri(), lang, rv, &rcur);
-      self.unpin_uris(&ws, &[vp.file_uri().to_owned()]);
-      res?
+      if !matches!(lease.rb, RollbackMode::Unarmed) {
+        ver = ver.next();
+        let _ = fixer_h.sync_document(&lease.uri, spec.lang, ver, dt.as_str());
+        fixer_h.wait_drained(Duration::from_millis(250));
+        lease.rb = RollbackMode::Unarmed;
+      }
+      lease.handles.clear(); drop(fixer_h);
+      let outcomes = self.run_across_routes(&ws, &routes, &ext, skip_replay, |tool, _, h| {
+        h.ensure_open(&lease.uri, spec.lang, ver, cur.as_str())?;
+        let (dc, raw) = h.diagnostics_for_open(&lease.uri, spec.lang, ver, &cur)?;
+        Ok(map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw))
+      });
+      if lease.pinned { lease.pinned = false; let fv = ver; self.mut_ov(|ov| ov.unpin(&lease.uri, Some(fv))); }
+      lease.committed = true;
+      combine_fanout_outcomes(outcomes)?.0
     };
-    Ok(SafeFixReport { path: vp.rel_slash().to_owned(), changed, edits_applied: n_ed, remaining_diagnostics: map_diags(&vp, tool, &cur, dc.position_encoding, raw) })
+
+    Ok(SafeFixReport { path: vp.rel_slash().to_owned(), changed, edits_applied: n_ed, remaining_diagnostics, skipped_untrusted })
   }
 }

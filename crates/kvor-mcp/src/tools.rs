@@ -1,4 +1,4 @@
-use kvor_core::{DiagSeverity, HunkEdit, KvorError, MAX_HUNK_EDITS, NormalizedDiagnostic, SymbolLocation, WorkspaceSession, estimate_tokens, trace_base};
+use kvor_core::{DiagSeverity, HunkEdit, KvorError, MAX_HUNK_EDITS, NormalizedDiagnostic, SymbolLocation, WorkspaceSession, estimate_tokens, trace_base, untrusted_hint};
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
 use std::collections::BTreeMap;
@@ -57,6 +57,19 @@ fn opt_u(a: &JsonValue, k: &str) -> Result<Option<u64>, InvalidParams> {
   match a.get(k) { None | Some(JsonValue::Null) => Ok(None), Some(v) => v.as_u64().map(Some).ok_or(InvalidParams("expected uint")) }
 }
 
+fn str_array(items: &[&str]) -> JsonValue { JsonValue::Array(items.iter().map(|&s| JsonValue::from(s)).collect()) }
+
+/// `skipped_untrusted` plus the single top-level `hint`, only when trust gating skipped a server.
+fn untrusted_fields(s: &WorkspaceSession, skipped: &[&str]) -> Vec<(String, JsonValue)> {
+  let Some(hint) = untrusted_hint(skipped, &s.active_workspace()) else { return Vec::new() };
+  vec![("skipped_untrusted".into(), str_array(skipped)), ("hint".into(), hint.into())]
+}
+
+fn with_fields(mut value: JsonValue, extra: Vec<(String, JsonValue)>) -> JsonValue {
+  if let JsonValue::Object(fields) = &mut value { fields.extend(extra); }
+  value
+}
+
 fn set_ws(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
   keys(a, &["path"])?;
   let w = s.set_workspace(Path::new(req_s(a, "path")?))?;
@@ -80,14 +93,20 @@ fn get_diags(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> 
   trace_base(estimate_diag_array_tokens(&rep.diagnostics));
   let min_s = sev.unwrap_or(if is_dir { DiagSeverity::Error } else { DiagSeverity::Warning });
   let flt: Vec<_> = rep.diagnostics.into_iter().filter(|d| d.severity <= min_s).map(cap_msg).collect();
-  Ok(budget(rep.checked_files, rep.error_count, rep.warning_count, &flt, max_n))
+  let mut extra = Vec::new();
+  if rep.skipped_files > 0 { extra.push(("skipped_files".to_owned(), rep.skipped_files.into())); }
+  extra.extend(untrusted_fields(s, &rep.skipped_untrusted));
+  Ok(budget(rep.checked_files, rep.error_count, rep.warning_count, rep.degraded, &flt, max_n, &extra))
 }
 
 fn safe_fixes(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
   keys(a, &["path", "format"])?;
   let fx = s.apply_safe_fixes(Path::new(req_s(a, "path")?), opt_b(a, "format", true)?)?;
   let errs = fx.remaining_diagnostics.iter().filter(|d| d.severity == DiagSeverity::Error).count();
-  Ok(obj([("path", fx.path.into()), ("changed", fx.changed.into()), ("edits_applied", fx.edits_applied.into()), ("remaining_error_count", errs.into()), ("diagnostics", JsonValue::Array(cap_list(&fx.remaining_diagnostics, 25)))]))
+  Ok(with_fields(
+    obj([("path", fx.path.into()), ("changed", fx.changed.into()), ("edits_applied", fx.edits_applied.into()), ("remaining_error_count", errs.into()), ("diagnostics", JsonValue::Array(cap_list(&fx.remaining_diagnostics, 25)))]),
+    untrusted_fields(s, &fx.skipped_untrusted),
+  ))
 }
 
 fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
@@ -101,13 +120,14 @@ fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr
   if cur.is_some_and(|c| !c.is_empty() && c.parse::<usize>().is_err()) { return Err(InvalidParams("invalid cursor").into()); }
   let r = s.inspect_symbol(Path::new(file), line, sym, occ, col, inc, max_r, cur)?;
   let lj = |l: &SymbolLocation| obj([("file", l.file.as_str().into()), ("line", l.line.into()), ("column", l.column.into())]);
-  Ok(obj([
+  let skipped = untrusted_fields(s, &r.skipped_untrusted);
+  Ok(with_fields(obj([
     ("file", r.file.into()), ("matched_line", r.matched_line.into()), ("hover", r.hover.map_or(JsonValue::Null, JsonValue::from)),
     ("definitions", JsonValue::Array(r.definitions.iter().map(lj).collect())),
     ("prod_references", JsonValue::Array(r.prod_references.iter().map(lj).collect())),
     ("test_references", JsonValue::Array(r.test_references.iter().map(lj).collect())),
     ("total_references", r.total_references.into()), ("next_cursor", r.next_cursor.map_or(JsonValue::Null, JsonValue::from)),
-  ]))
+  ]), skipped))
 }
 
 fn val_edit(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
@@ -127,11 +147,29 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
     Some(_) => return Err(InvalidParams("edits must be array").into()),
   };
   let r = s.validate_edit(Path::new(file), edits.as_deref(), fc, wic, cf)?;
-  Ok(obj([
-    ("file", r.file.into()), ("clean", r.clean.into()), ("committed", r.committed.into()),
-    ("introduced_error_count", r.introduced_error_count.into()), ("resolved_count", r.resolved_count.into()),
-    ("pre_existing_count", r.pre_existing_count.into()), ("introduced_diagnostics", JsonValue::Array(cap_list(&r.introduced_diagnostics, 25))),
-  ]))
+  let unvalidated_untrusted = r.is_unvalidated_untrusted();
+  let mut fields: Vec<(String, JsonValue)> = vec![
+    ("file".into(), r.file.into()),
+    ("clean".into(), r.clean.into()),
+    ("committed".into(), r.committed.into()),
+  ];
+  if r.degraded {
+    fields.push(("degraded".into(), true.into()));
+  }
+  if unvalidated_untrusted {
+    fields.push(("status".into(), "unvalidated_untrusted".into()));
+  }
+  if !r.skipped_untrusted.is_empty() {
+    fields.push(("validated_by".into(), str_array(&r.validated_by)));
+  }
+  fields.extend([
+    ("introduced_error_count".into(), r.introduced_error_count.into()),
+    ("resolved_count".into(), r.resolved_count.into()),
+    ("pre_existing_count".into(), r.pre_existing_count.into()),
+    ("introduced_diagnostics".into(), JsonValue::Array(cap_list(&r.introduced_diagnostics, 25))),
+  ]);
+  fields.extend(untrusted_fields(s, &r.skipped_untrusted));
+  Ok(JsonValue::Object(fields))
 }
 
 fn trunc_s(s: &mut String, max_b: usize) {
@@ -160,7 +198,7 @@ fn ovf_key(d: &NormalizedDiagnostic) -> (&'static str, String, String) {
   (d.severity.as_str(), d.code.clone().unwrap_or_else(|| "-".into()), dr)
 }
 
-fn budget(checked: usize, ec: usize, wc: usize, flt: &[NormalizedDiagnostic], max_n: usize) -> JsonValue {
+fn budget(checked: usize, ec: usize, wc: usize, degraded: bool, flt: &[NormalizedDiagnostic], max_n: usize, extra: &[(String, JsonValue)]) -> JsonValue {
   let (mut keep, mut max_grp) = (flt.len().min(max_n), 16usize);
   let mut shown: Vec<JsonValue> = flt[..keep].iter().map(NormalizedDiagnostic::to_json).collect();
   let mut map: BTreeMap<(&'static str, String, String), usize> = BTreeMap::new();
@@ -169,7 +207,22 @@ fn budget(checked: usize, ec: usize, wc: usize, flt: &[NormalizedDiagnostic], ma
     let mut gs: Vec<_> = map.iter().map(|(k, &c)| (k, c)).collect();
     gs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let grp = gs.into_iter().take(max_grp).map(|((sv, cd, dr), c)| obj([("severity", (*sv).into()), ("code", cd.as_str().into()), ("directory", dr.as_str().into()), ("count", c.into())])).collect();
-    let cand = obj([("checked_files", checked.into()), ("error_count", ec.into()), ("warning_count", wc.into()), ("total_matching", flt.len().into()), ("truncated_count", (flt.len() - keep).into()), ("diagnostics", JsonValue::Array(shown.clone())), ("overflow_summary", JsonValue::Array(grp))]);
+    let mut fields: Vec<(String, JsonValue)> = vec![
+      ("checked_files".into(), checked.into()),
+      ("error_count".into(), ec.into()),
+      ("warning_count".into(), wc.into()),
+    ];
+    if degraded {
+      fields.push(("degraded".into(), true.into()));
+    }
+    fields.extend([
+      ("total_matching".into(), flt.len().into()),
+      ("truncated_count".into(), (flt.len() - keep).into()),
+      ("diagnostics".into(), JsonValue::Array(shown.clone())),
+      ("overflow_summary".into(), JsonValue::Array(grp)),
+    ]);
+    fields.extend(extra.iter().cloned());
+    let cand = JsonValue::Object(fields);
     if to_json_string(&cand).len() <= MAX_DIAG_PAYLOAD_BYTES { return cand; }
     if keep > 0 {
       keep -= 1;
@@ -204,6 +257,7 @@ fn err_json(e: &KvorError) -> JsonValue {
     KvorError::Busy(_) => "busy", KvorError::EditConflict(_) => "edit_conflict",
     KvorError::SymbolNotFound(_) => "symbol_not_found", KvorError::Lsp(_) => "lsp_error",
     KvorError::WalkLimitExceeded(_) => "walk_limit_exceeded", KvorError::Io(..) => "io_error",
+    KvorError::Untrusted { .. } => "untrusted_workspace",
   };
   obj([("error", c.into()), ("message", e.to_string().into())])
 }

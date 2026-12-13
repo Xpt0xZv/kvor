@@ -1,6 +1,6 @@
 use crate::check::KvorError;
 use crate::path::{
-  AllowedRoots, has_reserved_device_name, is_secret_or_vcs_path, lex_norm,
+  AllowedRoots, has_reserved_device_name, is_secret_or_vcs_path_allowing_kvor_state, lex_norm,
   strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, validate_raw_path_with_roots,
 };
 use kvor_json::{JsonValue, obj, parse_json_bytes, write_json};
@@ -19,6 +19,7 @@ pub const STATS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_STATS_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SHARD_FILES: usize = 128;
 pub const MAX_HISTORY_WORKSPACES: usize = 256;
+pub const MAX_BUCKETS_PER_WORKSPACE: usize = 128;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_READ_DIR_ENTRIES: usize = 4096;
 
@@ -30,8 +31,26 @@ const TOOLS: [&str; 6] = [
   "validate_edit",
   "invalid_call",
 ];
-const LSPS: [&str; 6] = ["-", "tvek", "svol", "ruff", "ty", "multi"];
-const LANGS: [&str; 6] = ["-", "json", "jsonc", "xml", "python", "multi"];
+pub const LSPS: [&str; 8] = [
+  "-",
+  "tvek",
+  "svol",
+  "ruff",
+  "ty",
+  "rust-analyzer",
+  "gopls",
+  "multi",
+];
+pub const LANGS: [&str; 8] = [
+  "-",
+  "json",
+  "jsonc",
+  "xml",
+  "python",
+  "rust",
+  "go",
+  "multi",
+];
 const ROW_KEYS: [&str; 10] = [
   "calls",
   "errors",
@@ -299,7 +318,7 @@ fn put_bucket(map: &mut WsMap, workspace_id: WorkspaceId, key: BucketKey, row: &
   entry.0 = entry.0.max(seen_s);
   if let Some(existing) = entry.1.get_mut(&key) {
     existing.merge(row);
-  } else if entry.1.len() < 64 {
+  } else if entry.1.len() < MAX_BUCKETS_PER_WORKSPACE {
     entry.1.insert(key, *row);
   }
 }
@@ -378,7 +397,7 @@ impl StatsStore {
       .ok_or_else(|| io_err("invalid stats directory path"))?;
     if validate_raw_path_with_roots(&clean, None).is_err()
       || has_reserved_device_name(&clean)
-      || is_secret_or_vcs_path(&clean)
+      || is_secret_or_vcs_path_allowing_kvor_state(&clean)
     {
       return Err(io_err("disallowed stats directory path"));
     }
@@ -410,7 +429,7 @@ impl StatsStore {
     let canon_anc = strip_windows_verbatim_prefix(&fs::canonicalize(cur)?);
     if validate_raw_path_with_roots(&canon_anc, None).is_err()
       || has_reserved_device_name(&canon_anc)
-      || is_secret_or_vcs_path(&canon_anc)
+      || is_secret_or_vcs_path_allowing_kvor_state(&canon_anc)
     {
       return Err(io_err("disallowed stats directory path"));
     }
@@ -421,7 +440,7 @@ impl StatsStore {
     if !canon_dir.starts_with(&canon_anc)
       || validate_raw_path_with_roots(&canon_dir, None).is_err()
       || has_reserved_device_name(&canon_dir)
-      || is_secret_or_vcs_path(&canon_dir)
+      || is_secret_or_vcs_path_allowing_kvor_state(&canon_dir)
     {
       return Err(io_err("disallowed stats directory path"));
     }
@@ -474,7 +493,7 @@ impl StatsStore {
     let actual = strip_windows_verbatim_prefix(&fs::canonicalize(&self.dir)?);
     if !actual.starts_with(&self.base)
       || has_reserved_device_name(&actual)
-      || is_secret_or_vcs_path(&actual)
+      || is_secret_or_vcs_path_allowing_kvor_state(&actual)
     {
       return Err(io_err("disallowed stats directory path"));
     }
@@ -973,7 +992,7 @@ fn parse_doc(bytes: &[u8]) -> Option<(u64, bool, u64, Vec<String>, WsMap)> {
     .map(str::to_owned)
     .collect();
   let mut workspaces = WsMap::new();
-  for line in lines.take(MAX_HISTORY_WORKSPACES * 64) {
+  for line in lines.take(MAX_HISTORY_WORKSPACES * MAX_BUCKETS_PER_WORKSPACE) {
     let mut parts = line.split('\t');
     let workspace_id = WorkspaceId::parse(parts.next()?, parts.next()?)?;
     let seen_s = parts.next()?.parse().ok()?;

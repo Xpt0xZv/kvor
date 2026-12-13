@@ -1,27 +1,30 @@
+use crate::diagnostics::merge_and_dedup_diagnostics;
 use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
   is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
+use crate::routing::{ROUTABLE_LANG_COUNT, RouteSpec, resolve_subroot_cached, route_path};
+use crate::scanner::{IgnoreStack, MAX_WALK_DEPTH, is_pruned_dir_name};
 use crate::telemetry::trace_hit;
-use crate::toolchain::{ToolId, resolve_tool};
+use crate::toolchain::{ResolvedTool, ToolId, resolve_tool};
+use crate::trust::TrustPolicy;
+use crate::vfs::DEFAULT_MAX_LSP_PROCS;
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{
-  BatchDoc, ByteSpan, DocVersion, LspError, LspServerHandle, LspSpawnConfig, PositionEncoding,
+  BatchDoc, ByteSpan, DocVersion, LspError, LspServerHandle, PositionEncoding,
   RawLspDiagnostic, SymbolResolveError, TextBuffer,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 const MAX_CHUNK_FILES: usize = 64;
 const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const PRUNED: &[&str] = &[
-  ".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2",
-  "target", "node_modules", ".venv", "__pycache__", "dist", "build",
-];
 
 #[derive(Debug)]
 pub enum KvorError {
@@ -35,6 +38,8 @@ pub enum KvorError {
   Lsp(LspError),
   WalkLimitExceeded(usize),
   Io(PathBuf, std::io::Error),
+  /// A server that executes repository code was asked to spawn in an untrusted subroot (sink guard).
+  Untrusted { tool: &'static str },
 }
 impl fmt::Display for KvorError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -48,6 +53,7 @@ impl fmt::Display for KvorError {
       Self::Lsp(e) => write!(f, "{e}"),
       Self::WalkLimitExceeded(n) => write!(f, "directory walk limit ({n}) exceeded"),
       Self::Io(_, e) => write!(f, "filesystem I/O error: {}", e.kind()),
+      Self::Untrusted { tool } => write!(f, "`{tool}` executes repository code and the workspace is not trusted"),
     }
   }
 }
@@ -81,83 +87,154 @@ impl NormalizedDiagnostic {
 }
 
 #[derive(Clone, Debug)]
-pub struct CheckReport { pub workspace: String, pub checked_files: usize, pub error_count: usize, pub warning_count: usize, pub diagnostics: Vec<NormalizedDiagnostic> }
+pub struct CheckReport {
+  pub workspace: String, pub checked_files: usize, pub error_count: usize, pub warning_count: usize, pub degraded: bool,
+  pub diagnostics: Vec<NormalizedDiagnostic>,
+  /// Files left with zero runnable servers because every routed server was trust-gated.
+  pub skipped_files: usize,
+  /// Binary names of trust-gated servers skipped for this report, in canonical `ToolId` order.
+  pub skipped_untrusted: Vec<&'static str>,
+}
 impl CheckReport {
   #[must_use]
   pub fn to_json(&self) -> JsonValue {
-    obj([
-      ("workspace", self.workspace.as_str().into()), ("checked_files", self.checked_files.into()),
-      ("error_count", self.error_count.into()), ("warning_count", self.warning_count.into()),
-      ("diagnostics", JsonValue::Array(self.diagnostics.iter().map(NormalizedDiagnostic::to_json).collect())),
-    ])
+    let mut fields: Vec<(String, JsonValue)> = vec![
+      ("workspace".into(), self.workspace.as_str().into()), ("checked_files".into(), self.checked_files.into()),
+      ("error_count".into(), self.error_count.into()), ("warning_count".into(), self.warning_count.into()),
+    ];
+    if self.degraded { fields.push(("degraded".into(), true.into())); }
+    fields.extend(self.untrusted_json_fields());
+    fields.push(("diagnostics".into(), JsonValue::Array(self.diagnostics.iter().map(NormalizedDiagnostic::to_json).collect())));
+    JsonValue::Object(fields)
+  }
+
+  /// `skipped_files` / `skipped_untrusted` fields, present only when trust gating skipped something.
+  #[must_use]
+  pub fn untrusted_json_fields(&self) -> Vec<(String, JsonValue)> {
+    if self.skipped_untrusted.is_empty() && self.skipped_files == 0 { return Vec::new(); }
+    vec![
+      ("skipped_files".into(), self.skipped_files.into()),
+      ("skipped_untrusted".into(), JsonValue::Array(self.skipped_untrusted.iter().map(|&b| JsonValue::from(b)).collect())),
+    ]
   }
 }
 
-#[derive(Clone, Debug)] pub(crate) struct Target { pub path: ValidatedWorkspacePath, pub tool: ToolId, pub lang: &'static str, pub ext: String }
+pub(crate) fn skipped_bin_names(skipped: &BTreeSet<ToolId>) -> Vec<&'static str> { skipped.iter().map(|t| t.bin_name()).collect() }
 
-pub(crate) const ROUTABLE_LANG_COUNT: usize = 3;
+#[derive(Clone, Debug)] pub(crate) struct Target { pub path: ValidatedWorkspacePath, pub spec: RouteSpec, pub ext: String }
 
 #[must_use]
 pub fn route_extension(p: &Path) -> Option<(ToolId, &'static str, String)> {
-  let e = p.extension()?.to_str()?.to_ascii_lowercase();
-  match e.as_str() {
-    "json" => Some((ToolId::Tvek, "json", e)),
-    "jsonc" => Some((ToolId::Tvek, "jsonc", e)),
-    "xml" | "xsd" | "svg" => Some((ToolId::Svol, "xml", e)),
-    _ => None,
-  }
+  let (spec, ext) = route_path(p)?;
+  Some((spec.tools[0], spec.lang, ext))
 }
+
+type GroupOutcomeSlot = Option<Result<Vec<NormalizedDiagnostic>, KvorError>>;
 
 /// # Errors
 /// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or LSP failures.
 pub fn run_check(ws_dir: &Path, raw_targets: &[PathBuf]) -> Result<CheckReport, KvorError> {
+  run_check_with_limit(ws_dir, raw_targets, DEFAULT_MAX_LSP_PROCS)
+}
+
+/// # Errors
+/// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
+pub fn run_check_with_limit(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_procs: usize) -> Result<CheckReport, KvorError> {
+  run_check_with_trust(ws_dir, raw_targets, max_lsp_procs, &TrustPolicy::load_default(None))
+}
+
+/// Runs a one-shot check. Servers in [`ToolId::executes_repo_code`] only spawn in subroots `trust` allows; files
+/// left with zero runnable servers count toward `skipped_files` instead of raising `ToolNotInstalled`.
+///
+/// # Errors
+/// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
+#[allow(clippy::too_many_lines)]
+pub fn run_check_with_trust(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_procs: usize, trust: &TrustPolicy) -> Result<CheckReport, KvorError> {
   let allowed = AllowedRoots::new([ws_dir])?;
   let ws = allowed.validate_workspace_dir(ws_dir)?;
-  let root_uri = path_to_file_uri(&ws)?;
   let targets = collect_targets(&allowed, &ws, raw_targets)?;
+  let empty_report = |skipped_files: usize, skipped: &BTreeSet<ToolId>| CheckReport {
+    workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0, degraded: false,
+    diagnostics: Vec::new(), skipped_files, skipped_untrusted: skipped_bin_names(skipped),
+  };
+  if targets.is_empty() { return Ok(empty_report(0, &BTreeSet::new())); }
 
-  let mut by_tool: BTreeMap<ToolId, Vec<Target>> = BTreeMap::new();
-  for t in &targets { by_tool.entry(t.tool).or_default().push(t.clone()); }
-
-  let mut exes = BTreeMap::new();
-  for (&tool, grp) in &by_tool {
-    let Some(r) = resolve_tool(tool) else {
-      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: grp.first().map_or_else(String::new, |t| t.ext.clone()) });
-    };
-    exes.insert(tool, r.executable);
-  }
-
-  let group_results: Vec<Result<Vec<NormalizedDiagnostic>, KvorError>> = thread::scope(|s| {
-    let hs: Vec<_> = by_tool.into_iter().filter_map(|(tool, grp)| {
-      let exe = exes.get(&tool)?.clone();
-      let (r_uri, ws_c) = (root_uri.clone(), ws.clone());
-      Some(s.spawn(move || -> Result<Vec<NormalizedDiagnostic>, KvorError> {
-        let args = tool.default_lsp_args().iter().map(|&a| a.to_owned()).collect();
-        let mut h = LspServerHandle::spawn(LspSpawnConfig::new(tool.bin_name(), exe, args, r_uri, ws_c))?;
-        let res = run_group(&h, tool, &grp);
-        h.shutdown();
-        res
-      }))
-    }).collect();
-    hs.into_iter().map(|jh| jh.join().unwrap_or(Err(KvorError::Lsp(LspError::Protocol("worker panicked"))))).collect()
-  });
-
-  let (mut seen, mut diags): (HashSet<DiagKey>, Vec<NormalizedDiagnostic>) = (HashSet::new(), Vec::new());
-  for res in group_results {
-    for n in res? {
-      if seen.insert((n.file.clone(), n.byte_span, n.severity, n.code.clone(), n.source.clone(), n.message.clone())) {
-        diags.push(n);
+  let mut resolved_cache: HashMap<ToolId, Option<ResolvedTool>> = HashMap::new();
+  let mut subroot_cache: HashMap<(PathBuf, ToolId), PathBuf> = HashMap::new();
+  let mut by_group: BTreeMap<(ToolId, PathBuf), Vec<Target>> = BTreeMap::new();
+  let (mut skipped_tools, mut skipped_files) = (BTreeSet::new(), 0usize);
+  for t in &targets {
+    let (mut resolved_any, mut skipped_any) = (false, false);
+    for &tool in t.spec.tools {
+      let subroot = resolve_subroot_cached(&allowed, &ws, t.path.canonical(), tool, &mut subroot_cache);
+      if !trust.allows(tool, &subroot) {
+        skipped_tools.insert(tool);
+        skipped_any = true;
+        continue;
       }
+      if resolved_cache.entry(tool).or_insert_with(|| resolve_tool(tool)).is_some() {
+        resolved_any = true;
+        by_group.entry((tool, subroot)).or_default().push(t.clone());
+      }
+    }
+    if !resolved_any {
+      if skipped_any { skipped_files += 1; continue; }
+      return Err(KvorError::ToolNotInstalled { tool: t.spec.tools[0].bin_name(), extension: t.ext.clone() });
+    }
+  }
+  if by_group.is_empty() { return Ok(empty_report(skipped_files, &skipped_tools)); }
+
+  let mut work_items = Vec::with_capacity(by_group.len());
+  for ((tool, subroot), grp) in by_group {
+    if !trust.allows(tool, &subroot) { continue; }
+    if let Some(Some(resolved)) = resolved_cache.get(&tool).cloned() {
+      work_items.push((resolved.spawn_config(path_to_file_uri(&subroot)?, subroot), tool, grp));
     }
   }
 
-  diags.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.column.cmp(&b.column)).then(a.severity.cmp(&b.severity)));
+  let worker_count = max_lsp_procs.clamp(1, 32).min(work_items.len().max(1));
+  let next_idx = AtomicUsize::new(0);
+  let slots: Mutex<Vec<GroupOutcomeSlot>> = Mutex::new((0..work_items.len()).map(|_| None).collect());
+  thread::scope(|scope| {
+    for _ in 0..worker_count {
+      scope.spawn(|| loop {
+        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= work_items.len() { break; }
+        let (ref spawn_cfg, tool, ref grp) = work_items[idx];
+        let outcome = (|| -> Result<Vec<NormalizedDiagnostic>, KvorError> {
+          let mut h = LspServerHandle::spawn(spawn_cfg.clone())?;
+          let res = run_group(&h, tool, grp);
+          h.shutdown();
+          res
+        })();
+        slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(outcome);
+      });
+    }
+  });
+
+  let mut outcomes = slots.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let (mut succeeded_files, mut failed_groups, mut raw_diags, mut degraded) = (HashSet::new(), Vec::new(), Vec::new(), false);
+  for (idx, slot) in outcomes.iter_mut().enumerate() {
+    match slot.take().unwrap_or(Err(KvorError::Lsp(LspError::Protocol("worker panicked")))) {
+      Ok(ds) => {
+        for t in &work_items[idx].2 { succeeded_files.insert(t.path.rel_slash().to_owned()); }
+        raw_diags.extend(ds);
+      }
+      Err(err) => failed_groups.push((idx, err)),
+    }
+  }
+  for (idx, err) in failed_groups {
+    if work_items[idx].2.iter().all(|t| succeeded_files.contains(t.path.rel_slash())) { degraded = true; } else { return Err(err); }
+  }
+
+  let diags = merge_and_dedup_diagnostics(raw_diags);
   let error_count = diags.iter().filter(|d| d.severity == DiagSeverity::Error).count();
   let warning_count = diags.iter().filter(|d| d.severity == DiagSeverity::Warning).count();
-  Ok(CheckReport { workspace: ws.display().to_string(), checked_files: targets.len(), error_count, warning_count, diagnostics: diags })
+  Ok(CheckReport {
+    workspace: ws.display().to_string(), checked_files: targets.len() - skipped_files, error_count, warning_count, degraded,
+    diagnostics: diags, skipped_files, skipped_untrusted: skipped_bin_names(&skipped_tools),
+  })
 }
-
-type DiagKey = (String, ByteSpan, DiagSeverity, Option<String>, String, String);
 
 pub(crate) fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Result<Vec<NormalizedDiagnostic>, KvorError> {
   let (mut out, mut pending) = (Vec::new(), None::<(&Target, TextBuffer)>);
@@ -182,7 +259,7 @@ pub(crate) fn run_group(h: &LspServerHandle, tool: ToolId, grp: &[Target]) -> Re
       chunk.push((t, buf));
     }
     if chunk.is_empty() { break; }
-    let batch: Vec<BatchDoc<'_>> = chunk.iter().map(|(t, b)| (t.path.file_uri(), t.lang, DocVersion::INITIAL, b)).collect();
+    let batch: Vec<BatchDoc<'_>> = chunk.iter().map(|(t, b)| (t.path.file_uri(), t.spec.lang, DocVersion::INITIAL, b)).collect();
     let (caps, results) = h.check_documents_batch(&batch)?;
     for ((t, buf), raw_list) in chunk.iter().zip(results) {
       for raw in raw_list {
@@ -228,84 +305,100 @@ pub(crate) fn collect_targets(allowed: &AllowedRoots, ws: &Path, raw_targets: &[
       walk_dir(allowed, ws, &dc, &mut visited, &mut seen, &mut out)?;
     } else {
       let v = ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, raw)?;
-      let Some((tool, lang, ext)) = route_extension(v.canonical()) else { return Err(KvorError::UnsupportedFileType(v.canonical().to_path_buf())); };
-      if seen.insert(v.canonical().to_path_buf()) { out.push(Target { path: v, tool, lang, ext }); }
+      let Some((spec, ext)) = route_path(v.canonical()) else { return Err(KvorError::UnsupportedFileType(v.canonical().to_path_buf())); };
+      if seen.insert(v.canonical().to_path_buf()) { out.push(Target { path: v, spec, ext }); }
     }
   }
   out.sort_by(|a, b| a.path.rel_slash().cmp(b.path.rel_slash()));
   Ok(out)
 }
 
-fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, visited: &mut usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Target>) -> Result<(), KvorError> {
-  let mut stack = vec![(start.to_path_buf(), 0usize)];
-  while let Some((dir, d)) = stack.pop() {
-    if d > 32 { continue; }
-    for er in fs::read_dir(&dir).map_err(|e| KvorError::Io(dir.clone(), e))? {
-      *visited += 1;
-      if *visited > 50_000 { return Err(KvorError::WalkLimitExceeded(50_000)); }
-      let entry = er.map_err(|e| KvorError::Io(dir.clone(), e))?;
-      let Ok(ft) = entry.file_type() else { continue };
-      if ft.is_symlink() { continue; }
-      let nm = entry.file_name();
-      if ft.is_dir() {
-        let ls = nm.to_string_lossy();
-        let tr = ls.trim_end_matches([' ', '.']);
-        if tr.is_empty() || PRUNED.iter().any(|p| tr.eq_ignore_ascii_case(p)) { continue; }
-        let sub = strip_windows_verbatim_prefix(&entry.path());
-        if sub.starts_with(ws) { stack.push((sub, d + 1)); }
-        continue;
-      }
-      if !ft.is_file() { continue; }
-      let nm_path = Path::new(&nm);
-      let Some((tool, lang, ext)) = route_extension(nm_path) else { continue };
-      if is_secret_or_vcs_path(nm_path) { continue; }
-      let path = entry.path();
-      if is_secret_or_vcs_path(&path) { continue; }
-      let Ok(v) = ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, &path) else { continue };
-      if seen.insert(v.canonical().to_path_buf()) {
-        if out.len() >= 10_000 { return Err(KvorError::WalkLimitExceeded(10_000)); }
-        out.push(Target { path: v, tool, lang, ext });
+enum WalkStep { Enter { dir: PathBuf, depth: usize }, Leave { checkpoint: usize } }
+
+fn walk_routed<S>(
+  allowed: &AllowedRoots,
+  ws: &Path,
+  start: &Path,
+  strict_io: bool,
+  state: &mut S,
+  want_spec: impl Fn(&S, &RouteSpec) -> bool,
+  mut on_file: impl FnMut(&mut S, ValidatedWorkspacePath, RouteSpec, String) -> Result<bool, KvorError>,
+) -> Result<(), KvorError> {
+  let mut ignore_stack = IgnoreStack::for_ancestors(ws, start);
+  let start_depth = start.strip_prefix(ws).map_or(0, |rel| rel.components().count());
+  if start != ws && ignore_stack.is_ignored(start, true) { return Ok(()); }
+  let (mut stack, mut visited) = (vec![WalkStep::Enter { dir: start.to_path_buf(), depth: start_depth }], 0usize);
+  while let Some(step) = stack.pop() {
+    match step {
+      WalkStep::Leave { checkpoint } => ignore_stack.truncate(checkpoint),
+      WalkStep::Enter { dir, depth } => {
+        if depth > MAX_WALK_DEPTH { continue; }
+        let checkpoint = ignore_stack.push_dir(&dir);
+        stack.push(WalkStep::Leave { checkpoint });
+        let rd = match fs::read_dir(&dir) {
+          Ok(r) => r,
+          Err(e) if strict_io => return Err(KvorError::Io(dir.clone(), e)),
+          Err(_) => continue,
+        };
+        for er in rd {
+          visited += 1;
+          if visited > 50_000 { return if strict_io { Err(KvorError::WalkLimitExceeded(50_000)) } else { Ok(()) }; }
+          let entry = match er {
+            Ok(e) => e,
+            Err(e) if strict_io => return Err(KvorError::Io(dir.clone(), e)),
+            Err(_) => continue,
+          };
+          let Ok(ft) = entry.file_type() else { continue };
+          if ft.is_symlink() { continue; }
+          let nm = entry.file_name();
+          if ft.is_dir() {
+            if is_pruned_dir_name(&nm.to_string_lossy()) { continue; }
+            let sub = strip_windows_verbatim_prefix(&entry.path());
+            if sub.starts_with(ws) && !ignore_stack.is_ignored(&sub, true) { stack.push(WalkStep::Enter { dir: sub, depth: depth + 1 }); }
+            continue;
+          }
+          if !ft.is_file() { continue; }
+          let nm_path = Path::new(&nm);
+          let Some((spec, ext)) = route_path(nm_path) else { continue };
+          if !want_spec(state, &spec) || is_secret_or_vcs_path(nm_path) { continue; }
+          let path = strip_windows_verbatim_prefix(&entry.path());
+          if is_secret_or_vcs_path(&path) || ignore_stack.is_ignored(&path, false) { continue; }
+          let Ok(v) = ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, &path) else { continue };
+          if !on_file(state, v, spec, ext)? { return Ok(()); }
+        }
       }
     }
   }
   Ok(())
 }
 
-pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path) -> ( std::collections::BTreeSet<String>, std::collections::BTreeSet<ToolId> ) {
-  let (mut stack, mut visited) = (vec![(ws.to_path_buf(), 0usize)], 0usize);
-  let (mut langs, mut tools) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-  while let Some((dir, d)) = stack.pop() {
-    if d > 32 { continue; }
-    let Ok(rd) = fs::read_dir(&dir) else { continue };
-    for er in rd {
-      visited += 1;
-      if visited > 50_000 { return (langs, tools); }
-      let Ok(entry) = er else { continue };
-      let Ok(ft) = entry.file_type() else { continue };
-      if ft.is_symlink() { continue; }
-      let nm = entry.file_name();
-      if ft.is_dir() {
-        let ls = nm.to_string_lossy();
-        let tr = ls.trim_end_matches([' ', '.']);
-        if tr.is_empty() || PRUNED.iter().any(|p| tr.eq_ignore_ascii_case(p)) { continue; }
-        let sub = strip_windows_verbatim_prefix(&entry.path());
-        if sub.starts_with(ws) { stack.push((sub, d + 1)); }
-        continue;
-      }
-      if !ft.is_file() { continue; }
-      let nm_path = Path::new(&nm);
-      let Some((tool, lang, _)) = route_extension(nm_path) else { continue };
-      if langs.contains(lang) && tools.contains(&tool) { continue; }
-      if is_secret_or_vcs_path(nm_path) { continue; }
-      let path = entry.path();
-      if is_secret_or_vcs_path(&path) { continue; }
-      if ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, &path).is_err() { continue; }
-      langs.insert(lang.to_owned());
-      tools.insert(tool);
-      if langs.len() >= ROUTABLE_LANG_COUNT { return (langs, tools); }
+fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, _visited: &mut usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Target>) -> Result<(), KvorError> {
+  let mut acc = (seen, out);
+  walk_routed(allowed, ws, start, true, &mut acc, |_, _| true, |(seen_set, targets), v, spec, ext| {
+    if seen_set.insert(v.canonical().to_path_buf()) {
+      if targets.len() >= 10_000 { return Err(KvorError::WalkLimitExceeded(10_000)); }
+      targets.push(Target { path: v, spec, ext });
     }
-  }
-  (langs, tools)
+    Ok(true)
+  })
+}
+
+pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path) -> (BTreeSet<String>, BTreeSet<ToolId>) {
+  let mut acc = (BTreeSet::<String>::new(), BTreeSet::<ToolId>::new());
+  let _ = walk_routed(
+    allowed,
+    ws,
+    ws,
+    false,
+    &mut acc,
+    |(langs, tools), spec| !langs.contains(spec.lang) || spec.tools.iter().any(|t| !tools.contains(t)),
+    |(langs, tools), _, spec, _| {
+      langs.insert(spec.lang.to_owned());
+      for &tool in spec.tools { tools.insert(tool); }
+      Ok(!(langs.len() >= ROUTABLE_LANG_COUNT && tools.len() >= ToolId::ALL.len()))
+    },
+  );
+  acc
 }
 
 #[cfg(test)]
@@ -316,6 +409,8 @@ mod tests {
     assert_eq!(route_extension(Path::new("a.json")), Some((ToolId::Tvek, "json", "json".into())));
     assert_eq!(route_extension(Path::new("a.JSONC")), Some((ToolId::Tvek, "jsonc", "jsonc".into())));
     assert_eq!(route_extension(Path::new("a.svg")), Some((ToolId::Svol, "xml", "svg".into())));
-    assert!(route_extension(Path::new("a.rs")).is_none());
+    assert_eq!(route_extension(Path::new("a.py")), Some((ToolId::Ruff, "python", "py".into())));
+    assert_eq!(route_extension(Path::new("a.rs")), Some((ToolId::RustAnalyzer, "rust", "rs".into())));
+    assert!(route_extension(Path::new("a.unknown")).is_none());
   }
 }

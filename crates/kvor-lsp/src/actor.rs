@@ -1,7 +1,7 @@
 use crate::position::{DocVersion, LspPosition, LspRange, PositionEncoding, TextBuffer};
 use kvor_json::framing::{FrameError, read_content_length_frame, write_content_length_frame};
 use kvor_json::{JsonValue, obj, parse_json, rpc_notification, rpc_request, rpc_response_err, rpc_response_ok, to_json_string};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,17 +21,37 @@ pub const SCRUB_ENV: &[&str] = &[
 ];
 
 const BATCH_CAP: usize = 64;
+const MAX_WORKSPACE_DIAG_ITEMS: usize = 1024;
 const PUSH_MAP_CAP: usize = 4096;
 const PUSH_QUIET: Duration = Duration::from_millis(25);
 const PUSH_IDLE: Duration = Duration::from_millis(150);
 const PUSH_MAX: Duration = Duration::from_millis(2500);
 
+pub const FILE_CHANGE_CREATED: u8 = 1;
+pub const FILE_CHANGE_CHANGED: u8 = 2;
+pub const FILE_CHANGE_DELETED: u8 = 3;
+
 pub type BatchDoc<'a> = (&'a str, &'a str, DocVersion, &'a TextBuffer);
+pub type WorkspaceDiagnosticItem = (String, Vec<RawLspDiagnostic>);
 
 pub fn scrub_command_env(cmd: &mut Command) {
   for &v in SCRUB_ENV { cmd.env_remove(v); }
   for (k, _) in std::env::vars_os() {
     if k.to_str().is_some_and(|s| SCRUB_ENV.iter().any(|x| s.eq_ignore_ascii_case(x))) { cmd.env_remove(&k); }
+  }
+}
+
+/// Applies per-server environment hardening after [`scrub_command_env`]: `set` entries are exported, then every
+/// `remove` name is stripped. On Windows, removal also covers inherited variables whose names differ only in case.
+pub fn apply_env_overrides<K: AsRef<str>, V: AsRef<str>>(cmd: &mut Command, set: &[(K, V)], remove: &[K]) {
+  for (name, value) in set { cmd.env(name.as_ref(), value.as_ref()); }
+  if remove.is_empty() { return; }
+  for name in remove { cmd.env_remove(name.as_ref()); }
+  if cfg!(windows) {
+    for (inherited, _) in std::env::vars_os() {
+      let matches_removed = inherited.to_str().is_some_and(|s| remove.iter().any(|r| s.eq_ignore_ascii_case(r.as_ref())));
+      if matches_removed { cmd.env_remove(&inherited); }
+    }
   }
 }
 
@@ -44,6 +64,7 @@ fn spawn_t(n: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>,
 #[allow(clippy::struct_excessive_bools)]
 pub struct ServerCapabilities {
   pub position_encoding: PositionEncoding, pub diagnostic_provider: bool,
+  pub workspace_diagnostic_provider: bool,
   pub hover_provider: bool, pub definition_provider: bool, pub references_provider: bool,
   pub code_action_provider: bool, pub formatting_provider: bool,
 }
@@ -62,11 +83,27 @@ pub struct LspSpawnConfig {
   pub server_name: String, pub executable: PathBuf, pub args: Vec<String>,
   pub root_uri: String, pub workspace_dir: PathBuf, pub init_timeout: Duration,
   pub rpc_timeout: Duration, pub circuit_breaker: Arc<Mutex<CircuitBreaker>>,
+  /// Variables exported to the child after `scrub_command_env`.
+  pub env_set: Vec<(String, String)>,
+  /// Variables stripped from the child after `scrub_command_env` (case-insensitive on Windows).
+  pub env_remove: Vec<String>,
 }
 impl LspSpawnConfig {
   #[must_use]
   pub fn new(name: impl Into<String>, exe: PathBuf, args: Vec<String>, root_uri: impl Into<String>, ws: PathBuf) -> Self {
-    Self { server_name: name.into(), executable: exe, args, root_uri: root_uri.into(), workspace_dir: ws, init_timeout: Duration::from_secs(20), rpc_timeout: Duration::from_secs(5), circuit_breaker: Arc::new(Mutex::new(CircuitBreaker::default())) }
+    Self {
+      server_name: name.into(), executable: exe, args, root_uri: root_uri.into(), workspace_dir: ws,
+      init_timeout: Duration::from_secs(20), rpc_timeout: Duration::from_secs(5),
+      circuit_breaker: Arc::new(Mutex::new(CircuitBreaker::default())), env_set: Vec::new(), env_remove: Vec::new(),
+    }
+  }
+
+  /// Replaces the environment overrides with the given static `(set, remove)` tables.
+  #[must_use]
+  pub fn with_env_overrides(mut self, set: &[(&str, &str)], remove: &[&str]) -> Self {
+    self.env_set = set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
+    self.env_remove = remove.iter().map(|&k| k.to_owned()).collect();
+    self
   }
 }
 
@@ -116,7 +153,7 @@ struct Shared {
   state: (Mutex<State>, Condvar), pending: Mutex<HashMap<u64, SyncSender<Result<JsonValue, LspError>>>>,
   draining: (Mutex<HashMap<u64, Instant>>, Condvar),
   push: (Mutex<PushState>, Condvar), pull: Mutex<HashMap<String, (String, Vec<RawLspDiagnostic>)>>,
-  open: Mutex<HashSet<String>>, err: Mutex<(VecDeque<String>, usize)>,
+  open: Mutex<HashMap<String, i32>>, err: Mutex<(VecDeque<String>, usize)>,
   cb: Arc<Mutex<CircuitBreaker>>, stopping: AtomicBool, w_close: AtomicBool, w_abort: AtomicBool, crashed: AtomicBool,
 }
 impl Shared {
@@ -144,14 +181,21 @@ impl LspServerHandle {
   pub fn spawn(cfg: LspSpawnConfig) -> Result<Self, LspError> {
     if let Err(r) = lk(&cfg.circuit_breaker).check(Instant::now()) { return Err(LspError::CircuitOpen(r.as_millis())); }
     if !valid_exe(&cfg.executable) { return Err(LspError::InvalidExecutable(cfg.executable)); }
-    let mut cmd = Command::new(&cfg.executable);
-    cmd.args(&cfg.args).current_dir(&cfg.workspace_dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    scrub_command_env(&mut cmd);
-    let mut ch = cmd.spawn().map_err(LspError::SpawnFailed)?;
+    let mut ch = Self::build_command(&cfg).spawn().map_err(LspError::SpawnFailed)?;
     let (Some(si), Some(so), Some(se)) = (ch.stdin.take(), ch.stdout.take(), ch.stderr.take()) else {
       let _ = ch.kill(); let _ = ch.wait(); return Err(LspError::Protocol("missing stdio"));
     };
     Self::start(cfg, so, si, Some(se), Some(ch))
+  }
+
+  /// Builds the child `Command` (piped stdio, scrubbed secrets, then `env_set`/`env_remove`) without spawning it.
+  #[must_use]
+  pub fn build_command(cfg: &LspSpawnConfig) -> Command {
+    let mut cmd = Command::new(&cfg.executable);
+    cmd.args(&cfg.args).current_dir(&cfg.workspace_dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    scrub_command_env(&mut cmd);
+    apply_env_overrides(&mut cmd, &cfg.env_set, &cfg.env_remove);
+    cmd
   }
 
   /// # Errors
@@ -163,13 +207,19 @@ impl LspServerHandle {
   #[must_use]
   pub fn is_closed(&self) -> bool { self.stopped.load(Ordering::Relaxed) || matches!(&*lk(&self.sh.state.0), State::Closed(_)) }
 
+  #[must_use]
+  pub fn is_ready(&self) -> bool { !self.stopped.load(Ordering::Relaxed) && matches!(&*lk(&self.sh.state.0), State::Ready(_)) }
+
+  #[must_use]
+  pub fn is_document_open(&self, uri: &str) -> bool { lk(&self.sh.open).contains_key(&norm_uri(uri)) }
+
   fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>) -> Result<Self, LspError> {
     let ((w_tx, w_rx), (s_tx, s_rx)) = (mpsc::sync_channel(256), mpsc::sync_channel(16));
     let sh = Arc::new(Shared {
       state: (Mutex::new(State::Cold), Condvar::new()), pending: Mutex::new(HashMap::new()),
       draining: (Mutex::new(HashMap::new()), Condvar::new()),
       push: (Mutex::new(PushState::default()), Condvar::new()), pull: Mutex::new(HashMap::new()),
-      open: Mutex::new(HashSet::new()), err: Mutex::new((VecDeque::new(), 0)),
+      open: Mutex::new(HashMap::new()), err: Mutex::new((VecDeque::new(), 0)),
       cb: Arc::clone(&cfg.circuit_breaker), stopping: AtomicBool::new(false),
       w_close: AtomicBool::new(false), w_abort: AtomicBool::new(false), crashed: AtomicBool::new(false),
     });
@@ -201,13 +251,19 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
     let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
+      let ws_diag = c
+        .and_then(|x| x.get("diagnosticProvider"))
+        .and_then(|dp| dp.get("workspaceDiagnostics"))
+        .and_then(JsonValue::as_bool)
+        == Some(true);
       self.send(Some(rpc_notification("initialized", obj(Vec::<(&str, JsonValue)>::new()))))?;
       Ok(ServerCapabilities {
         position_encoding: enc, diagnostic_provider: cap_on(c, "diagnosticProvider"),
+        workspace_diagnostic_provider: ws_diag,
         hover_provider: cap_on(c, "hoverProvider"), definition_provider: cap_on(c, "definitionProvider"),
         references_provider: cap_on(c, "referencesProvider"), code_action_provider: cap_on(c, "codeActionProvider"),
         formatting_provider: cap_on(c, "documentFormattingProvider"),
@@ -239,16 +295,10 @@ impl LspServerHandle {
   /// Returns [`LspError`] on handshake or transport failure.
   pub fn ensure_open(&self, uri: &str, lang: &str, ver: DocVersion, text: &str) -> Result<ServerCapabilities, LspError> {
     let caps = self.ensure_initialized()?;
-    let key = norm_uri(uri);
-    if lk(&self.sh.open).contains(&key) { return Ok(caps); }
-    let (_, prev) = self.mark_sync(&key);
-    let msg = rpc_notification("textDocument/didOpen", obj([("textDocument", obj([("uri", uri.into()), ("languageId", lang.into()), ("version", ver.get().into()), ("text", text.into())]))]));
-    if let Err(e) = self.send(Some(msg)) {
-      self.restore_sync(&key, prev);
-      return Err(e);
+    if lk(&self.sh.open).get(&norm_uri(uri)).copied() == Some(ver.get()) {
+      return Ok(caps);
     }
-    lk(&self.sh.open).insert(key);
-    Ok(caps)
+    self.sync_document(uri, lang, ver, text)
   }
 
   /// # Errors
@@ -256,7 +306,7 @@ impl LspServerHandle {
   pub fn sync_document(&self, uri: &str, lang: &str, ver: DocVersion, text: &str) -> Result<ServerCapabilities, LspError> {
     let caps = self.ensure_initialized()?;
     let key = norm_uri(uri);
-    let was_open = lk(&self.sh.open).contains(&key);
+    let was_open = lk(&self.sh.open).contains_key(&key);
     let (_, prev) = self.mark_sync(&key);
     let msg = if was_open {
       rpc_notification("textDocument/didChange", obj([("textDocument", obj([("uri", uri.into()), ("version", ver.get().into())])), ("contentChanges", JsonValue::Array(vec![obj([("text", text.into())])]))]))
@@ -267,7 +317,7 @@ impl LspServerHandle {
       self.restore_sync(&key, prev);
       return Err(e);
     }
-    if !was_open { lk(&self.sh.open).insert(key); }
+    lk(&self.sh.open).insert(key, ver.get());
     Ok(caps)
   }
 
@@ -288,10 +338,8 @@ impl LspServerHandle {
     let mut out = Vec::with_capacity(docs.len());
     for chunk in docs.chunks(BATCH_CAP) {
       let keys: Vec<String> = chunk.iter().map(|(u, _, _, _)| norm_uri(u)).collect();
-      for ((uri, lang, ver, buf), key) in chunk.iter().zip(&keys) {
-        if !lk(&self.sh.open).contains(key) {
-          self.ensure_open(uri, lang, *ver, buf.as_str())?;
-        }
+      for (uri, lang, ver, buf) in chunk {
+        self.ensure_open(uri, lang, *ver, buf.as_str())?;
       }
       if caps.diagnostic_provider {
         match self.pull_chunk(chunk, &keys) {
@@ -328,6 +376,60 @@ impl LspServerHandle {
   pub fn did_save(&self, uri: &str) -> Result<(), LspError> {
     let _ = self.ensure_initialized()?;
     self.send(Some(rpc_notification("textDocument/didSave", obj([("textDocument", obj([("uri", uri.into())]))]))))
+  }
+
+  /// Sends batched `workspace/didChangeWatchedFiles` notifications (`<= 64` items per frame).
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on handshake or transport failure.
+  pub fn did_change_watched_files(&self, changes: &[(String, u8)]) -> Result<(), LspError> {
+    if changes.is_empty() {
+      return Ok(());
+    }
+    let _ = self.ensure_initialized()?;
+    for chunk in changes.chunks(BATCH_CAP) {
+      let items: Vec<JsonValue> = chunk
+        .iter()
+        .map(|(uri, change_type)| obj([("uri", uri.as_str().into()), ("type", u32::from(*change_type).into())]))
+        .collect();
+      self.send(Some(rpc_notification("workspace/didChangeWatchedFiles", obj([("changes", JsonValue::Array(items))]))))?;
+    }
+    Ok(())
+  }
+
+  /// Queries `workspace/diagnostic` (`<= 1,024` file items), returning `Ok(None)` when unsupported or `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn workspace_diagnostics(&self) -> Result<Option<Vec<WorkspaceDiagnosticItem>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.workspace_diagnostic_provider {
+      return Ok(None);
+    }
+    let params = obj([("previousResultIds", JsonValue::Array(Vec::new()))]);
+    match self.req("workspace/diagnostic", params, self.cfg.rpc_timeout) {
+      Ok(JsonValue::Null) | Err(LspError::RpcError(-32601, _)) => Ok(None),
+      Ok(val) => {
+        let items = val
+          .get("items")
+          .and_then(JsonValue::as_array)
+          .ok_or(LspError::Protocol("invalid workspace/diagnostic"))?;
+        let mut out = Vec::with_capacity(items.len().min(MAX_WORKSPACE_DIAG_ITEMS));
+        for entry in items.iter().take(MAX_WORKSPACE_DIAG_ITEMS) {
+          let Some(uri) = entry.get("uri").and_then(JsonValue::as_str) else {
+            continue;
+          };
+          let diags = if entry.get("kind").and_then(JsonValue::as_str) == Some("unchanged") {
+            lk(&self.sh.pull).get(&norm_uri(uri)).map(|cached| cached.1.clone()).unwrap_or_default()
+          } else {
+            entry.get("items").and_then(JsonValue::as_array).map(parse_diags).unwrap_or_default()
+          };
+          out.push((uri.to_owned(), diags));
+        }
+        Ok(Some(out))
+      }
+      Err(err) => Err(err),
+    }
   }
 
   fn opt_req<T>(&self, en: fn(ServerCapabilities) -> bool, method: &'static str, params: JsonValue, def: T, parse: impl FnOnce(JsonValue) -> Result<T, LspError>) -> Result<T, LspError> {
@@ -420,7 +522,7 @@ impl LspServerHandle {
       let keys: Vec<String> = chunk.iter().map(|(u, _, _, _)| norm_uri(u)).collect();
       let mut seqs = Vec::with_capacity(chunk.len());
       for ((uri, lang, ver, buf), key) in chunk.iter().zip(&keys) {
-        let was_open = lk(&self.sh.open).contains(key);
+        let was_open = lk(&self.sh.open).contains_key(key);
         let (s0, prev) = self.mark_sync(key);
         let msg = if was_open {
           rpc_notification("textDocument/didChange", obj([("textDocument", obj([("uri", (*uri).into()), ("version", ver.get().into())])), ("contentChanges", JsonValue::Array(vec![obj([("text", buf.as_str().into())])]))]))
@@ -431,7 +533,7 @@ impl LspServerHandle {
           self.restore_sync(key, prev);
           return Err(e);
         }
-        if !was_open { lk(&self.sh.open).insert(key.clone()); }
+        lk(&self.sh.open).insert(key.clone(), ver.get());
         seqs.push((key.clone(), s0, ver.get()));
       }
       if caps.diagnostic_provider {
@@ -452,7 +554,7 @@ impl LspServerHandle {
   /// Returns [`LspError`] if writing `didClose` fails.
   pub fn close_document(&self, uri: &str) -> Result<(), LspError> {
     let key = norm_uri(uri);
-    if lk(&self.sh.open).contains(&key) {
+    if lk(&self.sh.open).contains_key(&key) {
       self.send(Some(rpc_notification("textDocument/didClose", obj([("textDocument", obj([("uri", uri.into())]))]))))?;
       lk(&self.sh.open).remove(&key);
     }
@@ -883,6 +985,24 @@ mod tests {
     fn write(&mut self, d: &[u8]) -> std::io::Result<usize> { lk(&self.0.0).0.extend(d); self.0.1.notify_all(); Ok(d.len()) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
   }
+
+  #[test]
+  fn build_command_applies_env_overrides_after_scrub() {
+    let cfg = LspSpawnConfig::new("srv", PathBuf::from("/opt/srv"), vec!["--stdio".into()], "file:///w", std::env::temp_dir())
+      .with_env_overrides(&[("GOTOOLCHAIN", "local")], &["GOFLAGS", "NODE_OPTIONS"]);
+    let cmd = LspServerHandle::build_command(&cfg);
+    let envs: Vec<(String, Option<String>)> = cmd.get_envs()
+      .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+      .collect();
+    let lookup = |name: &str| envs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    assert_eq!(lookup("GOTOOLCHAIN"), Some(Some("local".to_owned())));
+    assert_eq!(lookup("GOFLAGS"), Some(None));
+    assert_eq!(lookup("NODE_OPTIONS"), Some(None));
+    if cfg!(windows) { assert_eq!(lookup("node_options"), Some(None), "Windows env removal must be case-insensitive"); }
+    assert_eq!(lookup("GITHUB_TOKEN"), Some(None), "secret scrub must still apply");
+    assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec!["--stdio".to_owned()]);
+  }
+
   struct GateW(Arc<(Mutex<bool>, Condvar)>);
   impl Write for GateW {
     fn write(&mut self, d: &[u8]) -> std::io::Result<usize> {
@@ -931,7 +1051,7 @@ mod tests {
     assert_eq!((caps.position_encoding, d1.len()), (PositionEncoding::Utf8, 1));
     assert_eq!(h.check_document("file:///w/a.py", "python", DocVersion::INITIAL.next(), &buf)?.1.len(), 1);
     h.close_document("file:///w/a.py")?;
-    assert!(!lk(&h.sh.open).contains("file:///w/a.py") && !lk(&h.sh.pull).contains_key("file:///w/a.py"));
+    assert!(!lk(&h.sh.open).contains_key("file:///w/a.py") && !lk(&h.sh.pull).contains_key("file:///w/a.py"));
     h.shutdown(); c2s.close(); let _ = srv.join();
 
     // Saturated w_tx(256) shutdown must not deadlock lsp-w
@@ -989,7 +1109,62 @@ mod tests {
     assert_eq!(h.code_action_edits("file:///C:/w/a.json", LspRange { start: p0, end: p0 })?.len(), 1);
     assert_eq!(h.formatting_edits("file:///C:/w/a.json")?.len(), 1);
     h.did_save("file:///C:/w/a.json")?;
+    assert_eq!(h.workspace_diagnostics()?, None);
     h.shutdown(); c2s.close(); let _ = srv.join();
+    Ok(())
+  }
+
+  #[test]
+  fn workspace_diagnostics_cap_32601_and_watched_files() -> Result<(), Box<dyn std::error::Error>> {
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _init = rd()?;
+      write_content_length_frame(
+        &mut sw,
+        &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8","diagnosticProvider":{"workspaceDiagnostics":true}}}}"#)?,
+        &mut wb,
+      )?;
+      let _initialized = rd()?;
+      let wf = rd()?;
+      assert_eq!(wf.get("method").and_then(JsonValue::as_str), Some("workspace/didChangeWatchedFiles"));
+      assert_eq!(wf.get("params").and_then(|p| p.get("changes")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(2));
+      let wd1 = rd()?;
+      assert_eq!(wd1.get("method").and_then(JsonValue::as_str), Some("workspace/diagnostic"));
+      let many_items: Vec<JsonValue> = (0..1050_u32)
+        .map(|idx| {
+          obj([
+            ("kind", "full".into()),
+            ("uri", format!("file:///w/f{idx}.py").into()),
+            ("items", JsonValue::Array(Vec::new())),
+          ])
+        })
+        .collect();
+      write_content_length_frame(&mut sw, &rpc_response_ok(wd1.get("id").cloned().unwrap_or(JsonValue::Null), obj([("items", JsonValue::Array(many_items))])), &mut wb)?;
+      let wd2 = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_err(wd2.get("id").cloned().unwrap_or(JsonValue::Null), -32601, "Method not found"), &mut wb)?;
+      let sd = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      drop(rd);
+      let _ = read_content_length_frame(&mut sr, &mut rb);
+      sc.close();
+      Ok(())
+    });
+    let mut handle = LspServerHandle::from_io(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone())?;
+    let caps = handle.ensure_initialized()?;
+    assert!(caps.diagnostic_provider && caps.workspace_diagnostic_provider);
+    handle.did_change_watched_files(&[
+      ("file:///w/a.py".into(), FILE_CHANGE_CHANGED),
+      ("file:///w/b.py".into(), FILE_CHANGE_DELETED),
+    ])?;
+    let ws_diags = handle.workspace_diagnostics()?.ok_or("expected workspace diags")?;
+    assert_eq!(ws_diags.len(), 1024);
+    assert_eq!(handle.workspace_diagnostics()?, None);
+    handle.shutdown();
+    c2s.close();
+    let _ = srv.join();
     Ok(())
   }
 }
