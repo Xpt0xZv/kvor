@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `stats`, `trust`).
+//! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `install`, `update`, `list`, `remove`, `stats`, `trust`).
 
 use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, TrustPolicy, TrustRoot, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::run_stdio_server;
+use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_tool, list_tools, remove_tool, update_all, update_tool};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -13,15 +14,30 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace]\n    kvor install <tool | --all> [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TrustCmd { Grant(PathBuf), List, Remove(PathBuf) }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum InstallTarget { All, One(ManagedTool) }
+
 #[derive(Debug, PartialEq, Eq)]
-enum Cmd { Help, Version, Doctor(bool), Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool), Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool), Stats(bool, Option<PathBuf>, bool), Trust(TrustCmd) }
+enum Cmd {
+  Help,
+  Version,
+  Doctor(bool),
+  Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool),
+  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool),
+  Install(InstallTarget, bool, bool),
+  Update(Option<ManagedTool>, bool),
+  List(bool),
+  Remove(ManagedTool, bool),
+  Stats(bool, Option<PathBuf>, bool),
+  Trust(TrustCmd),
+}
 
 fn main() -> ExitCode {
   let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -109,8 +125,177 @@ fn main() -> ExitCode {
       }
       ExitCode::SUCCESS
     }
+    Cmd::Install(target, force, json) => run_install(target, force, json),
+    Cmd::Update(tool, json) => run_update(tool, json),
+    Cmd::List(json) => run_list(json),
+    Cmd::Remove(tool, json) => run_remove(tool, json),
     Cmd::Stats(json, ws, reset) => run_stats(json, ws.as_deref(), reset),
     Cmd::Trust(trust_cmd) => run_trust(trust_cmd),
+  }
+}
+
+fn registry_error_code(err: &RegistryError) -> &'static str {
+  match err {
+    RegistryError::HomeUnavailable => "home_unavailable",
+    RegistryError::UnsupportedTarget => "unsupported_target",
+    RegistryError::NotInstalled(_) => "not_installed",
+    RegistryError::InvalidUrl(_) => "invalid_url",
+    RegistryError::Store(_) => "store_error",
+    RegistryError::Fetch(_) => "fetch_error",
+    RegistryError::DigestMismatch { .. } => "digest_mismatch",
+    RegistryError::ArchiveAudit(_) => "archive_audit_error",
+    RegistryError::UnsafePath(_) => "unsafe_path",
+    RegistryError::Io(_) => "io_error",
+  }
+}
+
+fn report_registry_error(err: &RegistryError, json: bool) -> ExitCode {
+  let msg = clean_term(&err.to_string());
+  if json {
+    let _ = write_json_out(&obj([
+      ("status", "error".into()),
+      ("code", registry_error_code(err).into()),
+      ("message", msg.into()),
+    ]));
+  } else {
+    eprintln!("error: {msg}");
+  }
+  ExitCode::from(2)
+}
+
+fn install_result_to_json(r: &InstallResult) -> JsonValue {
+  obj([
+    ("tool", r.tool.bin_name().into()),
+    ("outcome", r.outcome.as_str().into()),
+    ("version", r.version.into()),
+    ("target", r.target.into()),
+    ("executable", clean_term(&r.executable.display().to_string()).into()),
+    ("archive_sha256", r.archive_sha256.into()),
+    ("bin_sha256", r.bin_sha256.as_str().into()),
+  ])
+}
+
+#[allow(clippy::print_stdout)]
+fn emit_install_results(results: &[InstallResult], json: bool, empty_msg: &str) -> ExitCode {
+  if json {
+    let items = results.iter().map(install_result_to_json).collect();
+    if write_json_out(&obj([("status", "ok".into()), ("results", JsonValue::Array(items))])).is_err() {
+      return ExitCode::from(2);
+    }
+    return ExitCode::SUCCESS;
+  }
+  if results.is_empty() {
+    println!("{empty_msg}");
+    return ExitCode::SUCCESS;
+  }
+  for r in results {
+    println!(
+      "[{:<10}] {:<6} {:<8} -> {}",
+      r.outcome.as_str(),
+      r.tool.bin_name(),
+      clean_term(r.version),
+      clean_term(&r.executable.display().to_string()),
+    );
+  }
+  ExitCode::SUCCESS
+}
+
+fn run_install(target: InstallTarget, force: bool, json: bool) -> ExitCode {
+  let Some(kvor_dir) = registry_kvor_dir() else {
+    return report_registry_error(&RegistryError::HomeUnavailable, json);
+  };
+  let fetcher = OsCurlFetcher;
+  let res = match target {
+    InstallTarget::All => install_all(&kvor_dir, force, &fetcher),
+    InstallTarget::One(tool) => install_tool(&kvor_dir, tool, force, &fetcher).map(|r| vec![r]),
+  };
+  match res {
+    Ok(results) => emit_install_results(&results, json, "nothing installed"),
+    Err(err) => report_registry_error(&err, json),
+  }
+}
+
+fn run_update(tool: Option<ManagedTool>, json: bool) -> ExitCode {
+  let Some(kvor_dir) = registry_kvor_dir() else {
+    return report_registry_error(&RegistryError::HomeUnavailable, json);
+  };
+  let fetcher = OsCurlFetcher;
+  let res = match tool {
+    Some(t) => update_tool(&kvor_dir, t, &fetcher).map(|r| vec![r]),
+    None => update_all(&kvor_dir, &fetcher),
+  };
+  match res {
+    Ok(results) => emit_install_results(&results, json, "no managed tools installed"),
+    Err(err) => report_registry_error(&err, json),
+  }
+}
+
+fn tool_entry_to_json(e: &ToolEntry) -> JsonValue {
+  obj([
+    ("tool", e.tool.bin_name().into()),
+    ("status", e.status.as_str().into()),
+    ("pinned_version", e.pinned_version.into()),
+    ("installed_version", e.installed_version.as_deref().map_or(JsonValue::Null, JsonValue::from)),
+    ("target", e.target.as_deref().map_or(JsonValue::Null, JsonValue::from)),
+    ("executable", e.executable.as_ref().map_or(JsonValue::Null, |p| clean_term(&p.display().to_string()).into())),
+    ("bin_sha256", e.bin_sha256.as_deref().map_or(JsonValue::Null, JsonValue::from)),
+  ])
+}
+
+#[allow(clippy::print_stdout)]
+fn run_list(json: bool) -> ExitCode {
+  let Some(kvor_dir) = registry_kvor_dir() else {
+    return report_registry_error(&RegistryError::HomeUnavailable, json);
+  };
+  match list_tools(&kvor_dir) {
+    Ok(entries) => {
+      if json {
+        let items = entries.iter().map(tool_entry_to_json).collect();
+        if write_json_out(&obj([("status", "ok".into()), ("tools", JsonValue::Array(items))])).is_err() {
+          return ExitCode::from(2);
+        }
+      } else {
+        println!("kvor {VERSION} managed tools:");
+        for e in &entries {
+          let ver = e.installed_version.as_deref().unwrap_or("-");
+          let exe = e.executable.as_ref().map_or_else(String::new, |p| clean_term(&p.display().to_string()));
+          println!("  [{:<9}] {:<6} installed={:<8} pinned={:<8} {}", e.status.as_str(), e.tool.bin_name(), clean_term(ver), e.pinned_version, exe);
+        }
+      }
+      ExitCode::SUCCESS
+    }
+    Err(err) => report_registry_error(&err, json),
+  }
+}
+
+fn remove_result_to_json(r: RemoveResult) -> JsonValue {
+  obj([
+    ("status", "ok".into()),
+    ("tool", r.tool.bin_name().into()),
+    ("removed_binary", r.removed_binary.into()),
+    ("removed_receipt", r.removed_receipt.into()),
+  ])
+}
+
+#[allow(clippy::print_stdout)]
+fn run_remove(tool: ManagedTool, json: bool) -> ExitCode {
+  let Some(kvor_dir) = registry_kvor_dir() else {
+    return report_registry_error(&RegistryError::HomeUnavailable, json);
+  };
+  match remove_tool(&kvor_dir, tool) {
+    Ok(res) => {
+      if json {
+        if write_json_out(&remove_result_to_json(res)).is_err() {
+          return ExitCode::from(2);
+        }
+      } else if res.removed_binary || res.removed_receipt {
+        println!("removed {}", res.tool.bin_name());
+      } else {
+        println!("not installed: {}", res.tool.bin_name());
+      }
+      ExitCode::SUCCESS
+    }
+    Err(err) => report_registry_error(&err, json),
   }
 }
 
@@ -249,6 +434,10 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
       }
       Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace))
     }
+    "install" => parse_install(&args[1..]),
+    "update" => parse_update(&args[1..]),
+    "list" => parse_list(&args[1..]),
+    "remove" => parse_remove(&args[1..]),
     "stats" => {
       let (mut json_out, mut ws_dir, mut reset_flag, mut args_iter) = (false, None, false, args[1..].iter());
       while let Some(arg) = args_iter.next() {
@@ -266,6 +455,79 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
     "trust" => parse_trust(&args[1..]),
     x => Err(format!("unknown subcommand `{x}`")),
   }
+}
+
+fn parse_managed_tool(raw: &str) -> Result<ManagedTool, String> {
+  ManagedTool::parse(raw).ok_or_else(|| format!("unknown managed tool `{raw}` (expected: tvek, svol, ruff, ty)"))
+}
+
+fn parse_install(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut target, mut force, mut json) = (None, false, false);
+  for a in args {
+    let s = a.to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--force" => force = true,
+      "--json" => json = true,
+      "--all" => {
+        if target.is_some() { return Err("cannot combine `--all` with another target".into()); }
+        target = Some(InstallTarget::All);
+      }
+      _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+      _ => {
+        if target.is_some() { return Err(format!("unexpected argument `{s}`")); }
+        target = Some(InstallTarget::One(parse_managed_tool(s)?));
+      }
+    }
+  }
+  target.map(|t| Cmd::Install(t, force, json)).ok_or_else(|| "`kvor install` requires <tool> or --all".into())
+}
+
+fn parse_update(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut tool, mut json) = (None, false);
+  for a in args {
+    let s = a.to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--json" => json = true,
+      _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+      _ => {
+        if tool.is_some() { return Err(format!("unexpected argument `{s}`")); }
+        tool = Some(parse_managed_tool(s)?);
+      }
+    }
+  }
+  Ok(Cmd::Update(tool, json))
+}
+
+fn parse_list(args: &[OsString]) -> Result<Cmd, String> {
+  let mut json = false;
+  for a in args {
+    let s = a.to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--json" => json = true,
+      _ => return Err(format!("unknown argument `{s}`")),
+    }
+  }
+  Ok(Cmd::List(json))
+}
+
+fn parse_remove(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut tool, mut json) = (None, false);
+  for a in args {
+    let s = a.to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--json" => json = true,
+      _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+      _ => {
+        if tool.is_some() { return Err(format!("unexpected argument `{s}`")); }
+        tool = Some(parse_managed_tool(s)?);
+      }
+    }
+  }
+  tool.map(|t| Cmd::Remove(t, json)).ok_or_else(|| "`kvor remove` requires <tool>".into())
 }
 
 fn parse_trust(args: &[OsString]) -> Result<Cmd, String> {
@@ -371,13 +633,41 @@ mod tests {
     for bad in [&["trust"][..], &["trust", "--yes", "repo"], &["trust", "repo", "--yes"], &["trust", "a", "b"], &["trust", "--remove"], &["trust", "--list", "x"]] {
       assert!(parse_cli(&bad.iter().map(OsString::from).collect::<Vec<_>>()).is_err(), "accepted {bad:?}");
     }
+    assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), false, false));
+    assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, true, true));
+    assert_eq!(parse_cli(&["update".into()])?, Cmd::Update(None, false));
+    assert_eq!(parse_cli(&["update".into(), "ty".into(), "--json".into()])?, Cmd::Update(Some(ManagedTool::Ty), true));
+    assert_eq!(parse_cli(&["list".into(), "--json".into()])?, Cmd::List(true));
+    assert_eq!(parse_cli(&["remove".into(), "svol".into(), "--json".into()])?, Cmd::Remove(ManagedTool::Svol, true));
+    assert!(USAGE.contains("kvor install") && USAGE.contains("kvor update") && USAGE.contains("kvor list") && USAGE.contains("kvor remove"));
+    for bad in [
+      &["install"][..],
+      &["install", "rust-analyzer"],
+      &["install", "--all", "ruff"],
+      &["install", "ruff", "ty"],
+      &["install", "--unknown"],
+      &["update", "gopls"],
+      &["update", "ruff", "ty"],
+      &["list", "ruff"],
+      &["remove"],
+      &["remove", "--all"],
+      &["remove", "ruff", "ty"],
+    ] {
+      assert!(parse_cli(&bad.iter().map(OsString::from).collect::<Vec<_>>()).is_err(), "accepted {bad:?}");
+    }
     for bad in ["0", "33", "-1", "abc", ""] {
       assert!(parse_cli(&["check".into(), "a.py".into(), format!("--max-lsp-procs={bad}").into()]).is_err());
       assert!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), bad.into()]).is_err());
     }
     assert!(parse_cli(&["stats".into(), "--json".into(), "--workspace=d".into()])? == Cmd::Stats(true, Some("d".into()), false) && parse_cli(&["stats".into(), "--reset".into()]).is_ok() && parse_cli(&["stats".into(), "--reset".into(), "--workspace=d".into()]).is_err());
     assert_eq!(clean_term("a\x1b[31mb\u{202E}c"), "a[31mbc");
+    assert_eq!(registry_error_code(&RegistryError::NotInstalled(ManagedTool::Ruff)), "not_installed");
+    assert_eq!(registry_error_code(&RegistryError::DigestMismatch { expected: "a".into(), actual: "b".into() }), "digest_mismatch");
     let t = Tmp::new()?;
+    let reg_kvor = t.0.join("reg_home").join(".kvor");
+    fs::create_dir_all(reg_kvor.parent().ok_or("no parent")?)?;
+    assert_eq!(list_tools(&reg_kvor)?.len(), ManagedTool::ALL.len());
+    assert!(!remove_tool(&reg_kvor, ManagedTool::Tvek)?.removed_binary);
     let st = StatsStore::new(t.0.join("st"))?;
     assert!(fmt_stats(&st.query(None)?).contains("Calls: 0"));
     assert!(fmt_stats(&st.query(Some(&WorkspaceId { leaf: "w".into(), hash: "abc".into() }))?).contains("w#abc"));

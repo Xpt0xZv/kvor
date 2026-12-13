@@ -9,6 +9,7 @@ dependencies = [
  "kvor-core",
  "kvor-json",
  "kvor-mcp",
+ "kvor-registry",
 ]
 
 [[package]]
@@ -42,3 +43,6 @@ dependencies = [
 [[package]]
 name = "kvor-registry"
 version = "0.1.0"
+dependencies = [
+ "kvor-json",
+]
