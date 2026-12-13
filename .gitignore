@@ -20,3 +20,6 @@ Thumbs.db
 *.tfvars.json
 *.tfstate*
 
+# Local architecture decision records (kept locally, not tracked in Git)
+docs/adr/
+

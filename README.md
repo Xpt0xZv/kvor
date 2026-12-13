@@ -133,12 +133,6 @@ kvor trust --remove /path/to/rust-repo
 - **Subprocess Hardening & Trust Gate**: Child LSPs spawn directly without a shell, with API keys and credential env vars scrubbed. `gopls` is pinned to `GOTOOLCHAIN=local` with `GOFLAGS` removed; `rust-analyzer` is blocked on untrusted workspaces because Cargo build scripts and proc-macros execute repository code.
 - **RAII Speculative Rollback**: `SpeculativeLease` tracks in-memory `didChange` overlays per URI under a `Condvar` lease; dry-runs, introduced errors, RPC timeouts, or thread panics deterministically dispatch `v+2` `DiskTruth` rollback to all routed child LSPs on `Drop`.
 
-Further design details and trust boundaries are documented in [`docs/adr/`](docs/adr/):
-- [ADR 0001: `kvor` Architecture](docs/adr/0001-kvor-architecture.md)
-- [ADR 0002: Local Telemetry & Token Accounting](docs/adr/0002-local-telemetry-and-token-accounting.md)
-- [ADR 0003: Multi-LSP Polyglot Multiplexing & Trust Gate](docs/adr/0003-phase3-multi-lsp-multiplexing.md)
-- [ADR 0004: Verified Tool Registry](docs/adr/0004-phase4-verified-tool-registry.md)
-
 ---
 
 ## License
