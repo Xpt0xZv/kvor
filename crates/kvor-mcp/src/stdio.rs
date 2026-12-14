@@ -12,8 +12,8 @@ pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 const MCP_INSTRUCTIONS_BASE: &str = "\
 kvor provides compiler/LSP intelligence over stdio (JSON/JSONC, XML/SVG, Python, Rust, Go):\n\
-- Use inspect_symbol instead of grep for types/hover, definitions, and split prod/test references.\n\
-- Use validate_edit before disk writes to verify hunks/full_content without breaking the build.\n\
+- Use file_outline for symbols and inspect_symbol (+include_callers) for types, defs, refs, and callers.\n\
+- Use validate_edit (single file or `changes` up to 8 files) before disk writes to verify edits atomically.\n\
 - Use get_diagnostics with `paths` (1..=64) for diff/changed-file checks; omit for directory/workspace checks.\n\
 - Pass `workspace` or absolute paths under --allowed-root for stateless, race-free multi-agent calls.\n\
 - Check `server_status`: if `indexing`, retry with `wait_ready_ms` (<=5000); if `untrusted_skipped`, check `hint`.";

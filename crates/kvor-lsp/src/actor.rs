@@ -32,6 +32,10 @@ pub const MAX_PROGRESS_TOKEN_BYTES: usize = 128;
 pub const PROGRESS_CREATE_GRACE: Duration = Duration::from_millis(250);
 pub const PROGRESS_TOKEN_TTL: Duration = Duration::from_secs(120);
 pub const COLD_START_GRACE: Duration = Duration::from_millis(150);
+pub const MAX_SYMBOL_TREE_DEPTH: usize = 32;
+pub const MAX_RAW_DOCUMENT_SYMBOLS: usize = 4_096;
+pub const MAX_RAW_INCOMING_CALLS: usize = 256;
+pub const MAX_SYMBOL_NAME_BYTES: usize = 256;
 
 pub const FILE_CHANGE_CREATED: u8 = 1;
 pub const FILE_CHANGE_CHANGED: u8 = 2;
@@ -73,6 +77,57 @@ pub struct ServerCapabilities {
   pub workspace_diagnostic_provider: bool,
   pub hover_provider: bool, pub definition_provider: bool, pub references_provider: bool,
   pub code_action_provider: bool, pub formatting_provider: bool,
+  pub document_symbol_provider: bool, pub call_hierarchy_provider: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+  pub name: String,
+  pub kind: u8,
+  pub range: LspRange,
+  pub container: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspIncomingCall {
+  pub name: String,
+  pub kind: u8,
+  pub uri: String,
+  pub selection_range: LspRange,
+  pub call_site: Option<LspRange>,
+}
+
+#[must_use]
+pub const fn symbol_kind_name(kind: u8) -> &'static str {
+  match kind {
+    1 => "file",
+    2 => "module",
+    3 => "namespace",
+    4 => "package",
+    5 => "class",
+    6 => "method",
+    7 => "property",
+    8 => "field",
+    9 => "constructor",
+    10 => "enum",
+    11 => "interface",
+    12 => "function",
+    13 => "variable",
+    14 => "constant",
+    15 => "string",
+    16 => "number",
+    17 => "boolean",
+    18 => "array",
+    19 => "object",
+    20 => "key",
+    21 => "null",
+    22 => "enum_member",
+    23 => "struct",
+    24 => "event",
+    25 => "operator",
+    26 => "type_parameter",
+    _ => "unknown",
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,7 +403,7 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"callHierarchy":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
     let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
@@ -364,6 +419,8 @@ impl LspServerHandle {
         hover_provider: cap_on(c, "hoverProvider"), definition_provider: cap_on(c, "definitionProvider"),
         references_provider: cap_on(c, "referencesProvider"), code_action_provider: cap_on(c, "codeActionProvider"),
         formatting_provider: cap_on(c, "documentFormattingProvider"),
+        document_symbol_provider: cap_on(c, "documentSymbolProvider"),
+        call_hierarchy_provider: cap_on(c, "callHierarchyProvider"),
       })
     });
     let (lock, cvar) = &self.sh.state;
@@ -582,6 +639,64 @@ impl LspServerHandle {
     self.opt_req(|c| c.references_provider, "textDocument/references", p, Vec::new(), |v| {
       Ok(v.as_array().ok_or(LspError::Protocol("invalid references"))?.iter().take(5000).filter_map(parse_loc).collect())
     })
+  }
+
+  /// Queries `textDocument/documentSymbol` and iteratively flattens `DocumentSymbol` / `SymbolInformation`
+  /// entries. Returns `Ok(None)` iff `documentSymbolProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn document_symbols(&self, uri: &str) -> Result<Option<Vec<LspDocumentSymbol>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.document_symbol_provider {
+      return Ok(None);
+    }
+    let params = obj([("textDocument", obj([("uri", uri.into())]))]);
+    match self.req("textDocument/documentSymbol", params, self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => Ok(None),
+      Ok(JsonValue::Null) => Ok(Some(Vec::new())),
+      Ok(val) => {
+        let arr = val.as_array().ok_or(LspError::Protocol("invalid documentSymbol"))?;
+        Ok(Some(parse_document_symbols(arr, uri)))
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Queries `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`.
+  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn incoming_calls(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspIncomingCall>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.call_hierarchy_provider {
+      return Ok(None);
+    }
+    let prep_val = match self.req("textDocument/prepareCallHierarchy", td_pos(uri, pos), self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => return Ok(None),
+      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(val) => val,
+      Err(err) => return Err(err),
+    };
+    let first_item = match prep_val {
+      JsonValue::Array(mut items) => {
+        if items.is_empty() {
+          return Ok(Some(Vec::new()));
+        }
+        items.swap_remove(0)
+      }
+      item @ JsonValue::Object(_) => item,
+      _ => return Err(LspError::Protocol("invalid prepareCallHierarchy")),
+    };
+    let calls_val = match self.req("callHierarchy/incomingCalls", obj([("item", first_item)]), self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => return Ok(None),
+      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(val) => val,
+      Err(err) => return Err(err),
+    };
+    let arr = calls_val.as_array().ok_or(LspError::Protocol("invalid incomingCalls"))?;
+    Ok(Some(parse_incoming_calls(arr)))
   }
 
   /// # Errors
@@ -1122,6 +1237,82 @@ fn parse_diags(items: &[JsonValue]) -> Vec<RawLspDiagnostic> {
   }).collect()
 }
 
+fn cap_sym_name(raw: &str) -> String {
+  cap_utf8(raw.to_owned(), MAX_SYMBOL_NAME_BYTES)
+}
+
+fn parse_document_symbols(arr: &[JsonValue], target_uri: &str) -> Vec<LspDocumentSymbol> {
+  let target_norm = norm_uri(target_uri);
+  let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_DOCUMENT_SYMBOLS));
+  let mut stack: Vec<(&JsonValue, usize, Option<String>)> = Vec::with_capacity(arr.len().min(MAX_RAW_DOCUMENT_SYMBOLS));
+  for item in arr.iter().take(MAX_RAW_DOCUMENT_SYMBOLS).rev() {
+    stack.push((item, 0, None));
+  }
+  let mut inspected = 0usize;
+  let max_inspected = MAX_RAW_DOCUMENT_SYMBOLS.saturating_mul(4);
+  while let Some((node, depth, container)) = stack.pop() {
+    if out.len() >= MAX_RAW_DOCUMENT_SYMBOLS || inspected >= max_inspected {
+      break;
+    }
+    inspected += 1;
+    let Some(raw_name) = node.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
+      continue;
+    };
+    let kind = node.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    if let Some(loc) = node.get("location") {
+      let Some(loc_uri) = loc.get("uri").and_then(JsonValue::as_str) else { continue };
+      if norm_uri(loc_uri) != target_norm {
+        continue;
+      }
+      let Some(range) = loc.get("range").and_then(parse_range) else { continue };
+      let sym_container = node
+        .get("containerName")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(cap_sym_name);
+      out.push(LspDocumentSymbol { name: cap_sym_name(raw_name), kind, range, container: sym_container });
+      continue;
+    }
+    let Some(range) = node.get("range").or_else(|| node.get("selectionRange")).and_then(parse_range) else {
+      continue;
+    };
+    let name = cap_sym_name(raw_name);
+    if depth + 1 < MAX_SYMBOL_TREE_DEPTH
+      && let Some(children) = node.get("children").and_then(JsonValue::as_array)
+    {
+      let rem = MAX_RAW_DOCUMENT_SYMBOLS.saturating_sub(out.len() + 1);
+      for child in children.iter().take(rem).rev() {
+        stack.push((child, depth + 1, Some(name.clone())));
+      }
+    }
+    out.push(LspDocumentSymbol { name, kind, range, container });
+  }
+  out
+}
+
+fn parse_incoming_calls(arr: &[JsonValue]) -> Vec<LspIncomingCall> {
+  let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_INCOMING_CALLS));
+  for item in arr.iter().take(MAX_RAW_INCOMING_CALLS) {
+    let Some(from) = item.get("from") else { continue };
+    let Some(raw_name) = from.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
+    let Some(uri) = from.get("uri").and_then(JsonValue::as_str) else { continue };
+    let Some(selection_range) = from.get("selectionRange").or_else(|| from.get("range")).and_then(parse_range) else {
+      continue;
+    };
+    let kind = from.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    let call_site = item.get("fromRanges").and_then(JsonValue::as_array).and_then(|rs| rs.iter().find_map(parse_range));
+    out.push(LspIncomingCall {
+      name: cap_sym_name(raw_name),
+      kind,
+      uri: uri.to_owned(),
+      selection_range,
+      call_site,
+    });
+  }
+  out
+}
+
 #[must_use]
 pub fn norm_uri(uri: &str) -> String {
   const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -1454,6 +1645,181 @@ mod tests {
     h3.shutdown();
     pipe_c.close();
     let _ = server.join();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn document_symbols_and_incoming_calls_bounds_and_capabilities() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(symbol_kind_name(1), "file");
+    assert_eq!(symbol_kind_name(12), "function");
+    assert_eq!(symbol_kind_name(26), "type_parameter");
+    assert_eq!(symbol_kind_name(0), "unknown");
+    assert_eq!(symbol_kind_name(99), "unknown");
+
+    // 1. Server supporting hierarchical documentSymbol + callHierarchy with opaque `data`.
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let init = rd()?;
+      let td_caps = init.get("params").and_then(|p| p.get("capabilities")).and_then(|c| c.get("textDocument"));
+      assert_eq!(td_caps.and_then(|t| t.get("documentSymbol")).and_then(|d| d.get("hierarchicalDocumentSymbolSupport")).and_then(JsonValue::as_bool), Some(true));
+      assert_eq!(td_caps.and_then(|t| t.get("callHierarchy")).and_then(|c| c.get("dynamicRegistration")).and_then(JsonValue::as_bool), Some(false));
+      write_content_length_frame(
+        &mut sw,
+        &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8","documentSymbolProvider":true,"callHierarchyProvider":{"workDoneProgress":true}}}}"#)?,
+        &mut wb,
+      )?;
+      let _initialized = rd()?;
+
+      let rng = |sl: u32, el: u32| obj([
+        ("start", obj([("line", sl.into()), ("character", 0.into())])),
+        ("end", obj([("line", el.into()), ("character", 5.into())])),
+      ]);
+
+      // Call 1: nested DocumentSymbol + long (>256B) UTF-8 name
+      let ds1 = rd()?;
+      assert_eq!(ds1.get("method").and_then(JsonValue::as_str), Some("textDocument/documentSymbol"));
+      let long_name = format!("🦀{}", "a".repeat(300));
+      let tree = vec![
+        obj([
+          ("name", long_name.into()),
+          ("kind", 5.into()),
+          ("range", rng(0, 10)),
+          ("selectionRange", rng(0, 0)),
+          ("children", JsonValue::Array(vec![
+            obj([("name", "method_a".into()), ("kind", 6.into()), ("range", rng(2, 5)), ("selectionRange", rng(2, 2))]),
+          ])),
+        ]),
+      ];
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds1.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(tree)), &mut wb)?;
+
+      // Call 2: legacy SymbolInformation array filtering mismatched URI
+      let ds2 = rd()?;
+      let legacy = vec![
+        obj([("name", "keep_fn".into()), ("kind", 12.into()), ("containerName", "mod_x".into()), ("location", obj([("uri", "file:///C:/w/a.py".into()), ("range", rng(1, 3))]))]),
+        obj([("name", "drop_other".into()), ("kind", 12.into()), ("location", obj([("uri", "file:///C:/w/other.py".into()), ("range", rng(1, 1))]))]),
+      ];
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds2.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(legacy)), &mut wb)?;
+
+      // Call 3: null documentSymbol -> Ok(Some([]))
+      let ds3 = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds3.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+
+      // Call 4: prepareCallHierarchy -> incomingCalls verifying verbatim `data` + empty fromRanges fallback + 256 cap
+      let pch = rd()?;
+      assert_eq!(pch.get("method").and_then(JsonValue::as_str), Some("textDocument/prepareCallHierarchy"));
+      let opaque_item = obj([
+        ("name", "target".into()),
+        ("kind", 12.into()),
+        ("uri", "file:///C:/w/a.py".into()),
+        ("range", rng(1, 3)),
+        ("selectionRange", rng(1, 1)),
+        ("data", obj([("token", "opaque-99".into()), ("nested", JsonValue::Array(vec![1.into(), true.into()]))])),
+      ]);
+      write_content_length_frame(&mut sw, &rpc_response_ok(pch.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(vec![opaque_item.clone()])), &mut wb)?;
+
+      let inc = rd()?;
+      assert_eq!(inc.get("method").and_then(JsonValue::as_str), Some("callHierarchy/incomingCalls"));
+      assert_eq!(inc.get("params").and_then(|p| p.get("item")), Some(&opaque_item));
+      let mut incoming_arr = Vec::with_capacity(270);
+      incoming_arr.push(obj([
+        ("from", obj([("name", "caller_explicit".into()), ("kind", 12.into()), ("uri", "file:///C:/w/b.py".into()), ("range", rng(4, 9)), ("selectionRange", rng(4, 4))])),
+        ("fromRanges", JsonValue::Array(vec![rng(7, 7)])),
+      ]));
+      incoming_arr.push(obj([
+        ("from", obj([("name", "caller_fallback".into()), ("kind", 6.into()), ("uri", "file:///C:/w/c.py".into()), ("range", rng(10, 15)), ("selectionRange", rng(11, 11))])),
+        ("fromRanges", JsonValue::Array(Vec::new())),
+      ]));
+      for idx in 2..270_u32 {
+        incoming_arr.push(obj([
+          ("from", obj([("name", format!("extra_{idx}").into()), ("kind", 12.into()), ("uri", "file:///C:/w/d.py".into()), ("range", rng(idx, idx)), ("selectionRange", rng(idx, idx))])),
+          ("fromRanges", JsonValue::Array(Vec::new())),
+        ]));
+      }
+      write_content_length_frame(&mut sw, &rpc_response_ok(inc.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(incoming_arr)), &mut wb)?;
+
+      // Call 5: prepareCallHierarchy returns [] -> must NOT emit callHierarchy/incomingCalls
+      let pch_empty = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(pch_empty.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(Vec::new())), &mut wb)?;
+
+      let sd = rd()?;
+      assert_eq!(sd.get("method").and_then(JsonValue::as_str), Some("shutdown"));
+      write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      drop(rd);
+      let _ = read_content_length_frame(&mut sr, &mut rb);
+      sc.close();
+      Ok(())
+    });
+
+    let mut h = LspServerHandle::from_io(LspSpawnConfig::new("ty", PathBuf::from("/ty"), Vec::new(), "file:///C:/w", PathBuf::from(".")), s2c, c2s.clone())?;
+    let caps = h.ensure_initialized()?;
+    assert!(caps.document_symbol_provider && caps.call_hierarchy_provider);
+
+    let syms = h.document_symbols("file:///c%3a/w/a.py")?.ok_or("syms")?;
+    assert_eq!(syms.len(), 2);
+    assert!(syms[0].name.len() <= MAX_SYMBOL_NAME_BYTES && syms[0].name.ends_with("..."));
+    assert_eq!(syms[1].name, "method_a");
+    assert_eq!(syms[1].container.as_deref(), Some(syms[0].name.as_str()));
+
+    // Direct parser test for depth > 32 and node > 4096 bounds
+    let mk_rng = |l: u32| obj([("start", obj([("line", l.into()), ("character", 0.into())])), ("end", obj([("line", l.into()), ("character", 1.into())]))]);
+    let mut deep = obj([("name", "leaf_over_32".into()), ("kind", 13.into()), ("range", mk_rng(50))]);
+    for d in (0..40_u32).rev() {
+      deep = obj([("name", format!("lvl_{d}").into()), ("kind", 3.into()), ("range", mk_rng(d)), ("children", JsonValue::Array(vec![deep]))]);
+    }
+    let flat_deep = parse_document_symbols(&[deep], "file:///w/a.py");
+    assert!(!flat_deep.iter().any(|s| s.name == "leaf_over_32"), "depth >= 32 must be pruned");
+    assert_eq!(flat_deep.len(), MAX_SYMBOL_TREE_DEPTH);
+
+    let wide: Vec<JsonValue> = (0..5_000_u32).map(|k| obj([("name", format!("s_{k}").into()), ("kind", 12.into()), ("range", mk_rng(k))])).collect();
+    let flat_wide = parse_document_symbols(&wide, "file:///w/a.py");
+    assert_eq!(flat_wide.len(), MAX_RAW_DOCUMENT_SYMBOLS);
+
+    let leg_syms = h.document_symbols("file:///c%3a/w/a.py")?.ok_or("legacy")?;
+    assert_eq!(leg_syms.len(), 1);
+    assert_eq!((leg_syms[0].name.as_str(), leg_syms[0].container.as_deref()), ("keep_fn", Some("mod_x")));
+
+    assert_eq!(h.document_symbols("file:///C:/w/a.py")?, Some(Vec::new()));
+
+    let calls = h.incoming_calls("file:///C:/w/a.py", LspPosition { line: 1, character: 0 })?.ok_or("calls")?;
+    assert_eq!(calls.len(), MAX_RAW_INCOMING_CALLS);
+    assert_eq!(calls[0].call_site, Some(LspRange { start: LspPosition { line: 7, character: 0 }, end: LspPosition { line: 7, character: 5 } }));
+    assert_eq!(calls[1].call_site, None);
+    assert_eq!(calls[1].selection_range.start.line, 11);
+
+    assert_eq!(h.incoming_calls("file:///C:/w/a.py", LspPosition { line: 0, character: 0 })?, Some(Vec::new()));
+    h.shutdown();
+    c2s.close();
+    let _ = srv.join();
+
+    // 2. Server without capabilities or returning -32601 yields Ok(None)
+    let (p_c, p_s) = (MemPipe::default(), MemPipe::default());
+    let (mut sr2, mut sw2, sc2) = (BufReader::new(p_c.clone()), BufWriter::new(p_s.clone()), p_s.clone());
+    let peer_thread = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr2, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _ = rd()?;
+      write_content_length_frame(&mut sw2, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"documentSymbolProvider":true,"callHierarchyProvider":true}}}"#)?, &mut wb)?;
+      let _ = rd()?;
+      for _ in 0..2 {
+        let req = rd()?;
+        write_content_length_frame(&mut sw2, &rpc_response_err(req.get("id").cloned().unwrap_or(JsonValue::Null), -32601, "Method not found"), &mut wb)?;
+      }
+      let sd = rd()?;
+      write_content_length_frame(&mut sw2, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      let _ = read_content_length_frame(&mut sr2, &mut rb);
+      sc2.close();
+      Ok(())
+    });
+    let mut h2 = LspServerHandle::from_io(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), p_s, p_c.clone())?;
+    assert_eq!(h2.document_symbols("file:///w/a.py")?, None);
+    assert_eq!(h2.incoming_calls("file:///w/a.py", LspPosition { line: 0, character: 0 })?, None);
+    h2.shutdown();
+    p_c.close();
+    let _ = peer_thread.join();
     Ok(())
   }
 }

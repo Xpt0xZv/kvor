@@ -42,6 +42,13 @@ pub enum KvorError {
   Untrusted { tool: &'static str },
   /// Server is running with `--read-only`; mutating operations are rejected.
   ReadOnly,
+  /// Multi-file commit partially succeeded before an atomic rename failed.
+  PartialCommit {
+    committed: Vec<String>,
+    rolled_back: Vec<String>,
+    failed: Vec<String>,
+    message: String,
+  },
 }
 impl fmt::Display for KvorError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,6 +64,7 @@ impl fmt::Display for KvorError {
       Self::Io(_, e) => write!(f, "filesystem I/O error: {}", e.kind()),
       Self::Untrusted { tool } => write!(f, "`{tool}` executes repository code and the workspace is not trusted"),
       Self::ReadOnly => f.write_str("server is in read-only mode; mutating operations are disabled"),
+      Self::PartialCommit { message, .. } => f.write_str(message),
     }
   }
 }

@@ -268,7 +268,7 @@ fn item_a_concurrent_multi_root_calls_never_mutate_active_ws_or_leak() -> Result
               let r = s.get_diagnostics_with(None, Some(Path::new("diag.json")), CallOptions { workspace: Some(&w3), wait_ready_ms: None }).map_err(|e| e.to_string())?.0;
               assert_eq!(Path::new(&r.workspace), w3.as_path());
               assert!(r.diagnostics.iter().all(|d| d.message.contains("W3_ERR_MARK")));
-              let sym = s.inspect_symbol_with(Path::new("diag.json"), OneBasedLine::new(1).ok_or("l1")?, Some("tag"), 0, None, false, 5, None, CallOptions { workspace: Some(&w3), wait_ready_ms: None }).map_err(|e| e.to_string())?;
+              let sym = s.inspect_symbol_with(Path::new("diag.json"), OneBasedLine::new(1).ok_or("l1")?, Some("tag"), 0, None, false, 5, None, false, CallOptions { workspace: Some(&w3), wait_ready_ms: None }).map_err(|e| e.to_string())?;
               assert!(sym.hover.as_deref().is_some_and(|h| h.contains(&w3.display().to_string())), "iter={iter} hover={:?}", sym.hover);
             }
           }
@@ -331,7 +331,7 @@ fn item_a_confinement_escapes_symlinks_nested_roots_and_mixed_case() -> Result<(
   let opt_w1 = CallOptions { workspace: Some(&c1), wait_ready_ms: None };
   assert!(matches!(sess.get_diagnostics_with(None, Some(&ws2_b), opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
   assert!(matches!(sess.get_diagnostics_with(Some(&[PathBuf::from("a.json"), ws2_b.clone()]), None, opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
-  assert!(matches!(sess.inspect_symbol_with(&ws2_b, OneBasedLine::new(1).ok_or("l")?, None, 0, None, false, 5, None, opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+  assert!(matches!(sess.inspect_symbol_with(&ws2_b, OneBasedLine::new(1).ok_or("l")?, None, 0, None, false, 5, None, false, opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
   assert!(matches!(sess.apply_safe_fixes_with(&ws2_b, false, opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
   assert!(matches!(sess.validate_edit_with(&ws2_b, None, Some("{}\n"), false, false, opt_w1), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
   assert!(matches!(sess.resolve_call_workspace(Some(&c1), &[Path::new("sub/../../ws2/b.json")]), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));

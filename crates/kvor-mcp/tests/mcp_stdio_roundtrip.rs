@@ -142,7 +142,7 @@ fn mcp_stdio_all_5_tools_framing_and_oom_bounds() -> Result<(), Box<dyn std::err
   let cl_pos = out_s.find("Content-Length:").ok_or("no CL")?;
   let nd: Vec<JsonValue> = out_s[..cl_pos].lines().map(parse_json).collect::<Result<_, _>>()?;
   assert_eq!((nd.len(), nd[0].get("result").and_then(|r| r.get("protocolVersion")).and_then(JsonValue::as_str)), (13, Some("2025-06-18")));
-  assert_eq!(nd[2].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(5));
+  assert_eq!(nd[2].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(6));
   assert_eq!((nd[3].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), nd[4].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64)), (Some(-32601), Some(-32602)));
 
   let (e6, p6) = tp(&nd[5])?;
@@ -269,7 +269,7 @@ fn phase5_slice1_mcp_stateless_paths_counts_readiness_and_readonly() -> R {
 
   let ro_list = tools_list_result_with_read_only(true);
   let ro_tools = ro_list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-  assert_eq!(ro_tools.len(), 4);
+  assert_eq!(ro_tools.len(), 5);
   assert!(!ro_tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("apply_safe_fixes")));
 
   let ro_sess = Arc::new(WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, counted_spawner, 8 << 20)?.with_read_only(true));
@@ -286,7 +286,7 @@ fn phase5_slice1_mcp_stateless_paths_counts_readiness_and_readonly() -> R {
   let ro_lines: Vec<JsonValue> = String::from_utf8(ro_out)?.lines().map(parse_json).collect::<Result<_, _>>()?;
   let instr = ro_lines[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("missing instructions")?;
   assert!(instr.len() <= 900 && instr.contains("inspect_symbol") && instr.contains("Read-only mode"), "instr len={} body={instr}", instr.len());
-  assert_eq!(ro_lines[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(4));
+  assert_eq!(ro_lines[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(5));
 
   let (e_fix, p_fix) = tp(&ro_lines[2])?;
   assert!(e_fix && p_fix.get("error").and_then(JsonValue::as_str) == Some("read_only"));

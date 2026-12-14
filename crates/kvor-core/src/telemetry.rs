@@ -23,12 +23,13 @@ pub const MAX_BUCKETS_PER_WORKSPACE: usize = 128;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_READ_DIR_ENTRIES: usize = 4096;
 
-const TOOLS: [&str; 6] = [
+const TOOLS: [&str; 7] = [
   "set_workspace",
   "get_diagnostics",
   "apply_safe_fixes",
   "inspect_symbol",
   "validate_edit",
+  "file_outline",
   "invalid_call",
 ];
 pub const LSPS: [&str; 8] = [
@@ -855,7 +856,7 @@ impl TelemetryRecorder {
       .get("params")
       .and_then(|params| params.get("name"))
       .and_then(JsonValue::as_str)
-      .and_then(|name| pick_closed(name, &TOOLS[..5]))
+      .and_then(|name| pick_closed(name, &TOOLS[..6]))
       .unwrap_or("invalid_call");
     let latency_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     let tokens_used = estimate_tokens(in_bytes).saturating_add(estimate_tokens(out_bytes));
