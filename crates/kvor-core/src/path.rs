@@ -78,11 +78,14 @@ impl AllowedRoots {
       std::env::current_dir().map_err(|e| PathError::Io(dir.to_path_buf(), e))?.join(dir)
     };
     validate_raw_path_with_roots(&abs, Some(self))?;
-    let canon = match canon_clean(&abs) {
-      Ok(c) => c,
-      Err(_) if !self.roots.iter().any(|r| lex_starts_with(&abs, r)) => return Err(PathError::OutsideAllowedRoots(abs)),
-      Err(e) => return Err(e),
-    };
+    let clean_abs = strip_windows_verbatim_prefix(&abs);
+    if !self.roots.iter().any(|r| lex_starts_with(&clean_abs, r)) {
+      return Err(PathError::OutsideAllowedRoots(abs));
+    }
+    if is_secret_or_vcs_path(&clean_abs) {
+      return Err(PathError::DeniedSecretPath(clean_abs));
+    }
+    let canon = canon_clean(&abs)?;
     if !self.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
     if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
     if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
@@ -91,6 +94,18 @@ impl AllowedRoots {
   }
 
   #[must_use] pub fn contains(&self, p: &Path) -> bool { self.roots.iter().any(|r| p.starts_with(r)) }
+
+  #[must_use]
+  pub fn longest_matching_root(&self, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_absolute() { return None; }
+    let clean = strip_windows_verbatim_prefix(candidate);
+    lex_norm(&clean)?;
+    self.roots
+      .iter()
+      .filter(|r| lex_starts_with(&clean, r))
+      .max_by_key(|r| (r.components().count(), r.as_os_str().len()))
+      .cloned()
+  }
 
   #[must_use]
   pub fn allows_unc(&self, server: &str, share: &str) -> bool {
@@ -395,7 +410,8 @@ pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn lex_starts_with(child: &Path, base: &Path) -> bool {
-  let (Some(cn), Some(bn)) = (lex_norm(child), lex_norm(base)) else { return false };
+  let (child_clean, base_clean) = (strip_windows_verbatim_prefix(child), strip_windows_verbatim_prefix(base));
+  let (Some(cn), Some(bn)) = (lex_norm(&child_clean), lex_norm(&base_clean)) else { return false };
   let mut ci = cn.components();
   for bc in bn.components() {
     let Some(cc) = ci.next() else { return false };
@@ -515,6 +531,34 @@ mod tests {
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\??\UNC\198.51.100.7\share")), Err(PathError::ReservedDeviceName(_))));
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\\198.51.100.7\share")), Err(PathError::OutsideAllowedRoots(_))));
     assert!(!PathError::OutsideWorkspace(PathBuf::from("/etc/shadow")).to_string().contains("shadow"));
+    Ok(())
+  }
+
+  #[test]
+  fn longest_matching_root_nested_and_case_insensitive() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kv-lmr-{}-{nonce}", std::process::id()));
+    let outer = base.join("repos");
+    let inner = outer.join("service-a");
+    let sibling = outer.join("service-a-evil");
+    std::fs::create_dir_all(&inner)?;
+    std::fs::create_dir_all(&sibling)?;
+    let al = AllowedRoots::new([&outer, &inner])?;
+    let outer_c = strip_windows_verbatim_prefix(&fs::canonicalize(&outer)?);
+    let inner_c = strip_windows_verbatim_prefix(&fs::canonicalize(&inner)?);
+
+    assert_eq!(al.longest_matching_root(&inner_c.join("src/lib.rs")), Some(inner_c.clone()));
+    assert_eq!(al.longest_matching_root(&outer_c.join("service-a-evil/main.rs")), Some(outer_c.clone()));
+    assert_eq!(al.longest_matching_root(Path::new("relative/a.rs")), None);
+    assert_eq!(al.longest_matching_root(&outer_c.join("../outside/a.rs")), None);
+    if cfg!(windows) {
+      let s = inner_c.display().to_string();
+      let toggled = format!("{}{}", s[..1].to_ascii_lowercase(), s[1..].to_ascii_uppercase());
+      assert_eq!(al.longest_matching_root(&PathBuf::from(toggled).join("a.rs")), Some(inner_c.clone()));
+      let verbatim = PathBuf::from(format!(r"\\?\{}", inner_c.display())).join("a.rs");
+      assert_eq!(al.longest_matching_root(&verbatim), Some(inner_c));
+    }
+    let _ = fs::remove_dir_all(&base);
     Ok(())
   }
 }

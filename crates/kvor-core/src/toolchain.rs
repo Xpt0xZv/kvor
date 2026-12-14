@@ -57,6 +57,15 @@ impl ToolId {
     }
   }
 
+  /// Servers that perform asynchronous workspace indexing after `initialized`.
+  #[must_use]
+  pub const fn has_background_indexing(self) -> bool {
+    match self {
+      Self::RustAnalyzer | Self::Gopls | Self::Ty => true,
+      Self::Tvek | Self::Svol | Self::Ruff => false,
+    }
+  }
+
   /// Environment hardening applied to every spawn of this server, regardless of trust: `(set, remove)`.
   #[must_use]
   pub const fn spawn_env(self) -> (&'static [(&'static str, &'static str)], &'static [&'static str]) {

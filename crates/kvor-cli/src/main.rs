@@ -3,7 +3,7 @@
 
 use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, TrustPolicy, TrustRoot, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
 use kvor_json::{JsonValue, obj, to_json_string};
-use kvor_mcp::run_stdio_server;
+use kvor_mcp::{McpConfig, run_stdio_server_with_config};
 use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_tool, list_tools, remove_tool, update_all, update_tool};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace]\n    kvor install <tool | --all> [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace] [--read-only]\n    kvor install <tool | --all> [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 
@@ -30,7 +30,7 @@ enum Cmd {
   Version,
   Doctor(bool),
   Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool),
-  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool),
+  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool, bool),
   Install(InstallTarget, bool, bool),
   Update(Option<ManagedTool>, bool),
   List(bool),
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         }
       }
     }
-    Cmd::Mcp(ws_opt, roots, max_procs, trust_workspace) => {
+    Cmd::Mcp(ws_opt, roots, max_procs, trust_workspace, read_only) => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or(cwd);
       let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
       let session = match WorkspaceSession::new(allowed, &ws) {
-        Ok(s) => s.with_max_lsp_procs(max_procs),
+        Ok(s) => s.with_max_lsp_procs(max_procs).with_read_only(read_only),
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
       let session = if trust_workspace {
@@ -119,7 +119,7 @@ fn main() -> ExitCode {
       } else { session };
       let session = Arc::new(session);
       let stdin = BufReader::with_capacity(64 * 1024, io::stdin().lock());
-      if let Err(e) = run_stdio_server(stdin, io::stdout().lock(), session) {
+      if let Err(e) = run_stdio_server_with_config(stdin, io::stdout().lock(), session, McpConfig { read_only }) {
         eprintln!("error: {}", clean_term(&e.to_string()));
         return ExitCode::from(2);
       }
@@ -409,12 +409,13 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
       if paths.is_empty() { Err("`kvor check` requires <path...>".into()) } else { Ok(Cmd::Check(paths, ws, max_procs, json, trust_workspace)) }
     }
     "mcp" => {
-      let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, 1);
+      let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, 1);
       while i < args.len() {
         let s = args[i].to_str().ok_or("invalid UTF-8")?;
         match s {
           "-h" | "--help" => return Ok(Cmd::Help),
           "--trust-workspace" => { trust_workspace = true; i += 1; }
+          "--read-only" => { read_only = true; i += 1; }
           "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
           "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
           "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; }
@@ -432,7 +433,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
           _ => return Err(format!("unknown argument `{s}`")),
         }
       }
-      Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace))
+      Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace, read_only))
     }
     "install" => parse_install(&args[1..]),
     "update" => parse_update(&args[1..]),
@@ -624,9 +625,10 @@ mod tests {
   fn cli_and_live_tvek_smoke() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(parse_cli(&["doctor".into(), "--json".into()])?, Cmd::Doctor(true));
     assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?, Cmd::Check(vec!["a.py".into()], None, 1, false, false));
-    assert_eq!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?, Cmd::Mcp(None, Vec::new(), 32, false));
+    assert_eq!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?, Cmd::Mcp(None, Vec::new(), 32, false, false));
     assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-workspace".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, true));
-    assert_eq!(parse_cli(&["mcp".into(), "--trust-workspace".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, true));
+    assert_eq!(parse_cli(&["mcp".into(), "--trust-workspace".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, true, false));
+    assert_eq!(parse_cli(&["mcp".into(), "--read-only".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, true));
     assert_eq!(parse_cli(&["trust".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Grant("repo".into())));
     assert_eq!(parse_cli(&["trust".into(), "--list".into()])?, Cmd::Trust(TrustCmd::List));
     assert_eq!(parse_cli(&["trust".into(), "--remove".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Remove("repo".into())));

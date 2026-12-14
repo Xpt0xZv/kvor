@@ -13,8 +13,8 @@ pub mod trust;
 pub mod vfs;
 
 pub use check::{
-    CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, route_extension, run_check,
-    run_check_with_limit, run_check_with_trust,
+    CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, ServerState, ServerStatus,
+    route_extension, run_check, run_check_with_limit, run_check_with_trust,
 };
 pub use diagnostics::{
     DiagFingerprint, DiagnosticKey, classify_diagnostic_delta, diagnostic_fingerprint,
@@ -46,8 +46,9 @@ pub use trust::{
     remove_trusted_root, strip_control_and_bidi, untrusted_hint, write_store,
 };
 pub use vfs::{
-    CustomSpawner, DEFAULT_MAX_LSP_PROCS, HunkEdit, InspectSymbolReport, LEASE_TIMEOUT,
-    MAX_FULL_CONTENT_LINES, MAX_HUNK_EDITS, MAX_MAX_LSP_PROCS, MAX_OVERLAY_BYTES,
-    MIN_MAX_LSP_PROCS, SymbolLocation, ValidateEditReport, WorkspaceSession, WorkspaceSummary,
-    apply_hunk_edits, apply_lsp_text_edits,
+    CallOptions, CustomSpawner, DEFAULT_COLD_WAIT_READY_MS, DEFAULT_MAX_LSP_PROCS, HunkEdit,
+    InspectSymbolReport, LEASE_TIMEOUT, MAX_DIAG_PATHS, MAX_FULL_CONTENT_LINES, MAX_HUNK_EDITS,
+    MAX_MAX_LSP_PROCS, MAX_OVERLAY_BYTES, MAX_WAIT_READY_MS, MIN_MAX_LSP_PROCS, SymbolLocation,
+    ValidateEditReport, WorkspaceSession, WorkspaceSummary, apply_hunk_edits,
+    apply_lsp_text_edits,
 };

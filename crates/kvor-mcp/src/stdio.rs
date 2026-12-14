@@ -1,5 +1,5 @@
-use crate::schema::tools_list_result;
-use crate::tools::dispatch_tool_call;
+use crate::schema::tools_list_result_with_read_only;
+use crate::tools::dispatch_tool_call_with_read_only;
 use kvor_core::{Trace, WorkspaceSession, with_call_trace};
 use kvor_json::framing::MAX_HEADER_BYTES;
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_response_err, rpc_response_ok, write_json};
@@ -9,6 +9,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const MCP_INSTRUCTIONS_BASE: &str = "\
+kvor provides compiler/LSP intelligence over stdio (JSON/JSONC, XML/SVG, Python, Rust, Go):\n\
+- Use inspect_symbol instead of grep for types/hover, definitions, and split prod/test references.\n\
+- Use validate_edit before disk writes to verify hunks/full_content without breaking the build.\n\
+- Use get_diagnostics with `paths` (1..=64) for diff/changed-file checks; omit for directory/workspace checks.\n\
+- Pass `workspace` or absolute paths under --allowed-root for stateless, race-free multi-agent calls.\n\
+- Check `server_status`: if `indexing`, retry with `wait_ready_ms` (<=5000); if `untrusted_skipped`, check `hint`.";
+const MCP_INSTRUCTIONS_RO_SUFFIX: &str = "\nRead-only mode active: mutating operations (`apply_safe_fixes`, `validate_edit` with `write_if_clean: true`) are disabled.";
+
+#[must_use]
+pub fn mcp_instructions(read_only: bool) -> String {
+  if read_only {
+    format!("{MCP_INSTRUCTIONS_BASE}{MCP_INSTRUCTIONS_RO_SUFFIX}")
+  } else {
+    MCP_INSTRUCTIONS_BASE.to_owned()
+  }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpConfig {
+  pub read_only: bool,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WireStyle { Ndjson, ContentLength }
@@ -30,9 +53,11 @@ impl From<io::Error> for McpWireError { fn from(v: io::Error) -> Self { Self::Io
 
 type PendingCall = (Arc<Trace>, bool, Duration);
 
-pub struct McpDispatcher { session: Arc<WorkspaceSession> }
+pub struct McpDispatcher { session: Arc<WorkspaceSession>, read_only: bool }
 impl McpDispatcher {
-  #[must_use] pub fn new(session: Arc<WorkspaceSession>) -> Self { Self { session } }
+  #[must_use] pub fn new(session: Arc<WorkspaceSession>) -> Self { Self { session, read_only: false } }
+  #[must_use] pub fn with_read_only(mut self, read_only: bool) -> Self { self.read_only = read_only; self }
+  #[must_use] pub fn is_read_only(&self) -> bool { self.read_only || self.session.is_read_only() }
 
   #[must_use]
   pub fn handle_value(&self, msg: &JsonValue) -> Option<JsonValue> {
@@ -66,16 +91,19 @@ impl McpDispatcher {
       "initialize" => {
         let pv = msg.get("params").and_then(|p| p.get("protocolVersion")).and_then(JsonValue::as_str)
           .filter(|&v| matches!(v, "2024-11-05" | "2025-03-26" | "2025-06-18")).unwrap_or("2025-06-18");
+        let ro = self.is_read_only();
         Some((rpc_response_ok(id, obj([
           ("protocolVersion", pv.into()), ("capabilities", obj([("tools", obj([("listChanged", false.into())]))])),
           ("serverInfo", obj([("name", "kvor".into()), ("version", env!("CARGO_PKG_VERSION").into())])),
+          ("instructions", mcp_instructions(ro).into()),
         ])), None))
       }
       "ping" => Some((rpc_response_ok(id, obj(Vec::<(&str, JsonValue)>::new())), None)),
-      "tools/list" => Some((rpc_response_ok(id, tools_list_result()), None)),
+      "tools/list" => Some((rpc_response_ok(id, tools_list_result_with_read_only(self.is_read_only())), None)),
       "tools/call" => {
         let (t0, p) = (Instant::now(), msg.get("params"));
-        let (out, tr) = with_call_trace(self.session.active_workspace_id(), || dispatch_tool_call(&self.session, p));
+        let ro = self.is_read_only();
+        let (out, tr) = with_call_trace(self.session.active_workspace_id(), || dispatch_tool_call_with_read_only(&self.session, p, ro));
         let dur = t0.elapsed();
         let err = out.as_ref().map_or(true, |v| v.get("isError").and_then(JsonValue::as_bool) == Some(true));
         let rep = match out { Ok(r) => rpc_response_ok(id, r), Err(e) => rpc_response_err(id, -32602, e.0) };
@@ -88,8 +116,14 @@ impl McpDispatcher {
 
 /// # Errors
 /// Returns [`McpWireError`] on fatal transport or oversized frame errors.
-pub fn run_stdio_server<R: BufRead, W: Write>(mut reader: R, writer: W, session: Arc<WorkspaceSession>) -> Result<(), McpWireError> {
-  let (disp, mut bw, mut rb, mut wb) = (McpDispatcher::new(session), BufWriter::with_capacity(64 * 1024, writer), Vec::with_capacity(4096), Vec::with_capacity(4096));
+pub fn run_stdio_server<R: BufRead, W: Write>(reader: R, writer: W, session: Arc<WorkspaceSession>) -> Result<(), McpWireError> {
+  run_stdio_server_with_config(reader, writer, session, McpConfig::default())
+}
+
+/// # Errors
+/// Returns [`McpWireError`] on fatal transport or oversized frame errors.
+pub fn run_stdio_server_with_config<R: BufRead, W: Write>(mut reader: R, writer: W, session: Arc<WorkspaceSession>, config: McpConfig) -> Result<(), McpWireError> {
+  let (disp, mut bw, mut rb, mut wb) = (McpDispatcher::new(session).with_read_only(config.read_only), BufWriter::with_capacity(64 * 1024, writer), Vec::with_capacity(4096), Vec::with_capacity(4096));
   let res = (|| -> Result<(), McpWireError> {
     while let Some((st, parsed)) = read_frame(&mut reader, &mut rb)? {
       match parsed {
@@ -196,7 +230,7 @@ mod tests {
     let (ws_dir, stats_dir) = (temp_dir.join("secret_parent/repo"), temp_dir.join("stats"));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&ws_dir)?;
-    std::fs::write(ws_dir.join("secret_cfg.json"), format!("{{\"secret_key\":\"secret_val\",\"pad\":\"{}\"}}\n", "abcd ".repeat(200)))?;
+    std::fs::write(ws_dir.join("secret_cfg.json"), format!("{{\"secret_key\":\"secret_val\",\"pad\":\"{}\"}}\n", "abcd ".repeat(400)))?;
     let store = kvor_core::StatsStore::new(stats_dir.clone())?;
     let session = Arc::new(WorkspaceSession::new(kvor_core::AllowedRoots::new([&ws_dir])?, &ws_dir)?.with_stats_store(store.clone()));
     let has_tvek = kvor_core::resolve_tool(kvor_core::ToolId::Tvek).is_some();
@@ -204,7 +238,8 @@ mod tests {
     input += "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_workspace\",\"arguments\":{\"path\":\"missing_dir\"}}}\n";
     let mut wire_out = Vec::new();
     run_stdio_server(io::Cursor::new(input), &mut wire_out, session)?;
-    for line in String::from_utf8(wire_out)?.lines() {
+    let wire_str = String::from_utf8(wire_out)?;
+    for line in wire_str.lines() {
       if let JsonValue::Object(fields) = kvor_json::parse_json(line)? {
         assert!(fields.iter().all(|(key, _)| matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error")));
       }
@@ -212,7 +247,7 @@ mod tests {
     let report = store.query(None)?;
     assert_eq!(report.by_mcp_tool["set_workspace"].0[1], 1);
     if has_tvek {
-      assert!(report.totals.0[9] > 0 && report.totals.0[2] >= 1);
+      assert!(report.totals.0[9] > 0 && report.totals.0[2] >= 1, "totals={:?} wire={wire_str}", report.totals.0);
     }
     for entry in std::fs::read_dir(&stats_dir)? {
       let raw = std::fs::read_to_string(entry?.path())?;

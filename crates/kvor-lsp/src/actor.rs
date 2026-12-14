@@ -27,6 +27,12 @@ const PUSH_QUIET: Duration = Duration::from_millis(25);
 const PUSH_IDLE: Duration = Duration::from_millis(150);
 const PUSH_MAX: Duration = Duration::from_millis(2500);
 
+pub const MAX_PROGRESS_TOKENS: usize = 64;
+pub const MAX_PROGRESS_TOKEN_BYTES: usize = 128;
+pub const PROGRESS_CREATE_GRACE: Duration = Duration::from_millis(250);
+pub const PROGRESS_TOKEN_TTL: Duration = Duration::from_secs(120);
+pub const COLD_START_GRACE: Duration = Duration::from_millis(150);
+
 pub const FILE_CHANGE_CREATED: u8 = 1;
 pub const FILE_CHANGE_CHANGED: u8 = 2;
 pub const FILE_CHANGE_DELETED: u8 = 3;
@@ -149,10 +155,39 @@ type PushEntry = (u64, Option<i32>, Vec<RawLspDiagnostic>, Instant);
 #[derive(Default)]
 struct PushState { entries: HashMap<String, PushEntry>, min_seq: HashMap<String, u64>, next_seq: u64, closed: bool }
 
+#[derive(Default)]
+struct ProgressState {
+  created_pending: HashMap<String, Instant>,
+  active_tokens: HashMap<String, Instant>,
+  ready_at: Option<Instant>,
+  saw_completed_rpc_or_progress: bool,
+  closed: bool,
+}
+impl ProgressState {
+  fn prune(&mut self, now: Instant) {
+    self.created_pending.retain(|_, t| now.saturating_duration_since(*t) < PROGRESS_CREATE_GRACE);
+    self.active_tokens.retain(|_, t| now.saturating_duration_since(*t) < PROGRESS_TOKEN_TTL);
+  }
+  fn is_indexing(&mut self, now: Instant, cold_start_grace: Duration) -> bool {
+    if self.closed { return false; }
+    self.prune(now);
+    if !self.active_tokens.is_empty() || !self.created_pending.is_empty() { return true; }
+    !cold_start_grace.is_zero()
+      && !self.saw_completed_rpc_or_progress
+      && self.ready_at.is_some_and(|r| now.saturating_duration_since(r) < cold_start_grace)
+  }
+  fn next_expiry(&self) -> Option<Instant> {
+    let c = self.created_pending.values().map(|&t| t + PROGRESS_CREATE_GRACE).min();
+    let a = self.active_tokens.values().map(|&t| t + PROGRESS_TOKEN_TTL).min();
+    match (c, a) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
+  }
+}
+
 struct Shared {
   state: (Mutex<State>, Condvar), pending: Mutex<HashMap<u64, SyncSender<Result<JsonValue, LspError>>>>,
   draining: (Mutex<HashMap<u64, Instant>>, Condvar),
   push: (Mutex<PushState>, Condvar), pull: Mutex<HashMap<String, (String, Vec<RawLspDiagnostic>)>>,
+  progress: (Mutex<ProgressState>, Condvar), first_wait_done: AtomicBool,
   open: Mutex<HashMap<String, i32>>, err: Mutex<(VecDeque<String>, usize)>,
   cb: Arc<Mutex<CircuitBreaker>>, stopping: AtomicBool, w_close: AtomicBool, w_abort: AtomicBool, crashed: AtomicBool,
 }
@@ -165,6 +200,7 @@ impl Shared {
     let LspError::ServerClosed(t) = self.closed() else { return };
     *lk(&self.state.0) = State::Closed(if t.is_empty() { why.into() } else { format!("{why}: {t}") });
     self.state.1.notify_all(); lk(&self.push.0).closed = true; self.push.1.notify_all();
+    lk(&self.progress.0).closed = true; self.progress.1.notify_all();
     lk(&self.draining.0).clear(); self.draining.1.notify_all();
     for (_, tx) in std::mem::take(&mut *lk(&self.pending)) { let _ = tx.try_send(Err(LspError::ServerClosed(t.clone()))); }
   }
@@ -213,12 +249,73 @@ impl LspServerHandle {
   #[must_use]
   pub fn is_document_open(&self, uri: &str) -> bool { lk(&self.sh.open).contains_key(&norm_uri(uri)) }
 
+  #[must_use]
+  pub fn has_completed_initial_wait(&self) -> bool { self.sh.first_wait_done.load(Ordering::Acquire) }
+
+  #[must_use]
+  pub fn has_active_progress(&self) -> bool {
+    if self.is_closed() { return false; }
+    let mut pg = lk(&self.sh.progress.0);
+    if pg.closed { return false; }
+    pg.prune(Instant::now());
+    !pg.active_tokens.is_empty() || !pg.created_pending.is_empty()
+  }
+
+  #[must_use]
+  pub fn is_indexing(&self, cold_start_grace: Duration) -> bool {
+    if self.is_closed() { return false; }
+    lk(&self.sh.progress.0).is_indexing(Instant::now(), cold_start_grace)
+  }
+
+  /// Waits up to `budget` for background `$/progress` tokens (and `cold_start_grace` for indexing servers).
+  /// Marks the initial wait completed and returns `true` iff the server is still indexing at return.
+  pub fn wait_ready(&self, budget: Duration, cold_start_grace: Duration) -> bool {
+    if self.is_closed() {
+      self.sh.first_wait_done.store(true, Ordering::Release);
+      return false;
+    }
+    let deadline = Instant::now() + budget;
+    let mut pg = lk(&self.sh.progress.0);
+    loop {
+      if pg.closed || self.stopped.load(Ordering::Relaxed) {
+        self.sh.first_wait_done.store(true, Ordering::Release);
+        return false;
+      }
+      let now = Instant::now();
+      pg.prune(now);
+      if !pg.active_tokens.is_empty() || !pg.created_pending.is_empty() {
+        if now >= deadline {
+          self.sh.first_wait_done.store(true, Ordering::Release);
+          return true;
+        }
+        let target = pg.next_expiry().map_or(deadline, |exp| deadline.min(exp));
+        let wait = target.saturating_duration_since(now);
+        if wait.is_zero() { continue; }
+        pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
+        continue;
+      }
+      if !cold_start_grace.is_zero() && !pg.saw_completed_rpc_or_progress
+        && let Some(ready_at) = pg.ready_at
+      {
+        let grace_end = ready_at + cold_start_grace;
+        if now < grace_end && now < deadline {
+          let wait = grace_end.min(deadline).saturating_duration_since(now);
+          pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
+          continue;
+        }
+      }
+      self.sh.first_wait_done.store(true, Ordering::Release);
+      return false;
+    }
+  }
+
   fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>) -> Result<Self, LspError> {
     let ((w_tx, w_rx), (s_tx, s_rx)) = (mpsc::sync_channel(256), mpsc::sync_channel(16));
     let sh = Arc::new(Shared {
       state: (Mutex::new(State::Cold), Condvar::new()), pending: Mutex::new(HashMap::new()),
       draining: (Mutex::new(HashMap::new()), Condvar::new()),
       push: (Mutex::new(PushState::default()), Condvar::new()), pull: Mutex::new(HashMap::new()),
+      progress: (Mutex::new(ProgressState::default()), Condvar::new()), first_wait_done: AtomicBool::new(false),
       open: Mutex::new(HashMap::new()), err: Mutex::new((VecDeque::new(), 0)),
       cb: Arc::clone(&cfg.circuit_breaker), stopping: AtomicBool::new(false),
       w_close: AtomicBool::new(false), w_abort: AtomicBool::new(false), crashed: AtomicBool::new(false),
@@ -251,7 +348,7 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
     let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
@@ -271,8 +368,26 @@ impl LspServerHandle {
     });
     let (lock, cvar) = &self.sh.state;
     match res {
-      Ok(c) => { *lk(lock) = State::Ready(c); cvar.notify_all(); Ok(c) }
-      Err(e) => { *lk(lock) = State::Closed(e.to_string()); cvar.notify_all(); Err(e) }
+      Ok(c) => {
+        {
+          let mut pg = lk(&self.sh.progress.0);
+          if pg.ready_at.is_none() { pg.ready_at = Some(Instant::now()); }
+          self.sh.progress.1.notify_all();
+        }
+        *lk(lock) = State::Ready(c);
+        cvar.notify_all();
+        Ok(c)
+      }
+      Err(e) => {
+        {
+          let mut pg = lk(&self.sh.progress.0);
+          pg.closed = true;
+          self.sh.progress.1.notify_all();
+        }
+        *lk(lock) = State::Closed(e.to_string());
+        cvar.notify_all();
+        Err(e)
+      }
     }
   }
 
@@ -779,6 +894,30 @@ fn r_loop<R: Read>(r: R, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
   }
 }
 
+fn progress_token_key(token: Option<&JsonValue>) -> Option<String> {
+  let v = token?;
+  match v {
+    JsonValue::Str(_) | JsonValue::Num(_) => {
+      let mut s = to_json_string(v);
+      if s.len() > MAX_PROGRESS_TOKEN_BYTES {
+        let mut cut = MAX_PROGRESS_TOKEN_BYTES;
+        while cut > 0 && !s.is_char_boundary(cut) { cut -= 1; }
+        s.truncate(cut);
+      }
+      Some(s)
+    }
+    _ => None,
+  }
+}
+
+fn evict_oldest_progress(map: &mut HashMap<String, Instant>, key: &str) {
+  if !map.contains_key(key) && map.len() >= MAX_PROGRESS_TOKENS {
+    if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+      map.remove(&oldest);
+    }
+  }
+}
+
 fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
   match (msg.get("method").and_then(JsonValue::as_str), msg.get("id")) {
     (None, Some(id_v)) => {
@@ -790,6 +929,37 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
         |eo| Err(LspError::RpcError(eo.get("code").and_then(JsonValue::as_i64).unwrap_or(-32603), eo.get("message").and_then(JsonValue::as_str).map_or_else(|| to_json_string(eo), str::to_owned))),
       );
       let _ = tx.try_send(out);
+      let mut pg = lk(&sh.progress.0);
+      if pg.ready_at.is_some() && !pg.saw_completed_rpc_or_progress {
+        pg.saw_completed_rpc_or_progress = true;
+        sh.progress.1.notify_all();
+      }
+    }
+    (Some("$/progress"), None) => {
+      let Some(p) = msg.get("params") else { return };
+      let Some(key) = progress_token_key(p.get("token")) else { return };
+      let Some(kind) = p.get("value").and_then(|v| v.get("kind")).and_then(JsonValue::as_str) else { return };
+      let now = Instant::now();
+      let mut pg = lk(&sh.progress.0);
+      pg.prune(now);
+      match kind {
+        "begin" => {
+          pg.created_pending.remove(&key);
+          evict_oldest_progress(&mut pg.active_tokens, &key);
+          pg.active_tokens.insert(key, now);
+          sh.progress.1.notify_all();
+        }
+        "report" => {
+          if let Some(ts) = pg.active_tokens.get_mut(&key) { *ts = now; }
+        }
+        "end" => {
+          pg.created_pending.remove(&key);
+          pg.active_tokens.remove(&key);
+          pg.saw_completed_rpc_or_progress = true;
+          sh.progress.1.notify_all();
+        }
+        _ => {}
+      }
     }
     (Some("textDocument/publishDiagnostics"), None) => {
       let Some(p) = msg.get("params") else { return };
@@ -813,7 +983,20 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
       let rep = match m {
         "workspace/applyEdit" => rpc_response_ok(id, obj([("applied", false.into()), ("failureReason", "rejected".into())])),
         "workspace/configuration" => rpc_response_ok(id, JsonValue::Array(vec![JsonValue::Null; msg.get("params").and_then(|p| p.get("items")).and_then(JsonValue::as_array).map_or(0, <[JsonValue]>::len)])),
-        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "workspace/diagnostic/refresh" => rpc_response_ok(id, JsonValue::Null),
+        "window/workDoneProgress/create" => {
+          if let Some(key) = progress_token_key(msg.get("params").and_then(|p| p.get("token"))) {
+            let now = Instant::now();
+            let mut pg = lk(&sh.progress.0);
+            pg.prune(now);
+            if !pg.active_tokens.contains_key(&key) {
+              evict_oldest_progress(&mut pg.created_pending, &key);
+              pg.created_pending.insert(key, now);
+              sh.progress.1.notify_all();
+            }
+          }
+          rpc_response_ok(id, JsonValue::Null)
+        }
+        "client/registerCapability" | "client/unregisterCapability" | "workspace/diagnostic/refresh" => rpc_response_ok(id, JsonValue::Null),
         _ => rpc_response_err(id, -32601, "Method not found"),
       };
       if !sh.w_close.load(Ordering::SeqCst) { let _ = rtx.try_send(Some(rep)); }
@@ -1165,6 +1348,112 @@ mod tests {
     handle.shutdown();
     c2s.close();
     let _ = srv.join();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn progress_tracking_bounds_cold_grace_expiry_and_crash_wakeup() -> Result<(), Box<dyn std::error::Error>> {
+    struct ClosePipe(MemPipe, MemPipe);
+    impl Drop for ClosePipe { fn drop(&mut self) { self.0.close(); self.1.close(); } }
+    // 1. Advertises window.workDoneProgress, handles create/begin/end, wakes early, and detects crash.
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let (step_tx, step_rx) = mpsc::sync_channel::<()>(1);
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let init = rd()?;
+      let wd_cap = init.get("params").and_then(|p| p.get("capabilities")).and_then(|c| c.get("window")).and_then(|w| w.get("workDoneProgress")).and_then(JsonValue::as_bool);
+      assert_eq!(wd_cap, Some(true));
+      write_content_length_frame(&mut sw, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}"#)?, &mut wb)?;
+      let _initialized = rd()?;
+      write_content_length_frame(&mut sw, &rpc_request(77, "window/workDoneProgress/create", obj([("token", "idx-1".into())])), &mut wb)?;
+      let create_rep = rd()?;
+      assert_eq!(create_rep.get("id").and_then(JsonValue::as_u64), Some(77));
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", "idx-1".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))])), &mut wb)?;
+      thread::sleep(Duration::from_millis(60));
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", "idx-1".into()), ("value", obj([("kind", "end".into())]))])), &mut wb)?;
+
+      let _ = step_rx.recv();
+      // Second token that never ends -> times out wait_ready, then server closes mid-second-wait
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", 99.into()), ("value", obj([("kind", "begin".into())]))])), &mut wb)?;
+      let _ = step_rx.recv();
+      thread::sleep(Duration::from_millis(30));
+      sc.close();
+      Ok(())
+    });
+
+    let h = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone())?;
+    assert!(!h.has_completed_initial_wait());
+    let _caps = h.ensure_initialized()?;
+    let t0 = Instant::now();
+    let still = h.wait_ready(Duration::from_millis(1500), COLD_START_GRACE);
+    assert!(!still, "expected progress end to wake wait_ready");
+    assert!(t0.elapsed() < Duration::from_millis(800));
+    assert!(h.has_completed_initial_wait() && !h.has_active_progress());
+
+    let _ = step_tx.send(());
+    // Wait for token 99 begin
+    let dl = Instant::now() + Duration::from_millis(500);
+    while !h.has_active_progress() && Instant::now() < dl { thread::sleep(Duration::from_millis(5)); }
+    assert!(h.has_active_progress() && h.is_indexing(Duration::ZERO));
+    assert!(h.wait_ready(Duration::from_millis(40), Duration::ZERO), "must report still indexing at short budget");
+    let _ = step_tx.send(());
+    let t_crash = Instant::now();
+    assert!(!h.wait_ready(Duration::from_millis(1500), Duration::ZERO), "crash must wake wait_ready immediately");
+    assert!(t_crash.elapsed() < Duration::from_millis(800));
+    c2s.close();
+    drop(h);
+    let _ = srv.join();
+
+    // 2. Flood (>64 tokens, >128B) stays bounded, and pending create expires after PROGRESS_CREATE_GRACE.
+    let (c2s2, s2c2) = (MemPipe::default(), MemPipe::default());
+    let h2 = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), s2c2.clone(), c2s2.clone())?;
+    let close2 = ClosePipe(s2c2, c2s2);
+    let pad_tok = "x".repeat(200);
+    for i in 0..100usize {
+      let tok = format!("tok-{i:03}-{pad_tok}");
+      on_msg(&rpc_notification("$/progress", obj([("token", tok.into()), ("value", obj([("kind", "begin".into())]))])), &h2.w_tx.as_ref().ok_or("tx")?.clone(), &h2.sh);
+    }
+    {
+      let pg = lk(&h2.sh.progress.0);
+      assert_eq!(pg.active_tokens.len(), MAX_PROGRESS_TOKENS);
+      assert!(pg.active_tokens.keys().all(|k| k.len() <= MAX_PROGRESS_TOKEN_BYTES));
+    }
+    for i in 0..100usize {
+      let tok = format!("pending-{i}");
+      on_msg(&rpc_request(u64::try_from(i + 1)?, "window/workDoneProgress/create", obj([("token", tok.into())])), &h2.w_tx.as_ref().ok_or("tx")?.clone(), &h2.sh);
+    }
+    assert_eq!(lk(&h2.sh.progress.0).created_pending.len(), MAX_PROGRESS_TOKENS);
+    drop(close2);
+    drop(h2);
+
+    // 3. Create without begin expires within PROGRESS_CREATE_GRACE
+    let (pipe_c, pipe_s) = (MemPipe::default(), MemPipe::default());
+    let (mut reader, mut writer, end_pipe) = (BufReader::new(pipe_c.clone()), BufWriter::new(pipe_s.clone()), pipe_s.clone());
+    let server = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut reader, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _ = rd()?;
+      write_content_length_frame(&mut writer, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#)?, &mut wb)?;
+      let _ = rd()?;
+      write_content_length_frame(&mut writer, &rpc_request(2, "window/workDoneProgress/create", obj([("token", "orphan".into())])), &mut wb)?;
+      let _ = rd()?;
+      let sd = rd()?;
+      write_content_length_frame(&mut writer, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      let _ = read_content_length_frame(&mut reader, &mut rb);
+      end_pipe.close();
+      Ok(())
+    });
+    let mut h3 = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), pipe_s, pipe_c.clone())?;
+    let _ = h3.ensure_initialized()?;
+    let t_orphan = Instant::now();
+    assert!(!h3.wait_ready(Duration::from_millis(1500), COLD_START_GRACE), "orphan create must expire");
+    assert!(t_orphan.elapsed() < Duration::from_millis(800));
+    h3.shutdown();
+    pipe_c.close();
+    let _ = server.join();
     Ok(())
   }
 }

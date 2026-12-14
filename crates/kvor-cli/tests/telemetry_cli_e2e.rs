@@ -139,7 +139,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   assert_exact_keys(&init_rep, &["jsonrpc", "id", "result"], "init");
   assert_exact_keys(
     init_rep.get("result").ok_or("init res")?,
-    &["protocolVersion", "capabilities", "serverInfo"],
+    &["protocolVersion", "capabilities", "serverInfo", "instructions"],
     "init.result",
   );
   let ping_rep = dispatcher.handle_value(&rpc_request(2, "ping", obj(Vec::<(&str, JsonValue)>::new()))).ok_or("ping")?;
@@ -204,7 +204,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
     let (ins_err, ins_row) = run_isolated(
       "ins_ok",
       &tool_call_req(10, "inspect_symbol", obj([("file", "SECRET_SYM_CFG.json".into()), ("line", 1.into()), ("symbol", "SECRET_SYM_TARGET".into())])),
-      &["file", "matched_line", "hover", "definitions", "prod_references", "test_references", "total_references", "next_cursor"],
+      &["file", "matched_line", "hover", "definitions", "prod_references", "test_references", "total_references", "next_cursor", "server_status"],
     )?;
     assert!(!ins_err && ins_row.0[8] > 0 && ins_row.0[9] > 0);
 
@@ -224,6 +224,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
       "resolved_count",
       "pre_existing_count",
       "introduced_diagnostics",
+      "server_status",
     ];
     let (fc_err, fc_row) = run_isolated(
       "ve_fc",

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
-use kvor_core::{AllowedRoots, CustomSpawner, ToolId, WorkspaceSession, path_to_file_uri, resolve_tool};
+use kvor_core::{AllowedRoots, CustomSpawner, ToolId, TrustPolicy, TrustRoot, WorkspaceSession, path_to_file_uri, resolve_tool};
 use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
-use kvor_json::{JsonValue, obj, parse_json, parse_json_bytes, rpc_request, rpc_response_ok, to_json_string};
+use kvor_json::{JsonValue, obj, parse_json, parse_json_bytes, rpc_notification, rpc_request, rpc_response_ok, to_json_string};
 use kvor_lsp::{LspServerHandle, LspSpawnConfig};
-use kvor_mcp::{MAX_DIAG_PAYLOAD_BYTES, MAX_MCP_FRAME_BYTES, McpWireError, WireStyle, run_stdio_server, write_mcp_frame};
+use kvor_mcp::{MAX_DIAG_PAYLOAD_BYTES, MAX_MCP_FRAME_BYTES, McpConfig, McpDispatcher, McpWireError, WireStyle, run_stdio_server, run_stdio_server_with_config, tools_list_result_with_read_only, write_mcp_frame};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
@@ -239,5 +239,148 @@ fn safe_fixes_rejects_cross_uri_overlapping_and_unsafe_kind() -> R {
   let (rep, disk) = (s.apply_safe_fixes("a.json".as_ref(), false)?, fs::read_to_string(ws.join("a.json"))?);
   let _ = fs::remove_dir_all(&ws);
   assert!(!rep.changed && disk == "{\"m\":\"UNSAFE_REF\"}\n");
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase5_slice1_mcp_stateless_paths_counts_readiness_and_readonly() -> R {
+  let root = Tmp::new("p5mcp")?;
+  let (ws1, ws2) = (root.0.join("ws1"), root.0.join("ws2"));
+  fs::create_dir_all(ws1.join("src"))?;
+  fs::create_dir_all(ws2.join("src"))?;
+  fs::write(ws1.join("a.json"), "{\"BAD\":1}\n")?;
+  fs::write(ws1.join("README.md"), "doc\n")?;
+  fs::write(ws1.join(".env"), "SECRET=1\n")?;
+  fs::write(ws1.join("flood.json"), "{\"f\":\"FLOOD\"}\n")?;
+  fs::write(ws2.join("b.json"), "{\"ok\":1}\n")?;
+  fs::write(ws2.join("src/lib.rs"), "pub fn f() {}\n")?;
+  fs::write(ws2.join("slow.py"), "x = 1\n")?;
+
+  // 1. Read-only mode: tools/list omits apply_safe_fixes, initialize includes instructions <= 900B,
+  //    apply_safe_fixes and validate_edit(write_if_clean: true) return {"error":"read_only"} with zero spawns.
+  let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let sc = Arc::clone(&spawn_count);
+  let base_spawner = mock_spawner();
+  let counted_spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, root_uri| {
+    sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    base_spawner(tool, subroot, root_uri)
+  });
+
+  let ro_list = tools_list_result_with_read_only(true);
+  let ro_tools = ro_list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
+  assert_eq!(ro_tools.len(), 4);
+  assert!(!ro_tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("apply_safe_fixes")));
+
+  let ro_sess = Arc::new(WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, counted_spawner, 8 << 20)?.with_read_only(true));
+  let mut ro_out = Vec::new();
+  let ro_inp = format!(
+    "{}\n{}\n{}\n{}\n{}\n",
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    tc_s(3, "apply_safe_fixes", r#"{"path":"a.json"}"#),
+    tc_s(4, "validate_edit", r#"{"file":"a.json","full_content":"{\"ok\":1}\n","write_if_clean":true}"#),
+    tc_s(5, "validate_edit", r#"{"file":"a.json","full_content":"{\"ok\":1}\n","write_if_clean":false}"#),
+  );
+  run_stdio_server_with_config(BufReader::new(Cursor::new(ro_inp)), &mut ro_out, Arc::clone(&ro_sess), McpConfig { read_only: true })?;
+  let ro_lines: Vec<JsonValue> = String::from_utf8(ro_out)?.lines().map(parse_json).collect::<Result<_, _>>()?;
+  let instr = ro_lines[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("missing instructions")?;
+  assert!(instr.len() <= 900 && instr.contains("inspect_symbol") && instr.contains("Read-only mode"), "instr len={} body={instr}", instr.len());
+  assert_eq!(ro_lines[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(4));
+
+  let (e_fix, p_fix) = tp(&ro_lines[2])?;
+  assert!(e_fix && p_fix.get("error").and_then(JsonValue::as_str) == Some("read_only"));
+  let (e_ve, p_ve) = tp(&ro_lines[3])?;
+  assert!(e_ve && p_ve.get("error").and_then(JsonValue::as_str) == Some("read_only"));
+  // Until dry-run validate_edit (id=5), zero LSPs spawned; dry-run spawns 1 and succeeds without writing disk.
+  assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+  let (e_dry, p_dry) = tp(&ro_lines[4])?;
+  assert!(!e_dry && p_dry.get("clean").and_then(JsonValue::as_bool) == Some(true) && p_dry.get("committed").and_then(JsonValue::as_bool) == Some(false));
+  assert_eq!(fs::read_to_string(ws1.join("a.json"))?, "{\"BAD\":1}\n");
+
+  // 2. Stateless workspace resolution + untrusted_hint naming resolved ws2 + Item B validation + counts parity.
+  let slow_spawner: Arc<CustomSpawner> = Arc::new(|tool, subroot, root_uri| {
+    let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+    let (mut sr, mut sw) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)));
+    thread::spawn(move || {
+      let (mut wb, mut rb, mut texts) = (Vec::new(), Vec::new(), HashMap::<String, String>::new());
+      while let Ok(Some(m)) = read_content_length_frame(&mut sr, &mut rb) {
+        let meth = m.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+        if let Some(p) = m.get("params") {
+          let u = p.get("textDocument").and_then(|t| t.get("uri")).and_then(JsonValue::as_str);
+          let t = p.get("textDocument").and_then(|t| t.get("text")).and_then(JsonValue::as_str);
+          if let (Some(u), Some(t)) = (u, t) { texts.insert(u.to_owned(), t.to_owned()); }
+        }
+        if meth == "initialized" && matches!(tool, ToolId::Ty | ToolId::RustAnalyzer) {
+          let _ = write_content_length_frame(&mut sw, &rpc_request(7, "window/workDoneProgress/create", obj([("token", "busy".into())])), &mut wb);
+          let _ = write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", "busy".into()), ("value", obj([("kind", "begin".into())]))])), &mut wb);
+        }
+        let Some(id) = m.get("id").cloned() else { continue };
+        let u = m.get("params").and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(JsonValue::as_str).unwrap_or("").to_owned();
+        let txt = texts.get(&u).cloned().unwrap_or_default();
+        let res = match meth.as_str() {
+          "initialize" => parse_json(r#"{"capabilities":{"positionEncoding":"utf-8","diagnosticProvider":true}}"#).unwrap_or(JsonValue::Null),
+          "textDocument/diagnostic" => {
+            let mut items = Vec::new();
+            if txt.contains("BAD") { items.push(obj([("range", rg(0, 0, 3)), ("severity", 1.into()), ("message", "bad".into())])); }
+            if txt.contains("FLOOD") { for k in 0..40u32 { items.push(obj([("range", rg(0, 0, 3)), ("severity", 1.into()), ("code", format!("F{k}").into()), ("message", "x".repeat(420).into())])); } }
+            obj([("kind", "full".into()), ("items", JsonValue::Array(items))])
+          }
+          "shutdown" => { let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb); break; }
+          _ => JsonValue::Null,
+        };
+        let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+      }
+    });
+    Ok(LspServerHandle::from_io(LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/m"), Vec::new(), root_uri, subroot.to_path_buf()), ChR(rx2, Cursor::new(Vec::new())), ChW(tx1))?)
+  });
+
+  let sess = Arc::new(WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, Arc::clone(&slow_spawner), 8 << 20)?.with_trust_policy(TrustPolicy::untrusted()));
+  let disp = McpDispatcher::new(Arc::clone(&sess));
+
+  // Invalid params (-32602): path+paths, empty paths, >64 paths, wait_ready_ms > 5000
+  for bad_args in [
+    obj([("path", "a.json".into()), ("paths", JsonValue::Array(vec!["a.json".into()]))]),
+    obj([("paths", JsonValue::Array(Vec::new()))]),
+    obj([("paths", JsonValue::Array(vec!["a.json".into(); 65]))]),
+    obj([("path", "a.json".into()), ("wait_ready_ms", 5001.into())]),
+  ] {
+    let rep = disp.handle_value(&rpc_request(10, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", bad_args)]))).ok_or("rep")?;
+    assert_eq!(rep.get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), Some(-32602));
+  }
+
+  // Stateless call targeting ws2/src/lib.rs while active_ws == ws1 -> hint names ws2, not ws1!
+  let rs_rep = disp.handle_value(&rpc_request(11, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", obj([("path", ws2.join("src/lib.rs").display().to_string().into())]))]))).ok_or("rs")?;
+  let (e_rs, p_rs) = tp(&rs_rep)?;
+  assert!(!e_rs);
+  assert!(p_rs.get("hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("ws2") && !h.contains("ws1")), "wrong hint: {p_rs:?}");
+  assert_eq!(p_rs.get("server_status").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|s| s.get("state")).and_then(JsonValue::as_str), Some("untrusted_skipped"));
+
+  // set_workspace must NOT include server_status
+  let sw_rep = disp.handle_value(&rpc_request(12, "tools/call", obj([("name", "set_workspace".into()), ("arguments", obj([("path", ".".into())]))]))).ok_or("sw")?;
+  assert!(tp(&sw_rep)?.1.get("server_status").is_none());
+
+  // counts parity across truncated flood run
+  let fl_rep = disp.handle_value(&rpc_request(13, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", obj([("path", "flood.json".into()), ("max_items", 50.into())]))]))).ok_or("fl")?;
+  let (_, p_fl) = tp(&fl_rep)?;
+  let counts = p_fl.get("counts").ok_or("counts")?;
+  assert_eq!(counts.get("error").and_then(JsonValue::as_u64), p_fl.get("error_count").and_then(JsonValue::as_u64));
+  assert_eq!(counts.get("warning").and_then(JsonValue::as_u64), p_fl.get("warning_count").and_then(JsonValue::as_u64));
+  assert_eq!(counts.get("truncated").and_then(JsonValue::as_u64), p_fl.get("truncated_count").and_then(JsonValue::as_u64));
+  assert!(counts.get("truncated").and_then(JsonValue::as_u64).unwrap_or(0) > 0);
+  sess.shutdown();
+
+  // Shared deadline across slow.py (ty) + src/lib.rs (rust-analyzer) with max_lsp_procs=1 never exceeds ~wait_ready_ms
+  let sess2 = Arc::new(WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, slow_spawner, 8 << 20)?.with_max_lsp_procs(1).with_cli_trust(TrustRoot::from_dir(&ws2)?));
+  let disp2 = McpDispatcher::new(Arc::clone(&sess2));
+  let t0 = std::time::Instant::now();
+  let slow_rep = disp2.handle_value(&rpc_request(14, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", obj([("paths", JsonValue::Array(vec!["slow.py".into(), "src/lib.rs".into()])), ("workspace", ws2.display().to_string().into()), ("wait_ready_ms", 120.into())]))]))).ok_or("slow")?;
+  assert!(t0.elapsed() < std::time::Duration::from_millis(600), "shared deadline took {:?}", t0.elapsed());
+  let (e_slow, p_slow) = tp(&slow_rep)?;
+  assert!(!e_slow);
+  let statuses = p_slow.get("server_status").and_then(JsonValue::as_array).ok_or("server_status")?;
+  assert!(statuses.iter().any(|s| s.get("tool").and_then(JsonValue::as_str) == Some("ty") && s.get("state").and_then(JsonValue::as_str) == Some("indexing")));
+  assert!(statuses.iter().any(|s| s.get("tool").and_then(JsonValue::as_str) == Some("rust-analyzer") && s.get("state").and_then(JsonValue::as_str) == Some("indexing")));
+  sess2.shutdown();
   Ok(())
 }
