@@ -409,18 +409,14 @@ pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
   Some(segs.into_iter().collect())
 }
 
+#[cfg(windows)]
 pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
-  if lex_starts_with(child, base) {
-    return true;
-  }
-  #[cfg(windows)]
-  {
-    windows_canon_ancestor_starts_with(child, base)
-  }
-  #[cfg(not(windows))]
-  {
-    false
-  }
+  lex_starts_with(child, base) || windows_canon_ancestor_starts_with(child, base)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
+  lex_starts_with(child, base)
 }
 
 #[cfg(windows)]
