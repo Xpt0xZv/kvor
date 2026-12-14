@@ -288,8 +288,18 @@ fn item_d_adversarial_boundaries_symlinks_push_and_cross_file_third_file() -> Re
   // Symlink confinement (escape dir/file + internal duplicate symlink) & reserved device name
   let link_out_dir = ws1.join("link_out");
   if symlink_or_junction_dir(&outside, &link_out_dir) {
-    assert!(matches!(sess.validate_edits_with(&[req_a.clone(), FileEditRequest { file: link_out_dir.join("secret.py"), edits: None, full_content: Some("x=1\n".into()) }], false, false, CallOptions::default()), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
-    assert!(matches!(sess.validate_edits_with(&[req_a.clone(), FileEditRequest { file: link_out_dir.join("new_leak.py"), edits: None, full_content: Some("x=1\n".into()) }], false, false, CallOptions::default()), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+    assert!(matches!(
+      sess.validate_edits_with(&[req_a.clone(), FileEditRequest { file: link_out_dir.join("secret.py"), edits: None, full_content: Some("x=1\n".into()) }], false, false, CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
+    ));
+    assert!(matches!(
+      sess.validate_edits_with(&[req_a.clone(), FileEditRequest { file: link_out_dir.join("new_leak.py"), edits: None, full_content: Some("x=1\n".into()) }], false, false, CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
+    ));
+    assert!(matches!(
+      sess.validate_edits_with(&[req_a.clone(), FileEditRequest { file: link_out_dir.join("secret.py"), edits: None, full_content: Some("x=1\n".into()) }], false, false, CallOptions { workspace: Some(&ws1), wait_ready_ms: None }),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+    ));
   }
   let link_internal = ws1.join("a_alias.py");
   if symlink_file_best_effort(&ws1.join("a.py"), &link_internal) {
@@ -308,6 +318,8 @@ fn item_d_adversarial_boundaries_symlinks_push_and_cross_file_third_file() -> Re
   assert_eq!(cf_fail.introduced_diagnostics[0].file, "c.py");
   assert_eq!(fs::read_to_string(ws1.join("a.py"))?, "def f(): pass\n");
   assert_eq!(fs::read_to_string(ws1.join("b.py"))?, "x = 1\n");
+  // Drain FIFO notifications on the mock server before inspecting st.events for rollback didChange.
+  sess.shutdown();
   // Verify exact v+2 DiskTruth restoration on both a.py and b.py on Ty
   let evs = lk(&st.events).clone();
   for fname in ["a.py", "b.py"] {
@@ -340,7 +352,6 @@ fn item_d_adversarial_boundaries_symlinks_push_and_cross_file_third_file() -> Re
   assert_eq!(fs::read_to_string(ws1.join("sub/push_new.py"))?, "ok = 1\n");
 
   push_sess.shutdown();
-  sess.shutdown();
   Ok(())
 }
 

@@ -362,8 +362,18 @@ fn item_a_confinement_escapes_symlinks_nested_roots_and_mixed_case() -> Result<(
   // Symlink / junction escape (including unsupported extension) fails closed
   let dir_link = ws1.join("j_ws2");
   if symlink_or_junction_dir(&ws2, &dir_link) {
-    assert!(matches!(sess.get_diagnostics_with(Some(&[dir_link.join("b.json")]), None, CallOptions::default()), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
-    assert!(matches!(sess.get_diagnostics_with(Some(&[dir_link.join("note.md")]), None, CallOptions::default()), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+    assert!(matches!(
+      sess.get_diagnostics_with(Some(&[dir_link.join("b.json")]), None, CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
+    ));
+    assert!(matches!(
+      sess.get_diagnostics_with(Some(&[dir_link.join("note.md")]), None, CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
+    ));
+    assert!(matches!(
+      sess.get_diagnostics_with(Some(&[c1.join("j_ws2/b.json")]), None, CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+    ));
   }
   let file_link = ws1.join("escape.md");
   if symlink_file_best_effort(&outside.join("leak.json"), &file_link) {
