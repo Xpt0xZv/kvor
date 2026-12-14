@@ -1,8 +1,10 @@
 use crate::check::KvorError;
 use crate::path::{
   AllowedRoots, has_reserved_device_name, is_secret_or_vcs_path_allowing_kvor_state, lex_norm,
-  strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, validate_raw_path_with_roots,
+  strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
+#[cfg(any(not(unix), test))]
+use crate::path::strip_windows_verbatim_prefix_str;
 use kvor_json::{JsonValue, obj, parse_json_bytes, write_json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;

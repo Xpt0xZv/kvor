@@ -8,7 +8,7 @@ use crate::diagnostics::{
 };
 use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
-  file_uri_to_path_with_roots, lex_starts_with, path_to_file_uri, prep_candidate,
+  file_uri_to_path_with_roots, path_starts_with_in_root, path_to_file_uri, prep_candidate,
   validate_raw_path_with_roots,
 };
 use crate::routing::{RouteSpec, resolve_subroot_cached, route_path};
@@ -816,7 +816,7 @@ impl WorkspaceSession {
         validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
         if !raw_target.is_absolute() {
           check_rel_escape(raw_target)?;
-        } else if !lex_starts_with(raw_target, &ws) {
+        } else if !path_starts_with_in_root(raw_target, &ws) {
           return Err(PathError::OutsideWorkspace(raw_target.to_path_buf()).into());
         }
       }
@@ -829,7 +829,7 @@ impl WorkspaceSession {
     for &raw_target in targets {
       validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
       let cand_ws = if raw_target.is_absolute() {
-        if lex_starts_with(raw_target, &active) {
+        if path_starts_with_in_root(raw_target, &active) {
           active.clone()
         } else if let Some(root) = self.inner.allowed.longest_matching_root(raw_target) {
           root

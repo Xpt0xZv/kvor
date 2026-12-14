@@ -79,7 +79,7 @@ impl AllowedRoots {
     };
     validate_raw_path_with_roots(&abs, Some(self))?;
     let clean_abs = strip_windows_verbatim_prefix(&abs);
-    if !self.roots.iter().any(|r| lex_starts_with(&clean_abs, r)) {
+    if !self.roots.iter().any(|r| path_starts_with_in_root(&clean_abs, r)) {
       return Err(PathError::OutsideAllowedRoots(abs));
     }
     if is_secret_or_vcs_path(&clean_abs) {
@@ -102,7 +102,7 @@ impl AllowedRoots {
     lex_norm(&clean)?;
     self.roots
       .iter()
-      .filter(|r| lex_starts_with(&clean, r))
+      .filter(|r| path_starts_with_in_root(&clean, r))
       .max_by_key(|r| (r.components().count(), r.as_os_str().len()))
       .cloned()
   }
@@ -134,7 +134,7 @@ impl ValidatedWorkspacePath {
     let joined = prep_candidate(allowed, ws, candidate)?;
     let canon = match canon_clean(&joined) {
       Ok(c) => c,
-      Err(_) if !lex_starts_with(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
+      Err(_) if !path_starts_with_in_root(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
       Err(e) => return Err(e),
     };
     check_canon(allowed, ws, &canon)?;
@@ -151,7 +151,7 @@ impl ValidatedWorkspacePath {
     match fs::symlink_metadata(&joined) {
       Ok(_) => Self::resolve_under_canonical_workspace(allowed, ws, candidate).map(|v| (v, true)),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        if !lex_starts_with(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
+        if !path_starts_with_in_root(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
         let lex = lex_norm(&joined).ok_or_else(|| PathError::OutsideWorkspace(joined.clone()))?;
         let (mut tail, mut cur) = (Vec::new(), lex.as_path());
         while fs::symlink_metadata(cur).is_err() {
@@ -409,7 +409,63 @@ pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
   Some(segs.into_iter().collect())
 }
 
-pub(crate) fn lex_starts_with(child: &Path, base: &Path) -> bool {
+pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
+  if lex_starts_with(child, base) {
+    return true;
+  }
+  #[cfg(windows)]
+  {
+    windows_canon_ancestor_starts_with(child, base)
+  }
+  #[cfg(not(windows))]
+  {
+    false
+  }
+}
+
+#[cfg(windows)]
+fn same_windows_root_prefix(a: &Path, b: &Path) -> bool {
+  match (a.components().next(), b.components().next()) {
+    (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
+      pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
+    }
+    _ => false,
+  }
+}
+
+/// Resolves Windows 8.3 short paths (e.g. `RUNNER~1`) against canonicalized `base` without
+/// relaxing symlink/junction confinement or leaking host existence oracles outside `base`.
+#[cfg(windows)]
+fn windows_canon_ancestor_starts_with(child: &Path, base: &Path) -> bool {
+  let child_clean = strip_windows_verbatim_prefix(child);
+  let base_clean = strip_windows_verbatim_prefix(base);
+  let Some(lex) = lex_norm(&child_clean) else {
+    return false;
+  };
+  if !lex.is_absolute() || !same_windows_root_prefix(&lex, &base_clean) {
+    return false;
+  }
+  let mut cur = lex.as_path();
+  loop {
+    match fs::symlink_metadata(cur) {
+      Ok(m) => {
+        if m.file_type().is_symlink() {
+          return false;
+        }
+        return canon_clean(cur).is_ok_and(|canon| lex_starts_with(&canon, &base_clean));
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let Some(parent) = cur.parent() else {
+          return false;
+        };
+        cur = parent;
+      }
+      Err(_) => return false,
+    }
+  }
+}
+
+fn lex_starts_with(child: &Path, base: &Path) -> bool {
   let (child_clean, base_clean) = (strip_windows_verbatim_prefix(child), strip_windows_verbatim_prefix(base));
   let (Some(cn), Some(bn)) = (lex_norm(&child_clean), lex_norm(&base_clean)) else { return false };
   let mut ci = cn.components();
@@ -558,6 +614,54 @@ mod tests {
       let verbatim = PathBuf::from(format!(r"\\?\{}", inner_c.display())).join("a.rs");
       assert_eq!(al.longest_matching_root(&verbatim), Some(inner_c));
     }
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn windows_short_path_8_3_confinement_and_secret_denial() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kvor long workspace {}-{nonce}", std::process::id()));
+    let ws = base.join("nested very long project root");
+    let outside = base.join("outside long sibling");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&outside)?;
+    fs::write(ws.join(".env"), "K=1\n")?;
+    fs::write(ws.join("ok.json"), "{}\n")?;
+    fs::write(outside.join("secret.json"), "{}\n")?;
+
+    let short_ws_out = Command::new("cmd")
+      .args(["/C", "for %I in (.) do @echo %~sI"])
+      .current_dir(&ws)
+      .output()?;
+    let short_out_out = Command::new("cmd")
+      .args(["/C", "for %I in (.) do @echo %~sI"])
+      .current_dir(&outside)
+      .output()?;
+    let short_ws = PathBuf::from(String::from_utf8(short_ws_out.stdout)?.trim());
+    let short_outside = PathBuf::from(String::from_utf8(short_out_out.stdout)?.trim());
+    if short_ws == strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?) {
+      let _ = fs::remove_dir_all(&base);
+      return Ok(());
+    }
+
+    let al = AllowedRoots::new([&short_ws])?;
+    let ws_canon = al.validate_workspace_dir(&short_ws)?;
+    assert_eq!(al.longest_matching_root(&short_ws.join("ok.json")), Some(ws_canon.clone()));
+    assert!(al.longest_matching_root(&short_outside.join("secret.json")).is_none());
+    assert!(matches!(
+      al.validate_workspace_dir(&short_outside),
+      Err(PathError::OutsideAllowedRoots(_))
+    ));
+    assert!(matches!(
+      ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join(".env")),
+      Err(PathError::DeniedSecretPath(_))
+    ));
+    assert!(ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join("ok.json")).is_ok());
+    let (_, exists_missing) = ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_ws.join("sub/new.json"))?;
+    assert!(!exists_missing);
     let _ = fs::remove_dir_all(&base);
     Ok(())
   }

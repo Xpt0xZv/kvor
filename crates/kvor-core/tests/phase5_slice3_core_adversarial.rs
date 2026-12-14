@@ -832,3 +832,191 @@ fn vfs_partial_trust_all_5_ops_mixed_subroots_weighted_eviction_and_fallbacks() 
   let _ = KvorError::ReadOnly;
   Ok(())
 }
+
+#[cfg(windows)]
+fn win_short_path(target: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+  let dir = if target.is_dir() { target } else { target.parent().ok_or("no parent")? };
+  let arg = if target.is_dir() { Path::new(".") } else { Path::new(target.file_name().ok_or("no file name")?) };
+  let out = Command::new("cmd")
+    .args(["/C", "for", "%I", "in"])
+    .arg(format!("({})", arg.display()))
+    .args(["do", "@echo", "%~sI"])
+    .current_dir(dir)
+    .output()?;
+  if !out.status.success() {
+    return Err(format!("cmd short-path failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+  }
+  Ok(PathBuf::from(String::from_utf8(out.stdout)?.trim()))
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn windows_8_3_short_path_junction_and_secret_confinement() -> TestResult {
+  use kvor_core::{PathError, ValidatedWorkspacePath, strip_windows_verbatim_prefix};
+
+  let tmp = Tmp::new("win83")?;
+  let root = tmp.0.join("kvor long confinement base");
+  let ws = root.join("very long project workspace");
+  let sibling = root.join("very long project workspace evil");
+  let outside = root.join("outside secret folder");
+  let gone = root.join("deleted dir target");
+
+  fs::create_dir_all(ws.join("sub dir with spaces"))?;
+  fs::create_dir_all(ws.join(".git"))?;
+  fs::create_dir_all(ws.join(".docker"))?;
+  fs::create_dir_all(&sibling)?;
+  fs::create_dir_all(outside.join("sub"))?;
+  fs::create_dir_all(&gone)?;
+
+  fs::write(ws.join("ok.ts"), "export const ok = 1;\n")?;
+  fs::write(ws.join("sub dir with spaces/inner.ts"), "export const x = 2;\n")?;
+  fs::write(ws.join(".env"), "SECRET=1\n")?;
+  fs::write(ws.join(".env.production"), "PROD=1\n")?;
+  fs::write(ws.join("credentials.json"), "{}\n")?;
+  fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+  fs::write(ws.join(".docker/config.json"), "{}\n")?;
+  fs::write(sibling.join("ok.ts"), "export const evil = 1;\n")?;
+  fs::write(outside.join("secret.json"), "{}\n")?;
+
+  let junc_out = ws.join("junc_out");
+  let junc_dangling = ws.join("junc_dangling");
+  let junc_git = ws.join("junc_git");
+  let has_junc_out = make_dir_link(&outside, &junc_out);
+  let has_junc_dangling = make_dir_link(&gone, &junc_dangling);
+  let has_junc_git = make_dir_link(&ws.join(".git"), &junc_git);
+  fs::remove_dir_all(&gone)?;
+
+  let short_ws = win_short_path(&ws)?;
+  let ws_canon = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+  let res: TestResult = (|| {
+    if short_ws == ws_canon {
+      return Ok(());
+    }
+    let short_sib = win_short_path(&sibling)?;
+    let short_creds = win_short_path(&ws.join("credentials.json"))?;
+    let short_env_prod = win_short_path(&ws.join(".env.production"))?;
+    let short_docker = win_short_path(&ws.join(".docker"))?;
+
+    let al = AllowedRoots::new([&ws_canon])?;
+    assert_eq!(al.validate_workspace_dir(&short_ws)?, ws_canon);
+    assert!(al.validate_workspace_dir(&short_ws.join("sub dir with spaces")).is_ok());
+    assert!(matches!(al.validate_workspace_dir(&short_ws.join(".env")), Err(PathError::DeniedSecretPath(_))));
+    assert!(matches!(al.validate_workspace_dir(&short_sib), Err(PathError::OutsideAllowedRoots(_))));
+
+    assert_eq!(al.longest_matching_root(&short_ws.join("sub dir with spaces/missing.ts")), Some(ws_canon.clone()));
+    assert_eq!(al.longest_matching_root(&PathBuf::from(format!(r"\\?\{}", short_ws.join("ok.ts").display()))), Some(ws_canon.clone()));
+    assert_eq!(al.longest_matching_root(&short_sib.join("ok.ts")), None);
+
+    assert!(ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join("ok.ts")).is_ok());
+    for sec in [short_ws.join(".env"), short_creds, short_env_prod, short_docker.join("config.json")] {
+      assert!(matches!(ValidatedWorkspacePath::resolve(&al, &short_ws, &sec), Err(PathError::DeniedSecretPath(_))), "allowed secret `{}`", sec.display());
+    }
+    for esc in [
+      short_ws.join("../very long project workspace evil/ok.ts"),
+      short_ws.join("../very long project workspace evil/missing.ts"),
+    ] {
+      assert!(matches!(ValidatedWorkspacePath::resolve(&al, &short_ws, &esc), Err(PathError::OutsideWorkspace(_))), "accepted escape `{}`", esc.display());
+      assert!(matches!(ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &esc), Err(PathError::OutsideWorkspace(_))), "allow_missing accepted `{}`", esc.display());
+    }
+    if has_junc_out {
+      assert!(matches!(al.validate_workspace_dir(&short_ws.join("junc_out")), Err(PathError::OutsideAllowedRoots(_))));
+      assert!(matches!(al.validate_workspace_dir(&short_ws.join("junc_out/sub")), Err(PathError::OutsideAllowedRoots(_))));
+      assert_eq!(al.longest_matching_root(&short_ws.join("junc_out/secret.json")), None);
+      assert_eq!(al.longest_matching_root(&short_ws.join("junc_out/sub/missing.json")), None);
+      for esc in [
+        short_ws.join("junc_out/secret.json"),
+        short_ws.join("junc_out/missing.json"),
+        short_ws.join("junc_out/sub/missing.json"),
+        short_ws.join("junc_out/../../outside secret folder/secret.json"),
+      ] {
+        assert!(matches!(ValidatedWorkspacePath::resolve(&al, &short_ws, &esc), Err(PathError::OutsideWorkspace(_))), "accepted escape `{}`", esc.display());
+        assert!(matches!(ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &esc), Err(PathError::OutsideWorkspace(_))), "allow_missing accepted `{}`", esc.display());
+      }
+    }
+    if has_junc_dangling {
+      assert!(matches!(al.validate_workspace_dir(&short_ws.join("junc_dangling")), Err(PathError::OutsideAllowedRoots(_))));
+      assert_eq!(al.longest_matching_root(&short_ws.join("junc_dangling/missing.json")), None);
+      let esc = short_ws.join("junc_dangling/missing.json");
+      assert!(matches!(ValidatedWorkspacePath::resolve(&al, &short_ws, &esc), Err(PathError::OutsideWorkspace(_))));
+      assert!(matches!(ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &esc), Err(PathError::OutsideWorkspace(_))));
+    }
+    if has_junc_git {
+      assert!(matches!(ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join("junc_git/HEAD")), Err(PathError::DeniedSecretPath(_))));
+      assert!(matches!(ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_ws.join("junc_git/new.json")), Err(PathError::OutsideWorkspace(_))));
+    }
+    assert!(matches!(ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_docker.join("new.json")), Err(PathError::DeniedSecretPath(_))));
+    let (new_vp, exists) = ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_ws.join("sub dir with spaces/brand_new/file.ts"))?;
+    assert!(!exists && new_vp.canonical().starts_with(&ws_canon));
+    Ok(())
+  })();
+  let _ = fs::remove_dir(&junc_out);
+  let _ = fs::remove_dir(&junc_dangling);
+  let _ = fs::remove_dir(&junc_git);
+  res
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_8_3_short_path_vfs_session_confinement() -> TestResult {
+  use kvor_core::{PathError, strip_windows_verbatim_prefix};
+
+  let tmp = Tmp::new("win83vfs")?;
+  let root = tmp.0.join("vfs long parent dir");
+  let ws = root.join("vfs very long workspace");
+  let outside = root.join("outside sibling secret");
+  fs::create_dir_all(ws.join("sub dir with spaces"))?;
+  fs::create_dir_all(&outside)?;
+  fs::write(ws.join("ok.ts"), "export const a = 1;\n")?;
+  fs::write(ws.join("sub dir with spaces/b.ts"), "export const b = 2;\n")?;
+  fs::write(ws.join(".env"), "TOKEN=secret\n")?;
+  fs::write(outside.join("secret.ts"), "export const s = 3;\n")?;
+  let junc = ws.join("junc_out");
+  let has_junc = make_dir_link(&outside, &junc);
+
+  let short_ws = win_short_path(&ws)?;
+  let ws_canon = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+  let spawner: Arc<CustomSpawner> = Arc::new(|_, subroot, _| Err(KvorError::Io(subroot.to_path_buf(), io::Error::other("no spawn"))));
+  let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws_canon])?, &short_ws, spawner, 1 << 20)?;
+
+  let res: TestResult = (|| {
+    let ok_a = short_ws.join("ok.ts");
+    let ok_b = ws_canon.join("sub dir with spaces/b.ts");
+    assert_eq!(sess.resolve_call_workspace(Some(&short_ws), &[&ok_a, &ok_b])?, ws_canon);
+    assert_eq!(sess.resolve_call_workspace(None, &[&ok_a, &ok_b])?, ws_canon);
+
+    let out_ex = short_ws.join("../outside sibling secret/secret.ts");
+    let out_mi = short_ws.join("../outside sibling secret/missing.ts");
+    assert!(matches!(sess.resolve_call_workspace(Some(&short_ws), &[&out_ex]), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+    assert!(matches!(sess.resolve_call_workspace(Some(&short_ws), &[&out_mi]), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+    assert!(matches!(sess.resolve_call_workspace(None, &[&out_ex]), Err(KvorError::Path(PathError::OutsideAllowedRoots(_)))));
+    assert!(matches!(sess.resolve_call_workspace(None, &[&out_mi]), Err(KvorError::Path(PathError::OutsideAllowedRoots(_)))));
+
+    let env_p = short_ws.join(".env");
+    let opts = CallOptions { workspace: Some(&short_ws), wait_ready_ms: None };
+    assert!(matches!(sess.get_diagnostics_with(Some(std::slice::from_ref(&env_p)), None, opts), Err(KvorError::Path(PathError::DeniedSecretPath(_)))));
+    assert!(matches!(sess.get_diagnostics_with(Some(std::slice::from_ref(&env_p)), None, CallOptions::default()), Err(KvorError::Path(PathError::DeniedSecretPath(_)))));
+    assert!(matches!(sess.file_outline_with(&env_p, 10, opts), Err(KvorError::Path(PathError::DeniedSecretPath(_)))));
+    assert!(matches!(
+      sess.validate_edit_with(&out_mi, None, Some("x"), true, false, opts),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+    ));
+
+    if has_junc {
+      let j_ex = short_ws.join("junc_out/secret.ts");
+      let j_mi = short_ws.join("junc_out/missing.ts");
+      assert!(matches!(sess.resolve_call_workspace(Some(&short_ws), &[&j_ex]), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+      assert!(matches!(sess.resolve_call_workspace(Some(&short_ws), &[&j_mi]), Err(KvorError::Path(PathError::OutsideWorkspace(_)))));
+      assert!(matches!(sess.resolve_call_workspace(None, &[&j_ex]), Err(KvorError::Path(PathError::OutsideAllowedRoots(_)))));
+      assert!(matches!(sess.resolve_call_workspace(None, &[&j_mi]), Err(KvorError::Path(PathError::OutsideAllowedRoots(_)))));
+      assert!(matches!(
+        sess.validate_edit_with(&j_mi, None, Some("x"), true, false, opts),
+        Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+      ));
+    }
+    Ok(())
+  })();
+  sess.shutdown();
+  let _ = fs::remove_dir(&junc);
+  res
+}

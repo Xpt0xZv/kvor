@@ -679,6 +679,21 @@ mod tests {
     fs::write(&ok_f, "{\"ok\": true}\n")?; fs::write(&bad_f, "{\"bad\": }\n")?; fs::write(&env_f, "K=1\n")?;
     assert_eq!(run_doctor().len(), ToolId::ALL.len());
     assert!(matches!(run_check(&t.0, &[env_f]), Err(KvorError::Path(PathError::DeniedSecretPath(_)))));
+    #[cfg(windows)]
+    {
+      let long_ws = t.0.join("windows long workspace folder");
+      fs::create_dir_all(&long_ws)?;
+      fs::write(long_ws.join(".env"), "K=1\n")?;
+      let short_out = std::process::Command::new("cmd")
+        .args(["/C", "for %I in (.) do @echo %~sI"])
+        .current_dir(&long_ws)
+        .output()?;
+      let short_ws = PathBuf::from(String::from_utf8(short_out.stdout)?.trim());
+      assert!(matches!(
+        run_check(&short_ws, &[short_ws.join(".env")]),
+        Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+      ));
+    }
     assert!(matches!(run_check(&t.0, &[PathBuf::from(r"\\192.0.2.9\share\x.json")]), Err(KvorError::Path(PathError::OutsideAllowedRoots(_)))));
     let sub_ws = t.0.join("nested");
     fs::create_dir_all(&sub_ws)?;

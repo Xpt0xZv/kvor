@@ -1573,7 +1573,7 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
 
     // 0-byte uncompressed payload inside valid .gz fails closed
     let zero_file = tmp.0.join("empty.raw");
-    fs::write(&zero_file, &[])?;
+    fs::write(&zero_file, [])?;
     let zero_gz = Command::new(&gzip).arg("-c").arg(&zero_file).output()?;
     assert!(zero_gz.status.success());
     let zero_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&zero_gz.stdout)).leak();
