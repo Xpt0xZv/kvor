@@ -60,15 +60,40 @@ pub fn classify_diagnostic_delta<S: ::std::hash::BuildHasher>(
   speculative: &[NormalizedDiagnostic],
   extra_buffers: &HashMap<String, TextBuffer, S>,
 ) -> (Vec<NormalizedDiagnostic>, usize, usize) {
+  let mut base_targets = HashMap::with_capacity(usize::from(base_target_buf.is_some()));
+  if let Some(base) = base_target_buf {
+    base_targets.insert(target_file, base);
+  }
+  let spec_targets = HashMap::from([(target_file, spec_target_buf)]);
+  classify_diagnostic_delta_multi(&base_targets, &spec_targets, baseline, speculative, extra_buffers)
+}
+
+#[must_use]
+pub fn classify_diagnostic_delta_multi<S1, S2, S3>(
+  base_targets: &HashMap<&str, &TextBuffer, S1>,
+  spec_targets: &HashMap<&str, &TextBuffer, S2>,
+  baseline: &[NormalizedDiagnostic],
+  speculative: &[NormalizedDiagnostic],
+  extra_buffers: &HashMap<String, TextBuffer, S3>,
+) -> (Vec<NormalizedDiagnostic>, usize, usize)
+where
+  S1: ::std::hash::BuildHasher,
+  S2: ::std::hash::BuildHasher,
+  S3: ::std::hash::BuildHasher,
+{
   let mut bag: HashMap<DiagFingerprint, usize> = HashMap::new();
   for diag in baseline {
-    if diag.file == target_file && base_target_buf.is_none() { continue; }
-    let buf = if diag.file == target_file { base_target_buf } else { extra_buffers.get(&diag.file) };
+    let f = diag.file.as_str();
+    if spec_targets.contains_key(f) && !base_targets.contains_key(f) {
+      continue;
+    }
+    let buf = base_targets.get(f).copied().or_else(|| extra_buffers.get(f));
     *bag.entry(diagnostic_fingerprint(buf, diag)).or_insert(0) += 1;
   }
   let (mut introduced, mut pre_existing_count) = (Vec::new(), 0usize);
   for diag in speculative {
-    let buf = if diag.file == target_file { Some(spec_target_buf) } else { extra_buffers.get(&diag.file) };
+    let f = diag.file.as_str();
+    let buf = spec_targets.get(f).copied().or_else(|| extra_buffers.get(f));
     if let Some(rem) = bag.get_mut(&diagnostic_fingerprint(buf, diag)).filter(|c| **c > 0) {
       *rem -= 1;
       pre_existing_count += 1;
@@ -119,5 +144,33 @@ mod tests {
     ];
     let (intro, resolved, pre) = classify_diagnostic_delta("src/a.py", Some(&base_a), &base_ds, &spec_a, &spec_ds, &extras);
     assert_eq!((intro.len(), resolved, pre, intro[0].file.as_str(), intro[1].file.as_str()), (2, 1, 1, "src/a.py", "src/b.py"));
+  }
+
+  #[test]
+  fn classify_diagnostic_delta_multi_handles_shifted_and_new_files() {
+    let base_a = TextBuffer::new("fn a() {}\n");
+    let spec_a = TextBuffer::new("// header\nfn a() {}\n");
+    let base_b = TextBuffer::new("fn b() {}\n");
+    let spec_b = TextBuffer::new("// moved\nfn b() {}\nfn b2() {}\n");
+    let spec_c = TextBuffer::new("fn c_new() {}\n");
+    let extras = HashMap::from([("src/d.rs".to_owned(), TextBuffer::new("fn d() {}\n"))]);
+
+    let base_targets = HashMap::from([("src/a.rs", &base_a), ("src/b.rs", &base_b)]);
+    let spec_targets = HashMap::from([("src/a.rs", &spec_a), ("src/b.rs", &spec_b), ("src/c.rs", &spec_c)]);
+    let base_ds = vec![
+      mk_diag("src/a.rs", 1, 0, 4, "rust-analyzer", Some("E1"), "pre_a"),
+      mk_diag("src/b.rs", 1, 0, 4, "rust-analyzer", Some("E2"), "resolved_b"),
+      mk_diag("src/c.rs", 1, 0, 4, "rust-analyzer", Some("E0"), "ignore_new_base"),
+      mk_diag("src/d.rs", 1, 0, 4, "rust-analyzer", Some("E4"), "extra_pre"),
+    ];
+    let spec_ds = vec![
+      mk_diag("src/a.rs", 2, 10, 14, "rust-analyzer", Some("E1"), "pre_a"),
+      mk_diag("src/b.rs", 3, 20, 24, "rust-analyzer", Some("E3"), "new_b"),
+      mk_diag("src/c.rs", 1, 0, 4, "rust-analyzer", Some("E5"), "new_c"),
+      mk_diag("src/d.rs", 1, 0, 4, "rust-analyzer", Some("E4"), "extra_pre"),
+    ];
+    let (intro, resolved, pre) = classify_diagnostic_delta_multi(&base_targets, &spec_targets, &base_ds, &spec_ds, &extras);
+    assert_eq!((intro.len(), resolved, pre), (2, 1, 2));
+    assert_eq!((intro[0].file.as_str(), intro[1].file.as_str()), ("src/b.rs", "src/c.rs"));
   }
 }

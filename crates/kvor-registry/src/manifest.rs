@@ -11,13 +11,15 @@ pub enum ManagedTool {
   Svol,
   Ruff,
   Ty,
+  Biome,
+  Taplo,
 }
 
 impl ManagedTool {
   /// All managed tools in canonical display order.
-  pub const ALL: [Self; 4] = [Self::Tvek, Self::Svol, Self::Ruff, Self::Ty];
+  pub const ALL: [Self; 6] = [Self::Tvek, Self::Svol, Self::Ruff, Self::Ty, Self::Biome, Self::Taplo];
 
-  /// Parses a canonical tool name (`tvek`, `svol`, `ruff`, `ty`).
+  /// Parses a canonical tool name (`tvek`, `svol`, `ruff`, `ty`, `biome`, `taplo`).
   #[must_use]
   pub fn parse(name: &str) -> Option<Self> {
     match name {
@@ -25,6 +27,8 @@ impl ManagedTool {
       "svol" => Some(Self::Svol),
       "ruff" => Some(Self::Ruff),
       "ty" => Some(Self::Ty),
+      "biome" => Some(Self::Biome),
+      "taplo" => Some(Self::Taplo),
       _ => None,
     }
   }
@@ -37,6 +41,8 @@ impl ManagedTool {
       Self::Svol => "svol",
       Self::Ruff => "ruff",
       Self::Ty => "ty",
+      Self::Biome => "biome",
+      Self::Taplo => "taplo",
     }
   }
 
@@ -49,6 +55,8 @@ impl ManagedTool {
         Self::Svol => "svol.exe",
         Self::Ruff => "ruff.exe",
         Self::Ty => "ty.exe",
+        Self::Biome => "biome.exe",
+        Self::Taplo => "taplo.exe",
       }
     } else {
       self.bin_name()
@@ -63,6 +71,8 @@ impl ManagedTool {
       Self::Svol => "0.1.0",
       Self::Ruff => "0.17.7",
       Self::Ty => "1.4.0",
+      Self::Biome => "2.6.11",
+      Self::Taplo => "0.10.0",
     }
   }
 }
@@ -72,6 +82,8 @@ impl ManagedTool {
 pub enum ArchiveFormat {
   TarGz,
   Zip,
+  RawBinary,
+  Gzip,
 }
 
 /// Exact pinned artifact coordinates and cryptographic digest.
@@ -85,8 +97,8 @@ pub struct ArtifactSpec {
   pub sha256: &'static str,
 }
 
-/// Compiled-in pinned manifest for all 4 managed tools across 6 targets.
-pub const MANIFEST: [ArtifactSpec; 24] = [
+/// Compiled-in pinned manifest for all 6 managed tools across 6 targets.
+pub const MANIFEST: [ArtifactSpec; 36] = [
   // tvek 0.1.6
   ArtifactSpec {
     tool: ManagedTool::Tvek,
@@ -283,6 +295,104 @@ pub const MANIFEST: [ArtifactSpec; 24] = [
     url: "https://github.com/astral-sh/ty/releases/download/1.4.0/ty-aarch64-pc-windows-msvc.zip",
     sha256: "99171d1e1176c5ccca7e35e54f8af5697b8a8b9e38da467ab6bb5b09fef60a0e",
   },
+  // biome 2.6.11
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "aarch64-apple-darwin",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-darwin-arm64",
+    sha256: "d8242c51befc5685867cf6d103455e67a54a3de203f2287887806a95352f3f2b",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "x86_64-apple-darwin",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-darwin-x64",
+    sha256: "5f0719892639cbc60736db80f904a17dfbe678ac8828400c2aa6f568cae2f8ed",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "aarch64-unknown-linux-gnu",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-arm64",
+    sha256: "d79702c12ec362865d8865a0ab4932797bb337bf3ab71377180bd7a174a0057e",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "x86_64-unknown-linux-gnu",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64",
+    sha256: "c94c3ec02725db5bbeef2904990238f0321e8ba7c6a9f98b94f294719b0d3173",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "aarch64-pc-windows-msvc",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-win32-arm64.exe",
+    sha256: "ff540c335813319ad8e1b6f060b29aada0868199ba3f2d4ccc8a0f348289a186",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "x86_64-pc-windows-msvc",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-win32-x64.exe",
+    sha256: "e9d5bfdb7fbcad553b1b3633b2001c6bba7d0c231c59618aaca8e749d3b7eb07",
+  },
+  // taplo 0.10.0
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "aarch64-apple-darwin",
+    format: ArchiveFormat::Gzip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-aarch64.gz",
+    sha256: "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "x86_64-apple-darwin",
+    format: ArchiveFormat::Gzip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-x86_64.gz",
+    sha256: "898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "aarch64-unknown-linux-gnu",
+    format: ArchiveFormat::Gzip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-aarch64.gz",
+    sha256: "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "x86_64-unknown-linux-gnu",
+    format: ArchiveFormat::Gzip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz",
+    sha256: "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "aarch64-pc-windows-msvc",
+    format: ArchiveFormat::Zip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-aarch64.zip",
+    sha256: "65a50c5d3b78f6014e6bc6d64eb6dc1d4992bc236589c9bb29e5609fc3454674",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Taplo,
+    version: "0.10.0",
+    target: "x86_64-pc-windows-msvc",
+    format: ArchiveFormat::Zip,
+    url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-x86_64.zip",
+    sha256: "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9",
+  },
 ];
 
 /// Returns the supported host target triple for the current build, or `None` if unsupported.
@@ -342,14 +452,26 @@ pub fn validate_pinned_url(url: &str) -> Result<(), RegistryError> {
   let Some((authority, path)) = rest.split_once('/') else {
     return Err(RegistryError::InvalidUrl("URL must include an artifact path".into()));
   };
-  if authority.contains('@') || authority.contains(':') {
-    return Err(RegistryError::InvalidUrl("URL must not contain userinfo or port override".into()));
+  if authority.contains('@') || authority.contains(':') || authority.contains('%') {
+    return Err(RegistryError::InvalidUrl("URL must not contain userinfo, port override, or percent-encoding in authority".into()));
   }
   if !authority.eq_ignore_ascii_case("github.com") {
     return Err(RegistryError::InvalidUrl("URL host must strictly be github.com".into()));
   }
-  if path.is_empty() || path.split('/').any(|seg| seg.is_empty() || seg == "..") {
-    return Err(RegistryError::InvalidUrl("URL contains empty or `..` path segment".into()));
+  if path.is_empty() || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+    return Err(RegistryError::InvalidUrl("URL contains empty, `.`, or `..` path segment".into()));
+  }
+  let bytes = path.as_bytes();
+  let mut idx = 0usize;
+  while idx < bytes.len() {
+    if bytes[idx] == b'%' {
+      if bytes.get(idx..idx + 3) != Some(b"%40") {
+        return Err(RegistryError::InvalidUrl("URL contains disallowed percent-encoding".into()));
+      }
+      idx += 3;
+      continue;
+    }
+    idx += 1;
   }
   Ok(())
 }
@@ -388,10 +510,20 @@ mod tests {
       "https://github.com.evil.com/org/repo/releases/download/v1/tool.tar.gz",
       "https://raw.githubusercontent.com/org/repo/main/tool.tar.gz",
       "https://user@github.com/org/repo/releases/download/v1/tool.tar.gz",
+      "https://user%40github.com/org/repo/releases/download/v1/tool.tar.gz",
       "https://github.com:443/org/repo/releases/download/v1/tool.tar.gz",
       "https://github.com/org/repo/releases/download/v1/tool.tar.gz?x=1",
       "https://github.com/org/repo/releases/download/v1/tool.tar.gz#frag",
       "https://github.com/org/repo/../../evil.tar.gz",
+      "https://github.com/org/repo/./evil.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%2e%2e/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%2f/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%2F/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%5c/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%00/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/%2540/tool.tar.gz",
+      "https://github.com/org/repo/releases/download/v1/tool%4",
+      "https://github.com/org/repo/releases/download/v1/tool%",
       "https://github.com/org/repo/releases/download/v1/tool.tar.gz ",
       "https://github.com/org/repo/releases/download/v1/tool\x00.tar.gz",
       "https://github.com/org/repo/releases/download/v1/tool\n.tar.gz",
@@ -403,5 +535,6 @@ mod tests {
       assert!(validate_pinned_url(url).is_err(), "accepted unsafe url: {url}");
     }
     assert!(validate_pinned_url("https://GitHub.com/astral-sh/ruff/releases/download/0.17.7/ruff-x86_64-unknown-linux-gnu.tar.gz").is_ok());
+    assert!(validate_pinned_url("https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64").is_ok());
   }
 }

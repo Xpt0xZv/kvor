@@ -4,7 +4,7 @@ use kvor_core::{
   path::{file_uri_to_path_with_roots, is_secret_or_vcs_path},
   has_reserved_device_name, path_to_file_uri, run_check, toolchain::resolve_tool_in_dirs,
 };
-use std::{fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 struct Tmp(PathBuf);
@@ -40,7 +40,7 @@ fn confinement_traversal_junctions_secrets_and_binary() -> Result<(), Box<dyn st
 
   let (esc, junc) = (o.0.join("esc_host_dir"), ws.join("junc"));
   fs::create_dir_all(&esc)?; fs::write(esc.join("leak_probe.json"), "{}\n")?;
-  #[cfg(windows)] let ok_l = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junc).arg(&esc).output().is_ok_and(|r| r.status.success());
+  #[cfg(windows)] let ok_l = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junc).arg(&esc).output().is_ok_and(|r| r.status.success());
   #[cfg(unix)] let ok_l = std::os::unix::fs::symlink(&esc, &junc).is_ok();
   if ok_l {
     let je = ValidatedWorkspacePath::resolve(&al, &ws, &junc.join("leak_probe.json")).expect_err("junction escape");

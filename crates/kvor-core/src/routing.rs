@@ -4,7 +4,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const ROUTABLE_LANG_COUNT: usize = 6;
+pub const ROUTABLE_LANG_COUNT: usize = 14;
+
+const JS_TS_TOOLS: &[ToolId] = &[ToolId::Biome, ToolId::TypeScriptLanguageServer];
+const JS_TS_SEMANTIC: &[ToolId] = &[ToolId::TypeScriptLanguageServer, ToolId::Biome];
+const JS_TS_FIXER: &[ToolId] = &[ToolId::Biome, ToolId::TypeScriptLanguageServer];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RouteSpec {
@@ -33,6 +37,34 @@ pub fn route_path(path: &Path) -> Option<(RouteSpec, String)> {
     },
     "rs" => single_route(&[ToolId::RustAnalyzer], "rust"),
     "go" => single_route(&[ToolId::Gopls], "go"),
+    "ts" | "mts" | "cts" => RouteSpec {
+      tools: JS_TS_TOOLS,
+      lang: "typescript",
+      semantic: JS_TS_SEMANTIC,
+      fixer: JS_TS_FIXER,
+    },
+    "tsx" => RouteSpec {
+      tools: JS_TS_TOOLS,
+      lang: "typescriptreact",
+      semantic: JS_TS_SEMANTIC,
+      fixer: JS_TS_FIXER,
+    },
+    "js" | "mjs" | "cjs" => RouteSpec {
+      tools: JS_TS_TOOLS,
+      lang: "javascript",
+      semantic: JS_TS_SEMANTIC,
+      fixer: JS_TS_FIXER,
+    },
+    "jsx" => RouteSpec {
+      tools: JS_TS_TOOLS,
+      lang: "javascriptreact",
+      semantic: JS_TS_SEMANTIC,
+      fixer: JS_TS_FIXER,
+    },
+    "css" => single_route(&[ToolId::Biome], "css"),
+    "toml" => single_route(&[ToolId::Taplo], "toml"),
+    "svelte" => single_route(&[ToolId::SvelteServer], "svelte"),
+    "astro" => single_route(&[ToolId::AstroLs], "astro"),
     _ => return None,
   };
   Some((spec, ext))
@@ -46,6 +78,11 @@ pub const fn root_markers(tool: ToolId) -> &'static [&'static str] {
     ToolId::Ty => &["ty.toml", "pyproject.toml"],
     ToolId::RustAnalyzer => &["Cargo.toml"],
     ToolId::Gopls => &["go.mod", "go.work"],
+    ToolId::Biome => &["biome.json", "biome.jsonc", "package.json"],
+    ToolId::Taplo => &[".taplo.toml", "taplo.toml"],
+    ToolId::TypeScriptLanguageServer => &["tsconfig.json", "jsconfig.json", "package.json"],
+    ToolId::SvelteServer => &["svelte.config.js", "svelte.config.ts", "svelte.config.mjs", "tsconfig.json", "package.json"],
+    ToolId::AstroLs => &["astro.config.mjs", "astro.config.ts", "astro.config.js", "tsconfig.json", "package.json"],
   }
 }
 
@@ -108,11 +145,30 @@ mod tests {
     for (name, tool, lang) in [
       ("a.json", ToolId::Tvek, "json"), ("a.jsonc", ToolId::Tvek, "jsonc"), ("a.xsd", ToolId::Svol, "xml"),
       ("a.rs", ToolId::RustAnalyzer, "rust"), ("a.go", ToolId::Gopls, "go"),
+      ("a.css", ToolId::Biome, "css"), ("Cargo.toml", ToolId::Taplo, "toml"),
+      ("App.svelte", ToolId::SvelteServer, "svelte"), ("index.astro", ToolId::AstroLs, "astro"),
     ] {
       let spec = route_path(Path::new(name)).ok_or(name)?.0;
       assert_eq!((spec.tools, spec.lang), (&[tool][..], lang));
     }
-    for deferred in ["a.ts", "a.tsx", "a.js", "a.mjs", "a.cjs", "a.jsx", "a.c", "a.h", "a.cc", "a.cpp", "a.hpp", "a.java"] {
+    for (name, lang) in [
+      ("a.ts", "typescript"), ("a.mts", "typescript"), ("a.cts", "typescript"),
+      ("a.tsx", "typescriptreact"), ("A.TSX", "typescriptreact"),
+      ("a.js", "javascript"), ("a.mjs", "javascript"), ("a.cjs", "javascript"),
+      ("a.jsx", "javascriptreact"),
+    ] {
+      let spec = route_path(Path::new(name)).ok_or(name)?.0;
+      assert_eq!(
+        (spec.tools, spec.lang, spec.semantic, spec.fixer),
+        (
+          &[ToolId::Biome, ToolId::TypeScriptLanguageServer][..],
+          lang,
+          &[ToolId::TypeScriptLanguageServer, ToolId::Biome][..],
+          &[ToolId::Biome, ToolId::TypeScriptLanguageServer][..],
+        )
+      );
+    }
+    for deferred in ["a.c", "a.h", "a.cc", "a.cpp", "a.hpp", "a.java"] {
       assert!(route_path(Path::new(deferred)).is_none(), "deferred extension {deferred} must not route");
     }
 
@@ -120,9 +176,15 @@ mod tests {
     let root = std::env::temp_dir().join(format!("kv-rt-{}-{nonce}", std::process::id()));
     let ws = root.join("ws");
     fs::create_dir_all(ws.join("services/auth/src"))?; fs::create_dir_all(ws.join("services/go_svc/cmd"))?;
+    fs::create_dir_all(ws.join("apps/web/src"))?;
     fs::write(root.join("pyproject.toml"), b"[project]\n")?;
     fs::write(ws.join("services/pyproject.toml"), b"[project]\n")?;
     fs::write(ws.join("services/auth/ruff.toml"), b"line-length = 100\n")?;
+    fs::write(ws.join("apps/web/biome.json"), b"{}\n")?;
+    fs::write(ws.join("apps/web/tsconfig.json"), b"{}\n")?;
+    fs::write(ws.join("apps/web/svelte.config.js"), b"export default {};\n")?;
+    fs::write(ws.join("apps/web/astro.config.mjs"), b"export default {};\n")?;
+    fs::write(ws.join("apps/web/.taplo.toml"), b"[formatting]\n")?;
 
     let allowed = AllowedRoots::new([&ws])?;
     let ws_canon = allowed.validate_workspace_dir(&ws)?;
@@ -130,6 +192,10 @@ mod tests {
     assert_eq!(resolve_subroot(&allowed, &ws_canon, &py_file, ToolId::Ruff), ws_canon.join("services/auth"));
     assert_eq!(resolve_subroot(&allowed, &ws_canon, &py_file, ToolId::Ty), ws_canon.join("services"));
     assert_eq!(resolve_subroot(&allowed, &ws_canon, &py_file, ToolId::Tvek), ws_canon);
+    let web_file = ws_canon.join("apps/web/src/index.ts");
+    for tool in [ToolId::Biome, ToolId::TypeScriptLanguageServer, ToolId::SvelteServer, ToolId::AstroLs, ToolId::Taplo] {
+      assert_eq!(resolve_subroot(&allowed, &ws_canon, &web_file, tool), ws_canon.join("apps/web"));
+    }
 
     let outside_cfg = root.join("outside_go.mod");
     fs::write(&outside_cfg, b"module evil\n")?;

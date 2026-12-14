@@ -247,3 +247,78 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
   assert_eq!(load_store(&kvor_dir)?, Vec::<String>::new());
   Ok(())
 }
+
+#[test]
+fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn std::error::Error>> {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let root = Tmp::new()?;
+  let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
+  fs::create_dir_all(&ws_a)?;
+  fs::create_dir_all(&ws_b)?;
+  fs::create_dir_all(&stats_dir)?;
+  fs::write(ws_a.join("a.json"), "{\"x\":1}")?;
+  fs::write(ws_b.join("b.json"), "{\"y\":2}\n")?;
+  fs::write(ws_b.join("README.md"), "# readme\n")?;
+
+  let mut mcp = Command::new(bin)
+    .env("KVOR_STATS_DIR", &stats_dir)
+    .args(["mcp", "--workspace"])
+    .arg(&ws_a)
+    .arg("--allowed-root")
+    .arg(&ws_a)
+    .arg("--allowed-root")
+    .arg(&ws_b)
+    .arg("--read-only")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+
+  if let Some(mut si) = mcp.stdin.take() {
+    for req in [
+      rpc_request(1, "initialize", obj([("protocolVersion", "2025-06-18".into())])),
+      rpc_request(2, "tools/list", obj(Vec::<(&str, JsonValue)>::new())),
+      rpc_request(3, "tools/call", obj([("name", "apply_safe_fixes".into()), ("arguments", obj([("path", "a.json".into())]))])),
+      rpc_request(4, "tools/call", obj([("name", "validate_edit".into()), ("arguments", obj([("file", "a.json".into()), ("full_content", "{\"x\":2}\n".into()), ("write_if_clean", true.into())]))])),
+    ] {
+      si.write_all(to_json_string(&req).as_bytes())?;
+      si.write_all(b"\n")?;
+    }
+    if resolve_tool(ToolId::Tvek).is_some() {
+      let req_dry = rpc_request(5, "tools/call", obj([("name", "validate_edit".into()), ("arguments", obj([("file", "a.json".into()), ("full_content", "{\"x\":2}\n".into()), ("write_if_clean", false.into())]))]));
+      let req_diff = rpc_request(6, "tools/call", obj([("name", "get_diagnostics".into()), ("arguments", obj([("paths", JsonValue::Array(vec!["README.md".into(), "b.json".into()])), ("workspace", ws_b.display().to_string().into())]))]));
+      for req in [req_dry, req_diff] {
+        si.write_all(to_json_string(&req).as_bytes())?;
+        si.write_all(b"\n")?;
+      }
+    }
+    si.flush()?;
+  }
+  let out = mcp.wait_with_output()?;
+  assert!(out.status.success() && out.stderr.is_empty());
+  let replies: Vec<JsonValue> = String::from_utf8(out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
+  let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instructions")?;
+  assert!(instr.contains("Read-only mode"));
+  let tools = replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).ok_or("tools")?;
+  assert_eq!(tools.len(), 5);
+
+  let parse_tc = |r: &JsonValue| -> Result<(bool, JsonValue), Box<dyn std::error::Error>> {
+    let res = r.get("result").ok_or("res")?;
+    let t = res.get("content").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("txt")?;
+    Ok((res.get("isError").and_then(JsonValue::as_bool).unwrap_or(false), parse_json_bytes(t.as_bytes())?))
+  };
+  let (e3, p3) = parse_tc(&replies[2])?;
+  assert!(e3 && p3.get("error").and_then(JsonValue::as_str) == Some("read_only"));
+  let (e4, p4) = parse_tc(&replies[3])?;
+  assert!(e4 && p4.get("error").and_then(JsonValue::as_str) == Some("read_only"));
+  assert_eq!(fs::read_to_string(ws_a.join("a.json"))?, "{\"x\":1}");
+
+  if resolve_tool(ToolId::Tvek).is_some() {
+    let (e5, p5) = parse_tc(&replies[4])?;
+    assert!(!e5 && p5.get("clean").and_then(JsonValue::as_bool) == Some(true) && p5.get("committed").and_then(JsonValue::as_bool) == Some(false));
+    let (e6, p6) = parse_tc(&replies[5])?;
+    assert!(!e6 && p6.get("checked_files").and_then(JsonValue::as_u64) == Some(1) && p6.get("skipped_files").and_then(JsonValue::as_u64) == Some(1));
+    assert!(p6.get("counts").is_some() && p6.get("server_status").is_some());
+  }
+  Ok(())
+}

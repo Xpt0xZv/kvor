@@ -2,7 +2,7 @@
 use kvor_core::{AllowedRoots, CustomSpawner, HunkEdit, KvorError, PathError, ToolId, WorkspaceSession, resolve_tool};
 use kvor_json::{JsonValue, framing::{read_content_length_frame, write_content_length_frame}, obj, parse_json, rpc_notification, rpc_response_ok};
 use kvor_lsp::{LspServerHandle, LspSpawnConfig};
-use std::{collections::HashMap, fs, io::{self, BufReader, Cursor, Read, Write}, panic::{AssertUnwindSafe, catch_unwind}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender}}, thread, time::{Duration, Instant}};
+use std::{collections::HashMap, fs, io::{self, BufReader, Cursor, Read, Write}, panic::{AssertUnwindSafe, catch_unwind}, path::{Path, PathBuf}, sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender}}, thread, time::{Duration, Instant}};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 type EvLog = Arc<Mutex<Vec<(String, Option<i64>, String)>>>;
@@ -80,7 +80,7 @@ fn set_workspace_confinement_escapes_and_no_host_oracle() -> R {
   let t = Tmp::new("cf")?;
   let (ws, od, of, jn) = (t.0.join("ws"), t.0.join("secret_out_dir"), t.0.join("secret_out_file.json"), t.0.join("ws/jn"));
   fs::create_dir_all(&ws)?; fs::create_dir_all(&od)?; fs::write(ws.join("a.json"), "{}\n")?; fs::write(&of, "{}\n")?;
-  #[cfg(windows)] let lk = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&jn).arg(&od).output().is_ok_and(|o| o.status.success());
+  #[cfg(windows)] let lk = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&jn).arg(&od).output().is_ok_and(|o| o.status.success());
   #[cfg(unix)] let lk = std::os::unix::fs::symlink(&od, &jn).is_ok();
   let s = WorkspaceSession::new(AllowedRoots::new([&ws])?, &ws)?;
   let orig = s.active_workspace();
