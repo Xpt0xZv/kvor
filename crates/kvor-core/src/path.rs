@@ -409,14 +409,8 @@ pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
   Some(segs.into_iter().collect())
 }
 
-#[cfg(windows)]
 pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
-  lex_starts_with(child, base) || windows_canon_ancestor_starts_with(child, base)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
-  lex_starts_with(child, base)
+  lex_starts_with(child, base) || canon_prefix_starts_with(child, base)
 }
 
 #[cfg(windows)]
@@ -429,36 +423,55 @@ fn same_windows_root_prefix(a: &Path, b: &Path) -> bool {
   }
 }
 
-/// Resolves Windows 8.3 short paths (e.g. `RUNNER~1`) against canonicalized `base` without
-/// relaxing symlink/junction confinement or leaking host existence oracles outside `base`.
-#[cfg(windows)]
-fn windows_canon_ancestor_starts_with(child: &Path, base: &Path) -> bool {
+/// Resolves OS path aliases above/at `base` (Windows 8.3 short paths such as `RUNNER~1`,
+/// macOS `/var` -> `/private/var`) without crossing symlinks or junctions at or below `base`
+/// and without leaking host existence oracles outside `base`.
+fn canon_prefix_starts_with(child: &Path, base: &Path) -> bool {
   let child_clean = strip_windows_verbatim_prefix(child);
   let base_clean = strip_windows_verbatim_prefix(base);
   let Some(lex) = lex_norm(&child_clean) else {
     return false;
   };
-  if !lex.is_absolute() || !same_windows_root_prefix(&lex, &base_clean) {
+  if !lex.is_absolute() {
     return false;
   }
-  let mut cur = lex.as_path();
-  loop {
-    match fs::symlink_metadata(cur) {
+  #[cfg(windows)]
+  if !same_windows_root_prefix(&lex, &base_clean) {
+    return false;
+  }
+
+  let mut prefix = PathBuf::new();
+  let mut matched_base = false;
+  for comp in lex.components() {
+    prefix.push(comp);
+    if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+      continue;
+    }
+    match fs::symlink_metadata(&prefix) {
       Ok(m) => {
-        if m.file_type().is_symlink() {
+        let is_sym = m.file_type().is_symlink();
+        if matched_base {
+          if is_sym {
+            return false;
+          }
+          continue;
+        }
+        #[cfg(windows)]
+        if is_sym {
           return false;
         }
-        return canon_clean(cur).is_ok_and(|canon| lex_starts_with(&canon, &base_clean));
+        if !is_sym
+          && canon_clean(&prefix)
+            .is_ok_and(|canon| lex_starts_with(&canon, &base_clean) && lex_starts_with(&base_clean, &canon))
+        {
+          matched_base = true;
+        }
       }
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        let Some(parent) = cur.parent() else {
-          return false;
-        };
-        cur = parent;
-      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => return matched_base,
       Err(_) => return false,
     }
   }
+  matched_base
 }
 
 fn lex_starts_with(child: &Path, base: &Path) -> bool {

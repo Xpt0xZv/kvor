@@ -3201,8 +3201,16 @@ mod tests {
     ));
     if linked {
       assert!(matches!(
-        sess.get_diagnostics_with(None, Some(&sym_to_ws2.join("b.json")), CallOptions::default()),
+        sess.get_diagnostics_with(None, Some(&ws1_c.join("link_ws2/b.json")), CallOptions::default()),
         Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+      ));
+      assert!(matches!(
+        sess.get_diagnostics_with(None, Some(&sym_to_ws2.join("b.json")), CallOptions { workspace: Some(&ws1), wait_ready_ms: None }),
+        Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+      ));
+      assert!(matches!(
+        sess.get_diagnostics_with(None, Some(&sym_to_ws2.join("b.json")), CallOptions::default()),
+        Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
       ));
     }
 
@@ -3765,6 +3773,54 @@ mod tests {
       ]
     );
     tr.shutdown();
+    Ok(())
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn windows_short_path_sibling_root_junction_never_hijacks_target_root() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new("p5-w83-sym")?;
+    let base = tmp.0.join("long multi root base");
+    let ws1 = base.join("long workspace alpha");
+    let ws2 = base.join("long workspace beta");
+    fs::create_dir_all(&ws1)?;
+    fs::create_dir_all(&ws2)?;
+    fs::write(ws1.join("a.json"), "{\"v\":1}\n")?;
+    fs::write(ws2.join("b.json"), "{\"v\":2}\n")?;
+    let link_ws2 = ws1.join("link_ws2");
+    let linked = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(&link_ws2)
+      .arg(&ws2)
+      .output()
+      .is_ok_and(|o| o.status.success());
+    if !linked {
+      return Ok(());
+    }
+    let short_out = std::process::Command::new("cmd")
+      .args(["/C", "for %I in (.) do @echo %~sI"])
+      .current_dir(&ws1)
+      .output()?;
+    let short_ws1 = PathBuf::from(String::from_utf8(short_out.stdout)?.trim());
+    let ws1_c = AllowedRoots::new([&ws1])?.validate_workspace_dir(&ws1)?;
+    let did_spawn = Arc::new(AtomicBool::new(false));
+    let did_spawn_bg = Arc::clone(&did_spawn);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |_, subroot, _| {
+      did_spawn_bg.store(true, Ordering::Relaxed);
+      Err(KvorError::Io(subroot.to_path_buf(), io::Error::other("must not spawn")))
+    });
+    let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, spawner, 1 << 20)?;
+    assert!(matches!(
+      sess.get_diagnostics_with(None, Some(&ws1_c.join("link_ws2/b.json")), CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_)))
+    ));
+    assert!(matches!(
+      sess.get_diagnostics_with(None, Some(&short_ws1.join("link_ws2/b.json")), CallOptions::default()),
+      Err(KvorError::Path(PathError::OutsideWorkspace(_) | PathError::OutsideAllowedRoots(_)))
+    ));
+    assert!(!did_spawn.load(Ordering::Relaxed));
+    sess.shutdown();
+    let _ = fs::remove_dir(&link_ws2);
     Ok(())
   }
 }

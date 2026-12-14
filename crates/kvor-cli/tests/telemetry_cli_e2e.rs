@@ -444,22 +444,22 @@ fn cli_subprocess_mcp_to_stats_normalization_reset_and_symlink_fail_modes() -> T
 
   // 4. Run `kvor stats --workspace <variant> --json` across normal, trailing-slash, and slash-variant paths!
   let base_str = ws_alpha.display().to_string();
-  let mut ws_variants = vec![
+  let win_variant = (cfg!(windows) && base_str.as_bytes().get(1) == Some(&b':')).then(|| {
+    let mut toggled = base_str.replace('\\', "/");
+    let drive = toggled.as_bytes()[0];
+    let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
+    toggled.replace_range(0..1, &char::from(flipped).to_string());
+    format!("{toggled}///")
+  });
+  let ws_variants: Vec<String> = [
     base_str.clone(),
     format!("{base_str}{}", std::path::MAIN_SEPARATOR),
     format!("{}/", base_str.replace('\\', "/")),
     format!("{}/.", base_str.replace('\\', "/")),
-  ];
-  #[cfg(windows)]
-  {
-    let mut toggled = base_str.replace('\\', "/");
-    if toggled.as_bytes().get(1) == Some(&b':') {
-      let drive = toggled.as_bytes()[0];
-      let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
-      toggled.replace_range(0..1, &char::from(flipped).to_string());
-      ws_variants.push(format!("{toggled}///"));
-    }
-  }
+  ]
+  .into_iter()
+  .chain(win_variant)
+  .collect();
 
   let mut expected_filter_and_calls: Option<(JsonValue, u64)> = None;
   for variant in &ws_variants {
