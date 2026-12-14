@@ -212,18 +212,8 @@ pub fn is_secret_or_vcs_path(p: &Path) -> bool { is_secret_path_impl(p, false) }
 /// telemetry store under `~/.kvor/stats` stays usable while every other secret rule still applies.
 pub(crate) fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool { is_secret_path_impl(p, true) }
 
-fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
-  for c in p.components() {
-    if let Component::Normal(s) = c {
-      let ls = s.to_string_lossy();
-      let tr = ls.trim_end_matches([' ', '.']);
-      if tr.is_empty() { continue; }
-      if allow_kvor_state && tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
-      if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
-    }
-  }
-  let Some(raw_n) = p.file_name() else { return false };
-  let l_raw = raw_n.to_string_lossy().to_ascii_lowercase();
+fn is_secret_filename(raw_name: &str) -> bool {
+  let l_raw = raw_name.to_ascii_lowercase();
   let l = l_raw.trim_end_matches([' ', '.']);
   if l.is_empty() { return false; }
   if l.starts_with(".env") { return !matches!(l, ".env.example" | ".env.sample" | ".env.template"); }
@@ -234,6 +224,29 @@ fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
     || l.contains(".tfstate")
     || (ext == Some("json") && l[..l.len() - 5].ends_with(".tfvars"))
     || matches!(ext, Some("env" | "pem" | "key" | "pfx" | "p12" | "tfvars"))
+}
+
+fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
+  let mut last_seg: Option<String> = None;
+  for c in p.components() {
+    if let Component::Normal(s) = c {
+      let ls = s.to_string_lossy();
+      // Split on both `/` and `\` so backslash-delimited secret/VCS paths like `.kvor\...` are denied on Unix too.
+      for seg in ls.split(['/', '\\']) {
+        let tr = seg.trim_end_matches([' ', '.']);
+        if tr.is_empty() { continue; }
+        last_seg = Some(tr.to_owned());
+        if allow_kvor_state && tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
+        if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
+      }
+    }
+  }
+  if let Some(ref seg) = last_seg
+    && is_secret_filename(seg)
+  {
+    return true;
+  }
+  p.file_name().is_some_and(|raw_n| is_secret_filename(&raw_n.to_string_lossy()))
 }
 
 /// # Errors
@@ -578,7 +591,7 @@ mod tests {
     for u_bad in ["file://evil.example/share/a.json", "file:////evil.example/share/a.json", "file:///%5c%5cevil.example/share/a.json"] {
       assert!(matches!(file_uri_to_path(u_bad), Err(PathError::InvalidUri(_))), "accepted {u_bad}");
     }
-    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", ".KVOR./bin/x.json"] {
+    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", r"x\.env", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", r"x\credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", r".kvor\trusted-workspaces.json", r".git\config", ".KVOR./bin/x.json"] {
       assert!(is_secret_or_vcs_path(Path::new(bad)), "missed secret {bad}");
     }
     assert!(!is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/stats")) && is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/.ssh")));

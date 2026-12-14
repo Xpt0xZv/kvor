@@ -976,6 +976,10 @@ fn windows_8_3_short_path_vfs_session_confinement() -> TestResult {
 
   let short_ws = win_short_path(&ws)?;
   let ws_canon = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+  if short_ws == ws_canon {
+    let _ = fs::remove_dir(&junc);
+    return Ok(());
+  }
   let spawner: Arc<CustomSpawner> = Arc::new(|_, subroot, _| Err(KvorError::Io(subroot.to_path_buf(), io::Error::other("no spawn"))));
   let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws_canon])?, &short_ws, spawner, 1 << 20)?;
 
