@@ -312,7 +312,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
 
   let (mut stats_used, mut statted_paths, mut watched) = (0usize, HashSet::new(), HashMap::<(ToolId, PathBuf), Vec<(String, u8)>>::new());
 
-  for (uri, canon_path, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
+  for (uri, canon_path, doc_ws, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
     if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { break; }
     let Some(_lease) = shared.try_lock_uri(&uri) else { statted_paths.insert(canon_path); continue };
     if shared.is_uri_pinned(&uri) { statted_paths.insert(canon_path); continue; }
@@ -324,15 +324,19 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
     };
     let new_stamp = FileStamp(m.modified().ok(), m.len());
     if new_stamp == old_stamp {
-      if state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path) { state.tracked.insert(canon_path, new_stamp); }
+      if doc_ws == ws && (state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path)) {
+        state.tracked.insert(canon_path, new_stamp);
+      }
       continue;
     }
-    if ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &ws, &canon_path).is_ok()
+    if ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &doc_ws, &canon_path).is_ok()
       && let Ok(raw) = read_utf8(&canon_path)
     {
       let new_buf = TextBuffer::from_string(raw);
-      if let Some(ver) = shared.refresh_unpinned_overlay(&uri, &canon_path, lang, &routes, new_buf.clone(), new_stamp) {
-        if state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path) { state.tracked.insert(canon_path, new_stamp); }
+      if let Some(ver) = shared.refresh_unpinned_overlay(&uri, &canon_path, &doc_ws, lang, &routes, new_buf.clone(), new_stamp) {
+        if doc_ws == ws && (state.tracked.len() < MAX_TRACKED_STAMPS || state.tracked.contains_key(&canon_path)) {
+          state.tracked.insert(canon_path, new_stamp);
+        }
         shared.sync_open_warm_servers(&routes, &uri, lang, ver, new_buf.as_str());
         push_watched(&mut watched, &routes, &uri, FILE_CHANGE_CHANGED);
       }

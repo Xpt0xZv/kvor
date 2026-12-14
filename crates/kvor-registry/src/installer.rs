@@ -2,7 +2,7 @@
 //! Verified binary fetcher (`OsCurlFetcher`), `tar -tvf` preflight auditor,
 //! private staging extraction, and atomic `install` / `update` / `list` / `remove` operations.
 
-use crate::manifest::{ArtifactSpec, ManagedTool, current_target, lookup_current_artifact, validate_pinned_url};
+use crate::manifest::{ArchiveFormat, ArtifactSpec, ManagedTool, current_target, lookup_current_artifact, validate_pinned_url};
 use crate::sha256::{ct_eq_hex, is_sha256_hex, sha256_file, to_hex};
 use crate::store::{
   InstalledRecord, create_private_dir, ensure_private_dir, home_parent,
@@ -11,7 +11,7 @@ use crate::store::{
 use crate::{RegistryError, clean_term};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,7 +214,7 @@ pub fn install_tool(
   install_spec(kvor_dir, spec, force, fetcher)
 }
 
-/// Installs all 4 managed tools for the current host target into `<kvor_dir>/bin`.
+/// Installs all 6 managed tools for the current host target into `<kvor_dir>/bin`.
 ///
 /// # Errors
 /// Returns [`RegistryError`] on the first tool installation failure.
@@ -267,7 +267,7 @@ pub fn update_all(kvor_dir: &Path, fetcher: &dyn Fetcher) -> Result<Vec<InstallR
   Ok(results)
 }
 
-/// Inspects all 4 managed tools against `<kvor_dir>/installed.json` and `<kvor_dir>/bin` without network I/O.
+/// Inspects all 6 managed tools against `<kvor_dir>/installed.json` and `<kvor_dir>/bin` without network I/O.
 ///
 /// # Errors
 /// Returns [`RegistryError`] on symlinked directories/binaries or invalid store permissions/schema.
@@ -407,13 +407,21 @@ pub fn install_spec(
     });
   }
 
-  let _ = spec.format;
-  let tar_path = resolve_os_tar()?;
-  let listing = run_tar_list(&tar_path, &staging.archive_path)?;
-  let selected = audit_tar_listing(&listing, spec.tool.exe_name())?;
-
-  run_tar_extract(&tar_path, &staging.archive_path, &staging.out_dir, &selected.raw_entry)?;
-  let extracted_bin = verify_extracted_binary(&staging.out_dir, &selected)?;
+  let extracted_bin = match spec.format {
+    ArchiveFormat::TarGz | ArchiveFormat::Zip => {
+      let tar_path = resolve_os_tar()?;
+      let listing = run_tar_list(&tar_path, &staging.archive_path)?;
+      let selected = audit_tar_listing(&listing, spec.tool.exe_name())?;
+      run_tar_extract(&tar_path, &staging.archive_path, &staging.out_dir, &selected.raw_entry)?;
+      verify_extracted_binary(&staging.out_dir, &selected)?
+    }
+    ArchiveFormat::RawBinary => {
+      stage_raw_binary(&staging.archive_path, &staging.out_dir, spec.tool.exe_name())?
+    }
+    ArchiveFormat::Gzip => {
+      decompress_gzip_bounded(&staging.archive_path, &staging.out_dir, spec.tool.exe_name())?
+    }
+  };
 
   #[cfg(unix)]
   {
@@ -609,6 +617,141 @@ fn build_tar_command(tar_path: &Path) -> Command {
   }
   cmd.env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null());
   cmd
+}
+
+fn stage_raw_binary(archive_path: &Path, out_dir: &Path, exe_name: &str) -> Result<PathBuf, RegistryError> {
+  let meta = fs::symlink_metadata(archive_path)?;
+  if meta.file_type().is_symlink() || !meta.is_file() {
+    return Err(RegistryError::UnsafePath("downloaded raw binary is not a regular file".into()));
+  }
+  if meta.len() == 0 {
+    return Err(RegistryError::ArchiveAudit("downloaded binary is empty (0 bytes)".into()));
+  }
+  if meta.len() > MAX_BIN_BYTES {
+    return Err(RegistryError::ArchiveAudit(format!(
+      "binary size ({} B) exceeds {MAX_BIN_BYTES} B",
+      meta.len()
+    )));
+  }
+  let dest = out_dir.join(exe_name);
+  rename_with_retry(archive_path, &dest)?;
+  Ok(dest)
+}
+
+fn resolve_os_gzip() -> Result<PathBuf, RegistryError> {
+  #[cfg(unix)]
+  {
+    for candidate in ["/usr/bin/gzip", "/bin/gzip"] {
+      let path = PathBuf::from(candidate);
+      if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Ok(path);
+      }
+    }
+    Err(RegistryError::ArchiveAudit("OS /usr/bin/gzip or /bin/gzip not found".into()))
+  }
+  #[cfg(not(unix))]
+  {
+    Err(RegistryError::ArchiveAudit(
+      "OS gzip decompression is only supported on Unix targets".into(),
+    ))
+  }
+}
+
+fn build_gzip_command(gzip_path: &Path, archive_path: &Path) -> Command {
+  let mut cmd = Command::new(gzip_path);
+  cmd.env_clear();
+  cmd
+    .env("LC_ALL", "C")
+    .env("TZ", "UTC")
+    .arg("-dc")
+    .arg("--")
+    .arg(archive_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  cmd
+}
+
+fn decompress_gzip_bounded(archive_path: &Path, out_dir: &Path, exe_name: &str) -> Result<PathBuf, RegistryError> {
+  const STREAM_BUF_BYTES: usize = 64 * 1024;
+  let archive_meta = fs::symlink_metadata(archive_path)?;
+  if archive_meta.file_type().is_symlink() || !archive_meta.is_file() {
+    return Err(RegistryError::UnsafePath("downloaded gzip archive is not a regular file".into()));
+  }
+  let gzip_path = resolve_os_gzip()?;
+
+  let dest_path = out_dir.join(exe_name);
+  let mut out_opts = fs::OpenOptions::new();
+  out_opts.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    out_opts.mode(0o600);
+  }
+  let mut out_file = out_opts.open(&dest_path)?;
+
+  let mut child = build_gzip_command(&gzip_path, archive_path)
+    .spawn()
+    .map_err(|e| RegistryError::ArchiveAudit(format!("failed to spawn gzip: {}", e.kind())))?;
+  let mut stdout = child
+    .stdout
+    .take()
+    .ok_or_else(|| RegistryError::ArchiveAudit("gzip missing stdout pipe".into()))?;
+  let stderr = child.stderr.take();
+
+  let (stream_res, stderr_bytes) = thread::scope(|scope| {
+    let err_handle = scope.spawn(move || drain_bounded(stderr, MAX_STDERR_BYTES));
+    let res: Result<u64, RegistryError> = (|| {
+      let mut buf = vec![0u8; STREAM_BUF_BYTES];
+      let mut total = 0u64;
+      loop {
+        let n = match stdout.read(&mut buf) {
+          Ok(0) => break,
+          Ok(n) => n,
+          Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+          Err(e) => return Err(e.into()),
+        };
+        let next_total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if next_total > MAX_BIN_BYTES {
+          return Err(RegistryError::ArchiveAudit(format!(
+            "decompressed binary exceeds {MAX_BIN_BYTES} B"
+          )));
+        }
+        out_file.write_all(&buf[..n])?;
+        total = next_total;
+      }
+      out_file.flush()?;
+      Ok(total)
+    })();
+    if res.is_err() {
+      let _ = child.kill();
+    }
+    drop(stdout);
+    let err_bytes = err_handle.join().unwrap_or_default();
+    (res, err_bytes)
+  });
+
+  let status = child
+    .wait()
+    .map_err(|e| RegistryError::ArchiveAudit(format!("failed waiting for gzip: {}", e.kind())))?;
+  let total = stream_res?;
+  if !status.success() {
+    let err_msg = clean_term(String::from_utf8_lossy(&stderr_bytes).trim());
+    return Err(RegistryError::ArchiveAudit(if err_msg.is_empty() {
+      format!("gzip failed ({status})")
+    } else {
+      format!("gzip failed ({status}): {err_msg}")
+    }));
+  }
+  if total == 0 {
+    return Err(RegistryError::ArchiveAudit("decompressed binary is empty (0 bytes)".into()));
+  }
+
+  let out_meta = fs::symlink_metadata(&dest_path)?;
+  if out_meta.file_type().is_symlink() || !out_meta.is_file() || out_meta.len() > MAX_BIN_BYTES {
+    return Err(RegistryError::ArchiveAudit("decompressed output failed safety audit".into()));
+  }
+  Ok(dest_path)
 }
 
 fn run_tar_list(tar_path: &Path, archive_path: &Path) -> Result<String, RegistryError> {
@@ -1340,6 +1483,112 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
     let res = install_spec(&kvor, &spec, false, &fetcher)?;
     assert_eq!(res.outcome, InstallOutcome::Installed);
     assert_eq!(fs::read(&res.executable)?, bin_payload);
+    Ok(())
+  }
+
+  #[test]
+  fn raw_binary_install_roundtrip_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(host_target) = current_target() else {
+      return Ok(());
+    };
+    let tmp = TempEnv::new("raw-bin")?;
+    let kvor = tmp.kvor_dir();
+    let payload = b"#!/bin/sh\necho biome 2.6.11\n";
+    let sha: &'static str = to_hex(&crate::sha256::sha256_bytes(payload)).leak();
+    let spec = ArtifactSpec {
+      tool: ManagedTool::Biome,
+      version: ManagedTool::Biome.pinned_version(),
+      target: host_target,
+      format: ArchiveFormat::RawBinary,
+      url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64",
+      sha256: sha,
+    };
+    let res = install_spec(&kvor, &spec, false, &SpyFetcher { payload: payload.to_vec(), calls: Cell::new(0) })?;
+    assert_eq!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(fs::read(&res.executable)?, payload);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      assert_eq!(fs::metadata(&res.executable)?.permissions().mode() & 0o777, 0o755);
+    }
+
+    // 0-byte raw binary rejected
+    let empty_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&[])).leak();
+    let empty_spec = ArtifactSpec { sha256: empty_sha, ..spec };
+    let empty_res = install_spec(&kvor, &empty_spec, true, &SpyFetcher { payload: Vec::new(), calls: Cell::new(0) });
+    assert!(matches!(empty_res, Err(RegistryError::ArchiveAudit(_))));
+    assert_eq!(fs::read(&res.executable)?, payload, "failed reinstall must preserve existing binary");
+
+    // > MAX_BIN_BYTES raw binary rejected by stage_raw_binary
+    let big_file = tmp.0.join("oversized.bin");
+    fs::File::create(&big_file)?.set_len(MAX_BIN_BYTES + 1)?;
+    let big_out = tmp.0.join("big_out");
+    fs::create_dir_all(&big_out)?;
+    assert!(matches!(stage_raw_binary(&big_file, &big_out, ManagedTool::Biome.exe_name()), Err(RegistryError::ArchiveAudit(_))));
+
+    #[cfg(not(unix))]
+    {
+      let gz_dummy = tmp.0.join("dummy.gz");
+      fs::write(&gz_dummy, b"\x1f\x8b\x08\x00")?;
+      assert!(matches!(
+        decompress_gzip_bounded(&gz_dummy, &big_out, ManagedTool::Taplo.exe_name()),
+        Err(RegistryError::ArchiveAudit(_))
+      ));
+    }
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn gzip_roundtrip_bomb_and_corruption_on_unix() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(host_target) = current_target() else {
+      return Ok(());
+    };
+    let tmp = TempEnv::new("gzip")?;
+    let kvor = tmp.kvor_dir();
+    let gzip = resolve_os_gzip()?;
+    let payload = b"#!/bin/sh\necho taplo 0.10.0\n";
+    let raw_file = tmp.0.join("taplo.raw");
+    fs::write(&raw_file, payload)?;
+    let gz_out = Command::new(&gzip).arg("-c").arg(&raw_file).output()?;
+    assert!(gz_out.status.success());
+    let gz_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&gz_out.stdout)).leak();
+    let spec = ArtifactSpec {
+      tool: ManagedTool::Taplo,
+      version: ManagedTool::Taplo.pinned_version(),
+      target: host_target,
+      format: ArchiveFormat::Gzip,
+      url: "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz",
+      sha256: gz_sha,
+    };
+    let res = install_spec(&kvor, &spec, false, &SpyFetcher { payload: gz_out.stdout, calls: Cell::new(0) })?;
+    assert_eq!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(fs::read(&res.executable)?, payload);
+
+    // Corrupt gz payload (matching sha256) fails closed
+    let bad_gz = b"not-valid-gzip".to_vec();
+    let bad_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&bad_gz)).leak();
+    let bad_spec = ArtifactSpec { sha256: bad_sha, ..spec };
+    assert!(matches!(install_spec(&kvor, &bad_spec, true, &SpyFetcher { payload: bad_gz, calls: Cell::new(0) }), Err(RegistryError::ArchiveAudit(_))));
+
+    // 0-byte uncompressed payload inside valid .gz fails closed
+    let zero_file = tmp.0.join("empty.raw");
+    fs::write(&zero_file, [])?;
+    let zero_gz = Command::new(&gzip).arg("-c").arg(&zero_file).output()?;
+    assert!(zero_gz.status.success());
+    let zero_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&zero_gz.stdout)).leak();
+    let zero_spec = ArtifactSpec { sha256: zero_sha, ..spec };
+    assert!(matches!(install_spec(&kvor, &zero_spec, true, &SpyFetcher { payload: zero_gz.stdout, calls: Cell::new(0) }), Err(RegistryError::ArchiveAudit(_))));
+
+    // > MAX_BIN_BYTES gzip bomb fails closed + kills child + preserves existing binary
+    let bomb_file = tmp.0.join("bomb.raw");
+    fs::File::create(&bomb_file)?.set_len(MAX_BIN_BYTES + 1)?;
+    let bomb_gz = Command::new(&gzip).arg("-c").arg(&bomb_file).output()?;
+    assert!(bomb_gz.status.success());
+    let bomb_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&bomb_gz.stdout)).leak();
+    let bomb_spec = ArtifactSpec { sha256: bomb_sha, ..spec };
+    assert!(matches!(install_spec(&kvor, &bomb_spec, true, &SpyFetcher { payload: bomb_gz.stdout, calls: Cell::new(0) }), Err(RegistryError::ArchiveAudit(_))));
+    assert_eq!(fs::read(&res.executable)?, payload);
     Ok(())
   }
 }

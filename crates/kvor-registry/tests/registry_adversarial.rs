@@ -430,6 +430,7 @@ fn sha256_nist_cavp_streaming_and_ct_eq_adversarial() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn manifest_completeness_and_url_allowlist_adversarial() -> TestResult {
   let expected_targets = [
     "aarch64-apple-darwin",
@@ -450,12 +451,27 @@ fn manifest_completeness_and_url_allowlist_adversarial() -> TestResult {
       assert!(validate_pinned_url(spec.url).is_ok(), "invalid manifest url {}", spec.url);
       assert_eq!(spec.sha256.len(), 64);
       assert!(spec.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-      if target.contains("windows") {
-        assert_eq!(spec.format, ArchiveFormat::Zip);
-        assert!(Path::new(spec.url).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
-      } else {
-        assert_eq!(spec.format, ArchiveFormat::TarGz);
-        assert!(spec.url.ends_with(".tar.gz"));
+      match (tool, target.contains("windows")) {
+        (ManagedTool::Biome, true) => {
+          assert_eq!(spec.format, ArchiveFormat::RawBinary);
+          assert!(Path::new(spec.url).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")));
+        }
+        (ManagedTool::Biome, false) => {
+          assert_eq!(spec.format, ArchiveFormat::RawBinary);
+          assert!(!spec.url.ends_with(".tar.gz") && Path::new(spec.url).extension().is_none());
+        }
+        (ManagedTool::Taplo, false) => {
+          assert_eq!(spec.format, ArchiveFormat::Gzip);
+          assert!(Path::new(spec.url).extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")));
+        }
+        (_, true) => {
+          assert_eq!(spec.format, ArchiveFormat::Zip);
+          assert!(Path::new(spec.url).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
+        }
+        (_, false) => {
+          assert_eq!(spec.format, ArchiveFormat::TarGz);
+          assert!(spec.url.ends_with(".tar.gz"));
+        }
       }
     }
     if current_target().is_some() {
@@ -490,6 +506,10 @@ fn manifest_completeness_and_url_allowlist_adversarial() -> TestResult {
     "https://github.com/astral-sh/ruff/releases/download/0.17.7/ruff.tar.gz#fragment",
     "https://github.com/astral-sh/ruff\\ruff.tar.gz",
     "https://github.com/astral-sh/ruff/../../evil.tar.gz",
+    "https://github.com/astral-sh/ruff/./evil.tar.gz",
+    "https://github.com/astral-sh/ruff/%2e%2e/evil.tar.gz",
+    "https://github.com/astral-sh/ruff/%2f/evil.tar.gz",
+    "https://github.com/astral-sh/ruff/%2540/evil.tar.gz",
     "https://github.com/..",
     "https://github.com/astral-sh/..",
     "https://github.com/astral-sh//ruff.tar.gz",
@@ -730,6 +750,7 @@ fn build_real_archive_via_os_tar(
   let archive_path = work_dir.join(match format {
     ArchiveFormat::TarGz => "pkg.tar.gz",
     ArchiveFormat::Zip => "pkg.zip",
+    ArchiveFormat::RawBinary | ArchiveFormat::Gzip => return Err("tar builder only supports tar.gz and zip".into()),
   });
   let target_arg = sub_dir.unwrap_or(".");
 
@@ -741,6 +762,7 @@ fn build_real_archive_via_os_tar(
     ArchiveFormat::Zip => {
       cmd.arg("-a").arg("-cf").arg(&archive_path);
     }
+    ArchiveFormat::RawBinary | ArchiveFormat::Gzip => unreachable!(),
   }
   let status = cmd.arg("-C").arg(&src).arg(target_arg).status()?;
   assert!(status.success(), "os tar failed to pack test archive");
@@ -770,7 +792,7 @@ fn verify_roundtrip_for_format(
   };
 
   let init_list = list_tools(&kvor)?;
-  assert_eq!(init_list.len(), 4);
+  assert_eq!(init_list.len(), ManagedTool::ALL.len());
   assert!(init_list.iter().all(|e| e.status == ToolStatus::Missing));
 
   let fetcher = SpyFetcher::new(archive_bytes.clone());

@@ -139,7 +139,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   assert_exact_keys(&init_rep, &["jsonrpc", "id", "result"], "init");
   assert_exact_keys(
     init_rep.get("result").ok_or("init res")?,
-    &["protocolVersion", "capabilities", "serverInfo"],
+    &["protocolVersion", "capabilities", "serverInfo", "instructions"],
     "init.result",
   );
   let ping_rep = dispatcher.handle_value(&rpc_request(2, "ping", obj(Vec::<(&str, JsonValue)>::new()))).ok_or("ping")?;
@@ -149,7 +149,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   let list_body = list_reply.get("result").ok_or("list res")?;
   assert_exact_keys(list_body, &["tools"], "tools/list");
   let tools = list_body.get("tools").and_then(JsonValue::as_array).ok_or("tools arr")?;
-  assert_eq!(tools.len(), 5);
+  assert_eq!(tools.len(), 6);
   for tool_def in tools {
     assert_exact_keys(tool_def, &["name", "description", "inputSchema"], "tool schema");
   }
@@ -204,7 +204,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
     let (ins_err, ins_row) = run_isolated(
       "ins_ok",
       &tool_call_req(10, "inspect_symbol", obj([("file", "SECRET_SYM_CFG.json".into()), ("line", 1.into()), ("symbol", "SECRET_SYM_TARGET".into())])),
-      &["file", "matched_line", "hover", "definitions", "prod_references", "test_references", "total_references", "next_cursor"],
+      &["file", "matched_line", "hover", "definitions", "prod_references", "test_references", "total_references", "next_cursor", "server_status"],
     )?;
     assert!(!ins_err && ins_row.0[8] > 0 && ins_row.0[9] > 0);
 
@@ -224,6 +224,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
       "resolved_count",
       "pre_existing_count",
       "introduced_diagnostics",
+      "server_status",
     ];
     let (fc_err, fc_row) = run_isolated(
       "ve_fc",
@@ -443,22 +444,22 @@ fn cli_subprocess_mcp_to_stats_normalization_reset_and_symlink_fail_modes() -> T
 
   // 4. Run `kvor stats --workspace <variant> --json` across normal, trailing-slash, and slash-variant paths!
   let base_str = ws_alpha.display().to_string();
-  let mut ws_variants = vec![
+  let win_variant = (cfg!(windows) && base_str.as_bytes().get(1) == Some(&b':')).then(|| {
+    let mut toggled = base_str.replace('\\', "/");
+    let drive = toggled.as_bytes()[0];
+    let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
+    toggled.replace_range(0..1, &char::from(flipped).to_string());
+    format!("{toggled}///")
+  });
+  let ws_variants: Vec<String> = [
     base_str.clone(),
     format!("{base_str}{}", std::path::MAIN_SEPARATOR),
     format!("{}/", base_str.replace('\\', "/")),
     format!("{}/.", base_str.replace('\\', "/")),
-  ];
-  #[cfg(windows)]
-  {
-    let mut toggled = base_str.replace('\\', "/");
-    if toggled.as_bytes().get(1) == Some(&b':') {
-      let drive = toggled.as_bytes()[0];
-      let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
-      toggled.replace_range(0..1, &char::from(flipped).to_string());
-      ws_variants.push(format!("{toggled}///"));
-    }
-  }
+  ]
+  .into_iter()
+  .chain(win_variant)
+  .collect();
 
   let mut expected_filter_and_calls: Option<(JsonValue, u64)> = None;
   for variant in &ws_variants {

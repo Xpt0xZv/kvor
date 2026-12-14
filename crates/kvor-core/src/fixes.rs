@@ -1,45 +1,74 @@
-use crate::check::{KvorError, NormalizedDiagnostic};
+use crate::check::{KvorError, NormalizedDiagnostic, ServerState, ServerStatus, collect_server_status, record_server_status};
 use crate::routing::route_path;
-use crate::telemetry::{estimate_tokens_bytes, trace_base, trace_route};
+use crate::telemetry::{estimate_tokens_bytes, trace_base, trace_route, trace_ws};
+use crate::toolchain::ToolId;
 use crate::vfs::{
-  RollbackMode, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file,
-  combine_fanout_outcomes, map_diags_raw, stat_stamp, sync_or_open,
+  CallOptions, RollbackMode, SharedWaitDeadline, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file,
+  combine_fanout_outcomes_with_status, map_diags_raw, stat_stamp, sync_or_open,
 };
 use kvor_lsp::{LspError, LspPosition, LspRange, TextBuffer};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafeFixReport {
-  pub path: String, pub changed: bool, pub edits_applied: usize, pub remaining_diagnostics: Vec<NormalizedDiagnostic>,
+  pub workspace: PathBuf,
+  pub path: String,
+  pub changed: bool,
+  pub edits_applied: usize,
+  pub remaining_diagnostics: Vec<NormalizedDiagnostic>,
   /// Trust-gated servers skipped for this file.
   pub skipped_untrusted: Vec<&'static str>,
+  pub server_status: Vec<ServerStatus>,
 }
 
 impl WorkspaceSession {
   /// # Errors
-  /// Returns [`KvorError`] on confinement, lease contention, edit conflicts, I/O, or LSP failure.
+  /// Returns [`KvorError`] on confinement, lease contention, edit conflicts, read-only mode, I/O, or LSP failure.
   pub fn apply_safe_fixes(&self, candidate: &Path, format: bool) -> Result<SafeFixReport, KvorError> {
-    let ws = self.active_workspace();
+    self.apply_safe_fixes_with(candidate, format, CallOptions::default())
+  }
+
+  /// # Errors
+  /// Returns [`KvorError`] on confinement, lease contention, edit conflicts, read-only mode, I/O, or LSP failure.
+  #[allow(clippy::too_many_lines)]
+  pub fn apply_safe_fixes_with(&self, candidate: &Path, format: bool, opts: CallOptions<'_>) -> Result<SafeFixReport, KvorError> {
+    if self.is_read_only() { return Err(KvorError::ReadOnly); }
+    let ws = self.resolve_call_workspace(opts.workspace, &[candidate])?;
+    trace_ws(&ws);
+    let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
+    let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let vp = self.res_file(&ws, candidate)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
     let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
+    for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
     let skipped_untrusted = selection.skipped_bins();
     let routes = selection.routes;
     if routes.is_empty() {
       trace_route("-", spec.lang, true);
-      return Ok(SafeFixReport { path: vp.rel_slash().to_owned(), changed: false, edits_applied: 0, remaining_diagnostics: Vec::new(), skipped_untrusted });
+      return Ok(SafeFixReport {
+        workspace: ws,
+        path: vp.rel_slash().to_owned(),
+        changed: false,
+        edits_applied: 0,
+        remaining_diagnostics: Vec::new(),
+        skipped_untrusted,
+        server_status: collect_server_status(statuses),
+      });
     }
     let guard = self.inner.lock_uri(vp.file_uri())?;
     let mut lease = SpeculativeLease {
       sess: self, uri: vp.file_uri().to_owned(),
       handles: Vec::new(), lang: spec.lang, rb: RollbackMode::Unarmed, pinned: false, committed: false, _guard: guard,
     };
-    let (mut ver, dt, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None)?;
+    let (mut ver, dt, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, &ws)?;
     lease.pinned = true;
 
-    let fixer_cands = self.active_routes_for_tools(&ws, vp.canonical(), spec.fixer, &ext)?.routes;
+    let fixer_sel = self.active_routes_for_tools(&ws, vp.canonical(), spec.fixer, &ext)?;
+    for &tool in &fixer_sel.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
+    let fixer_cands = fixer_sel.routes;
     let skip_replay = updated.then_some(vp.file_uri());
     let (mut chosen, mut last_err) = (None, None);
     for fk in &fixer_cands {
@@ -47,14 +76,23 @@ impl WorkspaceSession {
       let attempt = (|| -> Result<_, KvorError> {
         let h = self.inner.acquire_lsp(&ws, &fk.1, fk.0, &ext, &single, skip_replay)?;
         let caps = sync_or_open(&h, &lease.uri, spec.lang, ver, dt.as_str(), updated)?;
+        wait.wait_for(fk.0, &h);
         let full_rng = LspRange { start: LspPosition { line: 0, character: 0 }, end: dt.byte_offset_to_lsp(dt.as_str().len(), caps.position_encoding) };
         let ca = h.code_action_edits(&lease.uri, full_rng)?;
         Ok((fk.clone(), h, caps.position_encoding, ca))
       })();
       match attempt {
-        Ok(ok) => { chosen = Some(ok); break; }
+        Ok(ok) => {
+          let st = if ok.1.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+          record_server_status(&mut statuses, fk.0, st);
+          chosen = Some(ok);
+          break;
+        }
         Err(err) if matches!(&err, KvorError::Lsp(LspError::Protocol(_))) => return Err(err),
-        Err(err) => last_err = Some(err),
+        Err(err) => {
+          record_server_status(&mut statuses, fk.0, ServerState::Degraded);
+          last_err = Some(err);
+        }
       }
     }
     let Some((fixer_key, fixer_h, enc, ca)) = chosen else {
@@ -92,17 +130,19 @@ impl WorkspaceSession {
       let was_pinned = lease.pinned;
       lease.pinned = false; lease.committed = true;
       self.mut_ov(|ov| {
-        ov.upsert(vp.file_uri().to_owned(), vp.canonical().to_path_buf(), spec.lang, routes.clone(), cur.clone(), st, ver, false);
+        ov.upsert(vp.file_uri().to_owned(), vp.canonical().to_path_buf(), ws.clone(), spec.lang, routes.clone(), cur.clone(), st, ver, false);
         if was_pinned { ov.unpin(&lease.uri, None); }
       });
       lease.handles.clear(); drop(fixer_h);
       let outcomes = self.run_across_routes(&ws, &routes, &ext, Some(vp.file_uri()), |tool, _, h| {
         h.ensure_open(&lease.uri, spec.lang, ver, cur.as_str())?;
         let _ = h.did_save(&lease.uri);
+        wait.wait_for(tool, h);
         let (dc, raw) = h.diagnostics_for_open(&lease.uri, spec.lang, ver, &cur)?;
-        Ok(map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw))
+        let state = if h.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+        Ok((map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw), state))
       });
-      combine_fanout_outcomes(outcomes)?.0
+      combine_fanout_outcomes_with_status(outcomes, &mut statuses)?.0
     } else {
       if !matches!(lease.rb, RollbackMode::Unarmed) {
         ver = ver.next();
@@ -113,14 +153,24 @@ impl WorkspaceSession {
       lease.handles.clear(); drop(fixer_h);
       let outcomes = self.run_across_routes(&ws, &routes, &ext, skip_replay, |tool, _, h| {
         h.ensure_open(&lease.uri, spec.lang, ver, cur.as_str())?;
+        wait.wait_for(tool, h);
         let (dc, raw) = h.diagnostics_for_open(&lease.uri, spec.lang, ver, &cur)?;
-        Ok(map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw))
+        let state = if h.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+        Ok((map_diags_raw(&vp, tool, &cur, dc.position_encoding, raw), state))
       });
       if lease.pinned { lease.pinned = false; let fv = ver; self.mut_ov(|ov| ov.unpin(&lease.uri, Some(fv))); }
       lease.committed = true;
-      combine_fanout_outcomes(outcomes)?.0
+      combine_fanout_outcomes_with_status(outcomes, &mut statuses)?.0
     };
 
-    Ok(SafeFixReport { path: vp.rel_slash().to_owned(), changed, edits_applied: n_ed, remaining_diagnostics, skipped_untrusted })
+    Ok(SafeFixReport {
+      workspace: ws,
+      path: vp.rel_slash().to_owned(),
+      changed,
+      edits_applied: n_ed,
+      remaining_diagnostics,
+      skipped_untrusted,
+      server_status: collect_server_status(statuses),
+    })
   }
 }

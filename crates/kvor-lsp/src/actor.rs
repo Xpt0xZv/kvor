@@ -27,6 +27,16 @@ const PUSH_QUIET: Duration = Duration::from_millis(25);
 const PUSH_IDLE: Duration = Duration::from_millis(150);
 const PUSH_MAX: Duration = Duration::from_millis(2500);
 
+pub const MAX_PROGRESS_TOKENS: usize = 64;
+pub const MAX_PROGRESS_TOKEN_BYTES: usize = 128;
+pub const PROGRESS_CREATE_GRACE: Duration = Duration::from_millis(250);
+pub const PROGRESS_TOKEN_TTL: Duration = Duration::from_secs(120);
+pub const COLD_START_GRACE: Duration = Duration::from_millis(150);
+pub const MAX_SYMBOL_TREE_DEPTH: usize = 32;
+pub const MAX_RAW_DOCUMENT_SYMBOLS: usize = 4_096;
+pub const MAX_RAW_INCOMING_CALLS: usize = 256;
+pub const MAX_SYMBOL_NAME_BYTES: usize = 256;
+
 pub const FILE_CHANGE_CREATED: u8 = 1;
 pub const FILE_CHANGE_CHANGED: u8 = 2;
 pub const FILE_CHANGE_DELETED: u8 = 3;
@@ -67,6 +77,57 @@ pub struct ServerCapabilities {
   pub workspace_diagnostic_provider: bool,
   pub hover_provider: bool, pub definition_provider: bool, pub references_provider: bool,
   pub code_action_provider: bool, pub formatting_provider: bool,
+  pub document_symbol_provider: bool, pub call_hierarchy_provider: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+  pub name: String,
+  pub kind: u8,
+  pub range: LspRange,
+  pub container: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspIncomingCall {
+  pub name: String,
+  pub kind: u8,
+  pub uri: String,
+  pub selection_range: LspRange,
+  pub call_site: Option<LspRange>,
+}
+
+#[must_use]
+pub const fn symbol_kind_name(kind: u8) -> &'static str {
+  match kind {
+    1 => "file",
+    2 => "module",
+    3 => "namespace",
+    4 => "package",
+    5 => "class",
+    6 => "method",
+    7 => "property",
+    8 => "field",
+    9 => "constructor",
+    10 => "enum",
+    11 => "interface",
+    12 => "function",
+    13 => "variable",
+    14 => "constant",
+    15 => "string",
+    16 => "number",
+    17 => "boolean",
+    18 => "array",
+    19 => "object",
+    20 => "key",
+    21 => "null",
+    22 => "enum_member",
+    23 => "struct",
+    24 => "event",
+    25 => "operator",
+    26 => "type_parameter",
+    _ => "unknown",
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +148,8 @@ pub struct LspSpawnConfig {
   pub env_set: Vec<(String, String)>,
   /// Variables stripped from the child after `scrub_command_env` (case-insensitive on Windows).
   pub env_remove: Vec<String>,
+  /// Optional JSON value sent as `initializationOptions` during the LSP `initialize` handshake.
+  pub initialization_options: Option<JsonValue>,
 }
 impl LspSpawnConfig {
   #[must_use]
@@ -95,6 +158,7 @@ impl LspSpawnConfig {
       server_name: name.into(), executable: exe, args, root_uri: root_uri.into(), workspace_dir: ws,
       init_timeout: Duration::from_secs(20), rpc_timeout: Duration::from_secs(5),
       circuit_breaker: Arc::new(Mutex::new(CircuitBreaker::default())), env_set: Vec::new(), env_remove: Vec::new(),
+      initialization_options: None,
     }
   }
 
@@ -103,6 +167,13 @@ impl LspSpawnConfig {
   pub fn with_env_overrides(mut self, set: &[(&str, &str)], remove: &[&str]) -> Self {
     self.env_set = set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
     self.env_remove = remove.iter().map(|&k| k.to_owned()).collect();
+    self
+  }
+
+  /// Attaches optional `initializationOptions` sent in the LSP `initialize` request.
+  #[must_use]
+  pub fn with_initialization_options(mut self, opts: JsonValue) -> Self {
+    self.initialization_options = Some(opts);
     self
   }
 }
@@ -149,10 +220,39 @@ type PushEntry = (u64, Option<i32>, Vec<RawLspDiagnostic>, Instant);
 #[derive(Default)]
 struct PushState { entries: HashMap<String, PushEntry>, min_seq: HashMap<String, u64>, next_seq: u64, closed: bool }
 
+#[derive(Default)]
+struct ProgressState {
+  created_pending: HashMap<String, Instant>,
+  active_tokens: HashMap<String, Instant>,
+  ready_at: Option<Instant>,
+  saw_completed_rpc_or_progress: bool,
+  closed: bool,
+}
+impl ProgressState {
+  fn prune(&mut self, now: Instant) {
+    self.created_pending.retain(|_, t| now.saturating_duration_since(*t) < PROGRESS_CREATE_GRACE);
+    self.active_tokens.retain(|_, t| now.saturating_duration_since(*t) < PROGRESS_TOKEN_TTL);
+  }
+  fn is_indexing(&mut self, now: Instant, cold_start_grace: Duration) -> bool {
+    if self.closed { return false; }
+    self.prune(now);
+    if !self.active_tokens.is_empty() || !self.created_pending.is_empty() { return true; }
+    !cold_start_grace.is_zero()
+      && !self.saw_completed_rpc_or_progress
+      && self.ready_at.is_some_and(|r| now.saturating_duration_since(r) < cold_start_grace)
+  }
+  fn next_expiry(&self) -> Option<Instant> {
+    let c = self.created_pending.values().map(|&t| t + PROGRESS_CREATE_GRACE).min();
+    let a = self.active_tokens.values().map(|&t| t + PROGRESS_TOKEN_TTL).min();
+    match (c, a) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
+  }
+}
+
 struct Shared {
   state: (Mutex<State>, Condvar), pending: Mutex<HashMap<u64, SyncSender<Result<JsonValue, LspError>>>>,
   draining: (Mutex<HashMap<u64, Instant>>, Condvar),
   push: (Mutex<PushState>, Condvar), pull: Mutex<HashMap<String, (String, Vec<RawLspDiagnostic>)>>,
+  progress: (Mutex<ProgressState>, Condvar), first_wait_done: AtomicBool,
   open: Mutex<HashMap<String, i32>>, err: Mutex<(VecDeque<String>, usize)>,
   cb: Arc<Mutex<CircuitBreaker>>, stopping: AtomicBool, w_close: AtomicBool, w_abort: AtomicBool, crashed: AtomicBool,
 }
@@ -165,6 +265,7 @@ impl Shared {
     let LspError::ServerClosed(t) = self.closed() else { return };
     *lk(&self.state.0) = State::Closed(if t.is_empty() { why.into() } else { format!("{why}: {t}") });
     self.state.1.notify_all(); lk(&self.push.0).closed = true; self.push.1.notify_all();
+    lk(&self.progress.0).closed = true; self.progress.1.notify_all();
     lk(&self.draining.0).clear(); self.draining.1.notify_all();
     for (_, tx) in std::mem::take(&mut *lk(&self.pending)) { let _ = tx.try_send(Err(LspError::ServerClosed(t.clone()))); }
   }
@@ -213,12 +314,73 @@ impl LspServerHandle {
   #[must_use]
   pub fn is_document_open(&self, uri: &str) -> bool { lk(&self.sh.open).contains_key(&norm_uri(uri)) }
 
+  #[must_use]
+  pub fn has_completed_initial_wait(&self) -> bool { self.sh.first_wait_done.load(Ordering::Acquire) }
+
+  #[must_use]
+  pub fn has_active_progress(&self) -> bool {
+    if self.is_closed() { return false; }
+    let mut pg = lk(&self.sh.progress.0);
+    if pg.closed { return false; }
+    pg.prune(Instant::now());
+    !pg.active_tokens.is_empty() || !pg.created_pending.is_empty()
+  }
+
+  #[must_use]
+  pub fn is_indexing(&self, cold_start_grace: Duration) -> bool {
+    if self.is_closed() { return false; }
+    lk(&self.sh.progress.0).is_indexing(Instant::now(), cold_start_grace)
+  }
+
+  /// Waits up to `budget` for background `$/progress` tokens (and `cold_start_grace` for indexing servers).
+  /// Marks the initial wait completed and returns `true` iff the server is still indexing at return.
+  pub fn wait_ready(&self, budget: Duration, cold_start_grace: Duration) -> bool {
+    if self.is_closed() {
+      self.sh.first_wait_done.store(true, Ordering::Release);
+      return false;
+    }
+    let deadline = Instant::now() + budget;
+    let mut pg = lk(&self.sh.progress.0);
+    loop {
+      if pg.closed || self.stopped.load(Ordering::Relaxed) {
+        self.sh.first_wait_done.store(true, Ordering::Release);
+        return false;
+      }
+      let now = Instant::now();
+      pg.prune(now);
+      if !pg.active_tokens.is_empty() || !pg.created_pending.is_empty() {
+        if now >= deadline {
+          self.sh.first_wait_done.store(true, Ordering::Release);
+          return true;
+        }
+        let target = pg.next_expiry().map_or(deadline, |exp| deadline.min(exp));
+        let wait = target.saturating_duration_since(now);
+        if wait.is_zero() { continue; }
+        pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
+        continue;
+      }
+      if !cold_start_grace.is_zero() && !pg.saw_completed_rpc_or_progress
+        && let Some(ready_at) = pg.ready_at
+      {
+        let grace_end = ready_at + cold_start_grace;
+        if now < grace_end && now < deadline {
+          let wait = grace_end.min(deadline).saturating_duration_since(now);
+          pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
+          continue;
+        }
+      }
+      self.sh.first_wait_done.store(true, Ordering::Release);
+      return false;
+    }
+  }
+
   fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>) -> Result<Self, LspError> {
     let ((w_tx, w_rx), (s_tx, s_rx)) = (mpsc::sync_channel(256), mpsc::sync_channel(16));
     let sh = Arc::new(Shared {
       state: (Mutex::new(State::Cold), Condvar::new()), pending: Mutex::new(HashMap::new()),
       draining: (Mutex::new(HashMap::new()), Condvar::new()),
       push: (Mutex::new(PushState::default()), Condvar::new()), pull: Mutex::new(HashMap::new()),
+      progress: (Mutex::new(ProgressState::default()), Condvar::new()), first_wait_done: AtomicBool::new(false),
       open: Mutex::new(HashMap::new()), err: Mutex::new((VecDeque::new(), 0)),
       cb: Arc::clone(&cfg.circuit_breaker), stopping: AtomicBool::new(false),
       w_close: AtomicBool::new(false), w_abort: AtomicBool::new(false), crashed: AtomicBool::new(false),
@@ -251,8 +413,16 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
-    let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"callHierarchy":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let mut init_params = vec![
+      ("processId", std::process::id().into()),
+      ("rootUri", self.cfg.root_uri.as_str().into()),
+      ("capabilities", cc),
+    ];
+    if let Some(opts) = &self.cfg.initialization_options {
+      init_params.push(("initializationOptions", opts.clone()));
+    }
+    let res = self.req("initialize", obj(init_params), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
       let ws_diag = c
@@ -267,12 +437,32 @@ impl LspServerHandle {
         hover_provider: cap_on(c, "hoverProvider"), definition_provider: cap_on(c, "definitionProvider"),
         references_provider: cap_on(c, "referencesProvider"), code_action_provider: cap_on(c, "codeActionProvider"),
         formatting_provider: cap_on(c, "documentFormattingProvider"),
+        document_symbol_provider: cap_on(c, "documentSymbolProvider"),
+        call_hierarchy_provider: cap_on(c, "callHierarchyProvider"),
       })
     });
     let (lock, cvar) = &self.sh.state;
     match res {
-      Ok(c) => { *lk(lock) = State::Ready(c); cvar.notify_all(); Ok(c) }
-      Err(e) => { *lk(lock) = State::Closed(e.to_string()); cvar.notify_all(); Err(e) }
+      Ok(c) => {
+        {
+          let mut pg = lk(&self.sh.progress.0);
+          if pg.ready_at.is_none() { pg.ready_at = Some(Instant::now()); }
+          self.sh.progress.1.notify_all();
+        }
+        *lk(lock) = State::Ready(c);
+        cvar.notify_all();
+        Ok(c)
+      }
+      Err(e) => {
+        {
+          let mut pg = lk(&self.sh.progress.0);
+          pg.closed = true;
+          self.sh.progress.1.notify_all();
+        }
+        *lk(lock) = State::Closed(e.to_string());
+        cvar.notify_all();
+        Err(e)
+      }
     }
   }
 
@@ -467,6 +657,64 @@ impl LspServerHandle {
     self.opt_req(|c| c.references_provider, "textDocument/references", p, Vec::new(), |v| {
       Ok(v.as_array().ok_or(LspError::Protocol("invalid references"))?.iter().take(5000).filter_map(parse_loc).collect())
     })
+  }
+
+  /// Queries `textDocument/documentSymbol` and iteratively flattens `DocumentSymbol` / `SymbolInformation`
+  /// entries. Returns `Ok(None)` iff `documentSymbolProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn document_symbols(&self, uri: &str) -> Result<Option<Vec<LspDocumentSymbol>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.document_symbol_provider {
+      return Ok(None);
+    }
+    let params = obj([("textDocument", obj([("uri", uri.into())]))]);
+    match self.req("textDocument/documentSymbol", params, self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => Ok(None),
+      Ok(JsonValue::Null) => Ok(Some(Vec::new())),
+      Ok(val) => {
+        let arr = val.as_array().ok_or(LspError::Protocol("invalid documentSymbol"))?;
+        Ok(Some(parse_document_symbols(arr, uri)))
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Queries `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`.
+  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn incoming_calls(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspIncomingCall>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.call_hierarchy_provider {
+      return Ok(None);
+    }
+    let prep_val = match self.req("textDocument/prepareCallHierarchy", td_pos(uri, pos), self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => return Ok(None),
+      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(val) => val,
+      Err(err) => return Err(err),
+    };
+    let first_item = match prep_val {
+      JsonValue::Array(mut items) => {
+        if items.is_empty() {
+          return Ok(Some(Vec::new()));
+        }
+        items.swap_remove(0)
+      }
+      item @ JsonValue::Object(_) => item,
+      _ => return Err(LspError::Protocol("invalid prepareCallHierarchy")),
+    };
+    let calls_val = match self.req("callHierarchy/incomingCalls", obj([("item", first_item)]), self.cfg.rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => return Ok(None),
+      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(val) => val,
+      Err(err) => return Err(err),
+    };
+    let arr = calls_val.as_array().ok_or(LspError::Protocol("invalid incomingCalls"))?;
+    Ok(Some(parse_incoming_calls(arr)))
   }
 
   /// # Errors
@@ -779,6 +1027,30 @@ fn r_loop<R: Read>(r: R, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
   }
 }
 
+fn progress_token_key(token: Option<&JsonValue>) -> Option<String> {
+  let v = token?;
+  match v {
+    JsonValue::Str(_) | JsonValue::Num(_) => {
+      let mut s = to_json_string(v);
+      if s.len() > MAX_PROGRESS_TOKEN_BYTES {
+        let mut cut = MAX_PROGRESS_TOKEN_BYTES;
+        while cut > 0 && !s.is_char_boundary(cut) { cut -= 1; }
+        s.truncate(cut);
+      }
+      Some(s)
+    }
+    _ => None,
+  }
+}
+
+fn evict_oldest_progress(map: &mut HashMap<String, Instant>, key: &str) {
+  if !map.contains_key(key) && map.len() >= MAX_PROGRESS_TOKENS {
+    if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+      map.remove(&oldest);
+    }
+  }
+}
+
 fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
   match (msg.get("method").and_then(JsonValue::as_str), msg.get("id")) {
     (None, Some(id_v)) => {
@@ -790,6 +1062,37 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
         |eo| Err(LspError::RpcError(eo.get("code").and_then(JsonValue::as_i64).unwrap_or(-32603), eo.get("message").and_then(JsonValue::as_str).map_or_else(|| to_json_string(eo), str::to_owned))),
       );
       let _ = tx.try_send(out);
+      let mut pg = lk(&sh.progress.0);
+      if pg.ready_at.is_some() && !pg.saw_completed_rpc_or_progress {
+        pg.saw_completed_rpc_or_progress = true;
+        sh.progress.1.notify_all();
+      }
+    }
+    (Some("$/progress"), None) => {
+      let Some(p) = msg.get("params") else { return };
+      let Some(key) = progress_token_key(p.get("token")) else { return };
+      let Some(kind) = p.get("value").and_then(|v| v.get("kind")).and_then(JsonValue::as_str) else { return };
+      let now = Instant::now();
+      let mut pg = lk(&sh.progress.0);
+      pg.prune(now);
+      match kind {
+        "begin" => {
+          pg.created_pending.remove(&key);
+          evict_oldest_progress(&mut pg.active_tokens, &key);
+          pg.active_tokens.insert(key, now);
+          sh.progress.1.notify_all();
+        }
+        "report" => {
+          if let Some(ts) = pg.active_tokens.get_mut(&key) { *ts = now; }
+        }
+        "end" => {
+          pg.created_pending.remove(&key);
+          pg.active_tokens.remove(&key);
+          pg.saw_completed_rpc_or_progress = true;
+          sh.progress.1.notify_all();
+        }
+        _ => {}
+      }
     }
     (Some("textDocument/publishDiagnostics"), None) => {
       let Some(p) = msg.get("params") else { return };
@@ -813,7 +1116,20 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
       let rep = match m {
         "workspace/applyEdit" => rpc_response_ok(id, obj([("applied", false.into()), ("failureReason", "rejected".into())])),
         "workspace/configuration" => rpc_response_ok(id, JsonValue::Array(vec![JsonValue::Null; msg.get("params").and_then(|p| p.get("items")).and_then(JsonValue::as_array).map_or(0, <[JsonValue]>::len)])),
-        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "workspace/diagnostic/refresh" => rpc_response_ok(id, JsonValue::Null),
+        "window/workDoneProgress/create" => {
+          if let Some(key) = progress_token_key(msg.get("params").and_then(|p| p.get("token"))) {
+            let now = Instant::now();
+            let mut pg = lk(&sh.progress.0);
+            pg.prune(now);
+            if !pg.active_tokens.contains_key(&key) {
+              evict_oldest_progress(&mut pg.created_pending, &key);
+              pg.created_pending.insert(key, now);
+              sh.progress.1.notify_all();
+            }
+          }
+          rpc_response_ok(id, JsonValue::Null)
+        }
+        "client/registerCapability" | "client/unregisterCapability" | "workspace/diagnostic/refresh" => rpc_response_ok(id, JsonValue::Null),
         _ => rpc_response_err(id, -32601, "Method not found"),
       };
       if !sh.w_close.load(Ordering::SeqCst) { let _ = rtx.try_send(Some(rep)); }
@@ -939,6 +1255,82 @@ fn parse_diags(items: &[JsonValue]) -> Vec<RawLspDiagnostic> {
   }).collect()
 }
 
+fn cap_sym_name(raw: &str) -> String {
+  cap_utf8(raw.to_owned(), MAX_SYMBOL_NAME_BYTES)
+}
+
+fn parse_document_symbols(arr: &[JsonValue], target_uri: &str) -> Vec<LspDocumentSymbol> {
+  let target_norm = norm_uri(target_uri);
+  let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_DOCUMENT_SYMBOLS));
+  let mut stack: Vec<(&JsonValue, usize, Option<String>)> = Vec::with_capacity(arr.len().min(MAX_RAW_DOCUMENT_SYMBOLS));
+  for item in arr.iter().take(MAX_RAW_DOCUMENT_SYMBOLS).rev() {
+    stack.push((item, 0, None));
+  }
+  let mut inspected = 0usize;
+  let max_inspected = MAX_RAW_DOCUMENT_SYMBOLS.saturating_mul(4);
+  while let Some((node, depth, container)) = stack.pop() {
+    if out.len() >= MAX_RAW_DOCUMENT_SYMBOLS || inspected >= max_inspected {
+      break;
+    }
+    inspected += 1;
+    let Some(raw_name) = node.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
+      continue;
+    };
+    let kind = node.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    if let Some(loc) = node.get("location") {
+      let Some(loc_uri) = loc.get("uri").and_then(JsonValue::as_str) else { continue };
+      if norm_uri(loc_uri) != target_norm {
+        continue;
+      }
+      let Some(range) = loc.get("range").and_then(parse_range) else { continue };
+      let sym_container = node
+        .get("containerName")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(cap_sym_name);
+      out.push(LspDocumentSymbol { name: cap_sym_name(raw_name), kind, range, container: sym_container });
+      continue;
+    }
+    let Some(range) = node.get("range").or_else(|| node.get("selectionRange")).and_then(parse_range) else {
+      continue;
+    };
+    let name = cap_sym_name(raw_name);
+    if depth + 1 < MAX_SYMBOL_TREE_DEPTH
+      && let Some(children) = node.get("children").and_then(JsonValue::as_array)
+    {
+      let rem = MAX_RAW_DOCUMENT_SYMBOLS.saturating_sub(out.len() + 1);
+      for child in children.iter().take(rem).rev() {
+        stack.push((child, depth + 1, Some(name.clone())));
+      }
+    }
+    out.push(LspDocumentSymbol { name, kind, range, container });
+  }
+  out
+}
+
+fn parse_incoming_calls(arr: &[JsonValue]) -> Vec<LspIncomingCall> {
+  let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_INCOMING_CALLS));
+  for item in arr.iter().take(MAX_RAW_INCOMING_CALLS) {
+    let Some(from) = item.get("from") else { continue };
+    let Some(raw_name) = from.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
+    let Some(uri) = from.get("uri").and_then(JsonValue::as_str) else { continue };
+    let Some(selection_range) = from.get("selectionRange").or_else(|| from.get("range")).and_then(parse_range) else {
+      continue;
+    };
+    let kind = from.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    let call_site = item.get("fromRanges").and_then(JsonValue::as_array).and_then(|rs| rs.iter().find_map(parse_range));
+    out.push(LspIncomingCall {
+      name: cap_sym_name(raw_name),
+      kind,
+      uri: uri.to_owned(),
+      selection_range,
+      call_site,
+    });
+  }
+  out
+}
+
 #[must_use]
 pub fn norm_uri(uri: &str) -> String {
   const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -1001,6 +1393,48 @@ mod tests {
     if cfg!(windows) { assert_eq!(lookup("node_options"), Some(None), "Windows env removal must be case-insensitive"); }
     assert_eq!(lookup("GITHUB_TOKEN"), Some(None), "secret scrub must still apply");
     assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec!["--stdio".to_owned()]);
+  }
+
+  #[test]
+  fn initialize_emits_initialization_options_only_when_configured() -> Result<(), Box<dyn std::error::Error>> {
+    for with_opts in [false, true] {
+      let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+      let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+      let seen_init = Arc::new(Mutex::new(None::<JsonValue>));
+      let seen_s = Arc::clone(&seen_init);
+      let srv = thread::spawn(move || -> Result<(), FrameError> {
+        let (mut b, mut rb) = (Vec::new(), Vec::new());
+        let init_msg = read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof)?;
+        *lk(&seen_s) = init_msg.get("params").cloned();
+        let id = init_msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", obj(Vec::<(&str, JsonValue)>::new()))])), &mut b)?;
+        let _ = read_content_length_frame(&mut sr, &mut rb)?;
+        if let Some(sd) = read_content_length_frame(&mut sr, &mut rb)? {
+          write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut b)?;
+        }
+        sc.close();
+        Ok(())
+      });
+      let mut cfg = LspSpawnConfig::new("astro-ls", PathBuf::from("/astro"), Vec::new(), "file:///w", PathBuf::from("."));
+      if with_opts {
+        cfg = cfg.with_initialization_options(obj([("typescript", obj([("tsdk", "/w/node_modules/typescript/lib".into())]))]));
+      }
+      let mut h = LspServerHandle::start(cfg, s2c, c2s.clone(), None, None)?;
+      h.ensure_initialized()?;
+      h.shutdown();
+      c2s.close();
+      let _ = srv.join();
+      let params = lk(&seen_init).take().ok_or("missing initialize params")?;
+      if with_opts {
+        assert_eq!(
+          params.get("initializationOptions").and_then(|o| o.get("typescript")).and_then(|t| t.get("tsdk")).and_then(JsonValue::as_str),
+          Some("/w/node_modules/typescript/lib")
+        );
+      } else {
+        assert!(params.get("initializationOptions").is_none());
+      }
+    }
+    Ok(())
   }
 
   struct GateW(Arc<(Mutex<bool>, Condvar)>);
@@ -1165,6 +1599,287 @@ mod tests {
     handle.shutdown();
     c2s.close();
     let _ = srv.join();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn progress_tracking_bounds_cold_grace_expiry_and_crash_wakeup() -> Result<(), Box<dyn std::error::Error>> {
+    struct ClosePipe(MemPipe, MemPipe);
+    impl Drop for ClosePipe { fn drop(&mut self) { self.0.close(); self.1.close(); } }
+    // 1. Advertises window.workDoneProgress, handles create/begin/end, wakes early, and detects crash.
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let (step_tx, step_rx) = mpsc::sync_channel::<()>(1);
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let init = rd()?;
+      let wd_cap = init.get("params").and_then(|p| p.get("capabilities")).and_then(|c| c.get("window")).and_then(|w| w.get("workDoneProgress")).and_then(JsonValue::as_bool);
+      assert_eq!(wd_cap, Some(true));
+      write_content_length_frame(&mut sw, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}"#)?, &mut wb)?;
+      let _initialized = rd()?;
+      write_content_length_frame(&mut sw, &rpc_request(77, "window/workDoneProgress/create", obj([("token", "idx-1".into())])), &mut wb)?;
+      let create_rep = rd()?;
+      assert_eq!(create_rep.get("id").and_then(JsonValue::as_u64), Some(77));
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", "idx-1".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))])), &mut wb)?;
+      thread::sleep(Duration::from_millis(60));
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", "idx-1".into()), ("value", obj([("kind", "end".into())]))])), &mut wb)?;
+
+      let _ = step_rx.recv();
+      // Second token that never ends -> times out wait_ready, then server closes mid-second-wait
+      write_content_length_frame(&mut sw, &rpc_notification("$/progress", obj([("token", 99.into()), ("value", obj([("kind", "begin".into())]))])), &mut wb)?;
+      let _ = step_rx.recv();
+      thread::sleep(Duration::from_millis(30));
+      sc.close();
+      Ok(())
+    });
+
+    let h = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone())?;
+    assert!(!h.has_completed_initial_wait());
+    let _caps = h.ensure_initialized()?;
+    let t0 = Instant::now();
+    let still = h.wait_ready(Duration::from_millis(1500), COLD_START_GRACE);
+    assert!(!still, "expected progress end to wake wait_ready");
+    assert!(t0.elapsed() < Duration::from_millis(800));
+    assert!(h.has_completed_initial_wait() && !h.has_active_progress());
+
+    let _ = step_tx.send(());
+    // Wait for token 99 begin
+    let dl = Instant::now() + Duration::from_millis(500);
+    while !h.has_active_progress() && Instant::now() < dl { thread::sleep(Duration::from_millis(5)); }
+    assert!(h.has_active_progress() && h.is_indexing(Duration::ZERO));
+    assert!(h.wait_ready(Duration::from_millis(40), Duration::ZERO), "must report still indexing at short budget");
+    let _ = step_tx.send(());
+    let t_crash = Instant::now();
+    assert!(!h.wait_ready(Duration::from_millis(1500), Duration::ZERO), "crash must wake wait_ready immediately");
+    assert!(t_crash.elapsed() < Duration::from_millis(800));
+    c2s.close();
+    drop(h);
+    let _ = srv.join();
+
+    // 2. Flood (>64 tokens, >128B) stays bounded, and pending create expires after PROGRESS_CREATE_GRACE.
+    let (c2s2, s2c2) = (MemPipe::default(), MemPipe::default());
+    let h2 = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), s2c2.clone(), c2s2.clone())?;
+    let close2 = ClosePipe(s2c2, c2s2);
+    let pad_tok = "x".repeat(200);
+    for i in 0..100usize {
+      let tok = format!("tok-{i:03}-{pad_tok}");
+      on_msg(&rpc_notification("$/progress", obj([("token", tok.into()), ("value", obj([("kind", "begin".into())]))])), &h2.w_tx.as_ref().ok_or("tx")?.clone(), &h2.sh);
+    }
+    {
+      let pg = lk(&h2.sh.progress.0);
+      assert_eq!(pg.active_tokens.len(), MAX_PROGRESS_TOKENS);
+      assert!(pg.active_tokens.keys().all(|k| k.len() <= MAX_PROGRESS_TOKEN_BYTES));
+    }
+    for i in 0..100usize {
+      let tok = format!("pending-{i}");
+      on_msg(&rpc_request(u64::try_from(i + 1)?, "window/workDoneProgress/create", obj([("token", tok.into())])), &h2.w_tx.as_ref().ok_or("tx")?.clone(), &h2.sh);
+    }
+    assert_eq!(lk(&h2.sh.progress.0).created_pending.len(), MAX_PROGRESS_TOKENS);
+    drop(close2);
+    drop(h2);
+
+    // 3. Create without begin expires within PROGRESS_CREATE_GRACE
+    let (pipe_c, pipe_s) = (MemPipe::default(), MemPipe::default());
+    let (mut reader, mut writer, end_pipe) = (BufReader::new(pipe_c.clone()), BufWriter::new(pipe_s.clone()), pipe_s.clone());
+    let server = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut reader, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _ = rd()?;
+      write_content_length_frame(&mut writer, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#)?, &mut wb)?;
+      let _ = rd()?;
+      write_content_length_frame(&mut writer, &rpc_request(2, "window/workDoneProgress/create", obj([("token", "orphan".into())])), &mut wb)?;
+      let _ = rd()?;
+      let sd = rd()?;
+      write_content_length_frame(&mut writer, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      let _ = read_content_length_frame(&mut reader, &mut rb);
+      end_pipe.close();
+      Ok(())
+    });
+    let mut h3 = LspServerHandle::from_io(LspSpawnConfig::new("ra", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from(".")), pipe_s, pipe_c.clone())?;
+    let _ = h3.ensure_initialized()?;
+    let t_orphan = Instant::now();
+    assert!(!h3.wait_ready(Duration::from_millis(1500), COLD_START_GRACE), "orphan create must expire");
+    assert!(t_orphan.elapsed() < Duration::from_millis(800));
+    h3.shutdown();
+    pipe_c.close();
+    let _ = server.join();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn document_symbols_and_incoming_calls_bounds_and_capabilities() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(symbol_kind_name(1), "file");
+    assert_eq!(symbol_kind_name(12), "function");
+    assert_eq!(symbol_kind_name(26), "type_parameter");
+    assert_eq!(symbol_kind_name(0), "unknown");
+    assert_eq!(symbol_kind_name(99), "unknown");
+
+    // 1. Server supporting hierarchical documentSymbol + callHierarchy with opaque `data`.
+    let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let init = rd()?;
+      let td_caps = init.get("params").and_then(|p| p.get("capabilities")).and_then(|c| c.get("textDocument"));
+      assert_eq!(td_caps.and_then(|t| t.get("documentSymbol")).and_then(|d| d.get("hierarchicalDocumentSymbolSupport")).and_then(JsonValue::as_bool), Some(true));
+      assert_eq!(td_caps.and_then(|t| t.get("callHierarchy")).and_then(|c| c.get("dynamicRegistration")).and_then(JsonValue::as_bool), Some(false));
+      write_content_length_frame(
+        &mut sw,
+        &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8","documentSymbolProvider":true,"callHierarchyProvider":{"workDoneProgress":true}}}}"#)?,
+        &mut wb,
+      )?;
+      let _initialized = rd()?;
+
+      let rng = |sl: u32, el: u32| obj([
+        ("start", obj([("line", sl.into()), ("character", 0.into())])),
+        ("end", obj([("line", el.into()), ("character", 5.into())])),
+      ]);
+
+      // Call 1: nested DocumentSymbol + long (>256B) UTF-8 name
+      let ds1 = rd()?;
+      assert_eq!(ds1.get("method").and_then(JsonValue::as_str), Some("textDocument/documentSymbol"));
+      let long_name = format!("🦀{}", "a".repeat(300));
+      let tree = vec![
+        obj([
+          ("name", long_name.into()),
+          ("kind", 5.into()),
+          ("range", rng(0, 10)),
+          ("selectionRange", rng(0, 0)),
+          ("children", JsonValue::Array(vec![
+            obj([("name", "method_a".into()), ("kind", 6.into()), ("range", rng(2, 5)), ("selectionRange", rng(2, 2))]),
+          ])),
+        ]),
+      ];
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds1.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(tree)), &mut wb)?;
+
+      // Call 2: legacy SymbolInformation array filtering mismatched URI
+      let ds2 = rd()?;
+      let legacy = vec![
+        obj([("name", "keep_fn".into()), ("kind", 12.into()), ("containerName", "mod_x".into()), ("location", obj([("uri", "file:///C:/w/a.py".into()), ("range", rng(1, 3))]))]),
+        obj([("name", "drop_other".into()), ("kind", 12.into()), ("location", obj([("uri", "file:///C:/w/other.py".into()), ("range", rng(1, 1))]))]),
+      ];
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds2.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(legacy)), &mut wb)?;
+
+      // Call 3: null documentSymbol -> Ok(Some([]))
+      let ds3 = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(ds3.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+
+      // Call 4: prepareCallHierarchy -> incomingCalls verifying verbatim `data` + empty fromRanges fallback + 256 cap
+      let pch = rd()?;
+      assert_eq!(pch.get("method").and_then(JsonValue::as_str), Some("textDocument/prepareCallHierarchy"));
+      let opaque_item = obj([
+        ("name", "target".into()),
+        ("kind", 12.into()),
+        ("uri", "file:///C:/w/a.py".into()),
+        ("range", rng(1, 3)),
+        ("selectionRange", rng(1, 1)),
+        ("data", obj([("token", "opaque-99".into()), ("nested", JsonValue::Array(vec![1.into(), true.into()]))])),
+      ]);
+      write_content_length_frame(&mut sw, &rpc_response_ok(pch.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(vec![opaque_item.clone()])), &mut wb)?;
+
+      let inc = rd()?;
+      assert_eq!(inc.get("method").and_then(JsonValue::as_str), Some("callHierarchy/incomingCalls"));
+      assert_eq!(inc.get("params").and_then(|p| p.get("item")), Some(&opaque_item));
+      let mut incoming_arr = Vec::with_capacity(270);
+      incoming_arr.push(obj([
+        ("from", obj([("name", "caller_explicit".into()), ("kind", 12.into()), ("uri", "file:///C:/w/b.py".into()), ("range", rng(4, 9)), ("selectionRange", rng(4, 4))])),
+        ("fromRanges", JsonValue::Array(vec![rng(7, 7)])),
+      ]));
+      incoming_arr.push(obj([
+        ("from", obj([("name", "caller_fallback".into()), ("kind", 6.into()), ("uri", "file:///C:/w/c.py".into()), ("range", rng(10, 15)), ("selectionRange", rng(11, 11))])),
+        ("fromRanges", JsonValue::Array(Vec::new())),
+      ]));
+      for idx in 2..270_u32 {
+        incoming_arr.push(obj([
+          ("from", obj([("name", format!("extra_{idx}").into()), ("kind", 12.into()), ("uri", "file:///C:/w/d.py".into()), ("range", rng(idx, idx)), ("selectionRange", rng(idx, idx))])),
+          ("fromRanges", JsonValue::Array(Vec::new())),
+        ]));
+      }
+      write_content_length_frame(&mut sw, &rpc_response_ok(inc.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(incoming_arr)), &mut wb)?;
+
+      // Call 5: prepareCallHierarchy returns [] -> must NOT emit callHierarchy/incomingCalls
+      let pch_empty = rd()?;
+      write_content_length_frame(&mut sw, &rpc_response_ok(pch_empty.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Array(Vec::new())), &mut wb)?;
+
+      let sd = rd()?;
+      assert_eq!(sd.get("method").and_then(JsonValue::as_str), Some("shutdown"));
+      write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      drop(rd);
+      let _ = read_content_length_frame(&mut sr, &mut rb);
+      sc.close();
+      Ok(())
+    });
+
+    let mut h = LspServerHandle::from_io(LspSpawnConfig::new("ty", PathBuf::from("/ty"), Vec::new(), "file:///C:/w", PathBuf::from(".")), s2c, c2s.clone())?;
+    let caps = h.ensure_initialized()?;
+    assert!(caps.document_symbol_provider && caps.call_hierarchy_provider);
+
+    let syms = h.document_symbols("file:///c%3a/w/a.py")?.ok_or("syms")?;
+    assert_eq!(syms.len(), 2);
+    assert!(syms[0].name.len() <= MAX_SYMBOL_NAME_BYTES && syms[0].name.ends_with("..."));
+    assert_eq!(syms[1].name, "method_a");
+    assert_eq!(syms[1].container.as_deref(), Some(syms[0].name.as_str()));
+
+    // Direct parser test for depth > 32 and node > 4096 bounds
+    let mk_rng = |l: u32| obj([("start", obj([("line", l.into()), ("character", 0.into())])), ("end", obj([("line", l.into()), ("character", 1.into())]))]);
+    let mut deep = obj([("name", "leaf_over_32".into()), ("kind", 13.into()), ("range", mk_rng(50))]);
+    for d in (0..40_u32).rev() {
+      deep = obj([("name", format!("lvl_{d}").into()), ("kind", 3.into()), ("range", mk_rng(d)), ("children", JsonValue::Array(vec![deep]))]);
+    }
+    let flat_deep = parse_document_symbols(&[deep], "file:///w/a.py");
+    assert!(!flat_deep.iter().any(|s| s.name == "leaf_over_32"), "depth >= 32 must be pruned");
+    assert_eq!(flat_deep.len(), MAX_SYMBOL_TREE_DEPTH);
+
+    let wide: Vec<JsonValue> = (0..5_000_u32).map(|k| obj([("name", format!("s_{k}").into()), ("kind", 12.into()), ("range", mk_rng(k))])).collect();
+    let flat_wide = parse_document_symbols(&wide, "file:///w/a.py");
+    assert_eq!(flat_wide.len(), MAX_RAW_DOCUMENT_SYMBOLS);
+
+    let leg_syms = h.document_symbols("file:///c%3a/w/a.py")?.ok_or("legacy")?;
+    assert_eq!(leg_syms.len(), 1);
+    assert_eq!((leg_syms[0].name.as_str(), leg_syms[0].container.as_deref()), ("keep_fn", Some("mod_x")));
+
+    assert_eq!(h.document_symbols("file:///C:/w/a.py")?, Some(Vec::new()));
+
+    let calls = h.incoming_calls("file:///C:/w/a.py", LspPosition { line: 1, character: 0 })?.ok_or("calls")?;
+    assert_eq!(calls.len(), MAX_RAW_INCOMING_CALLS);
+    assert_eq!(calls[0].call_site, Some(LspRange { start: LspPosition { line: 7, character: 0 }, end: LspPosition { line: 7, character: 5 } }));
+    assert_eq!(calls[1].call_site, None);
+    assert_eq!(calls[1].selection_range.start.line, 11);
+
+    assert_eq!(h.incoming_calls("file:///C:/w/a.py", LspPosition { line: 0, character: 0 })?, Some(Vec::new()));
+    h.shutdown();
+    c2s.close();
+    let _ = srv.join();
+
+    // 2. Server without capabilities or returning -32601 yields Ok(None)
+    let (p_c, p_s) = (MemPipe::default(), MemPipe::default());
+    let (mut sr2, mut sw2, sc2) = (BufReader::new(p_c.clone()), BufWriter::new(p_s.clone()), p_s.clone());
+    let peer_thread = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr2, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let _ = rd()?;
+      write_content_length_frame(&mut sw2, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"documentSymbolProvider":true,"callHierarchyProvider":true}}}"#)?, &mut wb)?;
+      let _ = rd()?;
+      for _ in 0..2 {
+        let req = rd()?;
+        write_content_length_frame(&mut sw2, &rpc_response_err(req.get("id").cloned().unwrap_or(JsonValue::Null), -32601, "Method not found"), &mut wb)?;
+      }
+      let sd = rd()?;
+      write_content_length_frame(&mut sw2, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut wb)?;
+      let _ = read_content_length_frame(&mut sr2, &mut rb);
+      sc2.close();
+      Ok(())
+    });
+    let mut h2 = LspServerHandle::from_io(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), p_s, p_c.clone())?;
+    assert_eq!(h2.document_symbols("file:///w/a.py")?, None);
+    assert_eq!(h2.incoming_calls("file:///w/a.py", LspPosition { line: 0, character: 0 })?, None);
+    h2.shutdown();
+    p_c.close();
+    let _ = peer_thread.join();
     Ok(())
   }
 }

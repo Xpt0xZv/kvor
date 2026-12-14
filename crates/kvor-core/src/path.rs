@@ -78,11 +78,14 @@ impl AllowedRoots {
       std::env::current_dir().map_err(|e| PathError::Io(dir.to_path_buf(), e))?.join(dir)
     };
     validate_raw_path_with_roots(&abs, Some(self))?;
-    let canon = match canon_clean(&abs) {
-      Ok(c) => c,
-      Err(_) if !self.roots.iter().any(|r| lex_starts_with(&abs, r)) => return Err(PathError::OutsideAllowedRoots(abs)),
-      Err(e) => return Err(e),
-    };
+    let clean_abs = strip_windows_verbatim_prefix(&abs);
+    if !self.roots.iter().any(|r| path_starts_with_in_root(&clean_abs, r)) {
+      return Err(PathError::OutsideAllowedRoots(abs));
+    }
+    if is_secret_or_vcs_path(&clean_abs) {
+      return Err(PathError::DeniedSecretPath(clean_abs));
+    }
+    let canon = canon_clean(&abs)?;
     if !self.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
     if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
     if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
@@ -91,6 +94,18 @@ impl AllowedRoots {
   }
 
   #[must_use] pub fn contains(&self, p: &Path) -> bool { self.roots.iter().any(|r| p.starts_with(r)) }
+
+  #[must_use]
+  pub fn longest_matching_root(&self, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_absolute() { return None; }
+    let clean = strip_windows_verbatim_prefix(candidate);
+    lex_norm(&clean)?;
+    self.roots
+      .iter()
+      .filter(|r| path_starts_with_in_root(&clean, r))
+      .max_by_key(|r| (r.components().count(), r.as_os_str().len()))
+      .cloned()
+  }
 
   #[must_use]
   pub fn allows_unc(&self, server: &str, share: &str) -> bool {
@@ -119,7 +134,7 @@ impl ValidatedWorkspacePath {
     let joined = prep_candidate(allowed, ws, candidate)?;
     let canon = match canon_clean(&joined) {
       Ok(c) => c,
-      Err(_) if !lex_starts_with(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
+      Err(_) if !path_starts_with_in_root(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
       Err(e) => return Err(e),
     };
     check_canon(allowed, ws, &canon)?;
@@ -136,7 +151,7 @@ impl ValidatedWorkspacePath {
     match fs::symlink_metadata(&joined) {
       Ok(_) => Self::resolve_under_canonical_workspace(allowed, ws, candidate).map(|v| (v, true)),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        if !lex_starts_with(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
+        if !path_starts_with_in_root(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
         let lex = lex_norm(&joined).ok_or_else(|| PathError::OutsideWorkspace(joined.clone()))?;
         let (mut tail, mut cur) = (Vec::new(), lex.as_path());
         while fs::symlink_metadata(cur).is_err() {
@@ -197,18 +212,8 @@ pub fn is_secret_or_vcs_path(p: &Path) -> bool { is_secret_path_impl(p, false) }
 /// telemetry store under `~/.kvor/stats` stays usable while every other secret rule still applies.
 pub(crate) fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool { is_secret_path_impl(p, true) }
 
-fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
-  for c in p.components() {
-    if let Component::Normal(s) = c {
-      let ls = s.to_string_lossy();
-      let tr = ls.trim_end_matches([' ', '.']);
-      if tr.is_empty() { continue; }
-      if allow_kvor_state && tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
-      if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
-    }
-  }
-  let Some(raw_n) = p.file_name() else { return false };
-  let l_raw = raw_n.to_string_lossy().to_ascii_lowercase();
+fn is_secret_filename(raw_name: &str) -> bool {
+  let l_raw = raw_name.to_ascii_lowercase();
   let l = l_raw.trim_end_matches([' ', '.']);
   if l.is_empty() { return false; }
   if l.starts_with(".env") { return !matches!(l, ".env.example" | ".env.sample" | ".env.template"); }
@@ -219,6 +224,29 @@ fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
     || l.contains(".tfstate")
     || (ext == Some("json") && l[..l.len() - 5].ends_with(".tfvars"))
     || matches!(ext, Some("env" | "pem" | "key" | "pfx" | "p12" | "tfvars"))
+}
+
+fn is_secret_path_impl(p: &Path, allow_kvor_state: bool) -> bool {
+  let mut last_seg: Option<String> = None;
+  for c in p.components() {
+    if let Component::Normal(s) = c {
+      let ls = s.to_string_lossy();
+      // Split on both `/` and `\` so backslash-delimited secret/VCS paths like `.kvor\...` are denied on Unix too.
+      for seg in ls.split(['/', '\\']) {
+        let tr = seg.trim_end_matches([' ', '.']);
+        if tr.is_empty() { continue; }
+        last_seg = Some(tr.to_owned());
+        if allow_kvor_state && tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
+        if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
+      }
+    }
+  }
+  if let Some(ref seg) = last_seg
+    && is_secret_filename(seg)
+  {
+    return true;
+  }
+  p.file_name().is_some_and(|raw_n| is_secret_filename(&raw_n.to_string_lossy()))
 }
 
 /// # Errors
@@ -394,8 +422,74 @@ pub(crate) fn lex_norm(p: &Path) -> Option<PathBuf> {
   Some(segs.into_iter().collect())
 }
 
-pub(crate) fn lex_starts_with(child: &Path, base: &Path) -> bool {
-  let (Some(cn), Some(bn)) = (lex_norm(child), lex_norm(base)) else { return false };
+pub(crate) fn path_starts_with_in_root(child: &Path, base: &Path) -> bool {
+  lex_starts_with(child, base) || canon_prefix_starts_with(child, base)
+}
+
+#[cfg(windows)]
+fn same_windows_root_prefix(a: &Path, b: &Path) -> bool {
+  match (a.components().next(), b.components().next()) {
+    (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
+      pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
+    }
+    _ => false,
+  }
+}
+
+/// Resolves OS path aliases above/at `base` (Windows 8.3 short paths such as `RUNNER~1`,
+/// macOS `/var` -> `/private/var`) without crossing symlinks or junctions at or below `base`
+/// and without leaking host existence oracles outside `base`.
+fn canon_prefix_starts_with(child: &Path, base: &Path) -> bool {
+  let child_clean = strip_windows_verbatim_prefix(child);
+  let base_clean = strip_windows_verbatim_prefix(base);
+  let Some(lex) = lex_norm(&child_clean) else {
+    return false;
+  };
+  if !lex.is_absolute() {
+    return false;
+  }
+  #[cfg(windows)]
+  if !same_windows_root_prefix(&lex, &base_clean) {
+    return false;
+  }
+
+  let mut prefix = PathBuf::new();
+  let mut matched_base = false;
+  for comp in lex.components() {
+    prefix.push(comp);
+    if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+      continue;
+    }
+    match fs::symlink_metadata(&prefix) {
+      Ok(m) => {
+        let is_sym = m.file_type().is_symlink();
+        if matched_base {
+          if is_sym {
+            return false;
+          }
+          continue;
+        }
+        #[cfg(windows)]
+        if is_sym {
+          return false;
+        }
+        if !is_sym
+          && canon_clean(&prefix)
+            .is_ok_and(|canon| lex_starts_with(&canon, &base_clean) && lex_starts_with(&base_clean, &canon))
+        {
+          matched_base = true;
+        }
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => return matched_base,
+      Err(_) => return false,
+    }
+  }
+  matched_base
+}
+
+fn lex_starts_with(child: &Path, base: &Path) -> bool {
+  let (child_clean, base_clean) = (strip_windows_verbatim_prefix(child), strip_windows_verbatim_prefix(base));
+  let (Some(cn), Some(bn)) = (lex_norm(&child_clean), lex_norm(&base_clean)) else { return false };
   let mut ci = cn.components();
   for bc in bn.components() {
     let Some(cc) = ci.next() else { return false };
@@ -497,7 +591,7 @@ mod tests {
     for u_bad in ["file://evil.example/share/a.json", "file:////evil.example/share/a.json", "file:///%5c%5cevil.example/share/a.json"] {
       assert!(matches!(file_uri_to_path(u_bad), Err(PathError::InvalidUri(_))), "accepted {u_bad}");
     }
-    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", ".KVOR./bin/x.json"] {
+    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", r"x\.env", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", r"x\credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", r".kvor\trusted-workspaces.json", r".git\config", ".KVOR./bin/x.json"] {
       assert!(is_secret_or_vcs_path(Path::new(bad)), "missed secret {bad}");
     }
     assert!(!is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/stats")) && is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/.ssh")));
@@ -515,6 +609,82 @@ mod tests {
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\??\UNC\198.51.100.7\share")), Err(PathError::ReservedDeviceName(_))));
     assert!(matches!(al.validate_workspace_dir(Path::new(r"\\198.51.100.7\share")), Err(PathError::OutsideAllowedRoots(_))));
     assert!(!PathError::OutsideWorkspace(PathBuf::from("/etc/shadow")).to_string().contains("shadow"));
+    Ok(())
+  }
+
+  #[test]
+  fn longest_matching_root_nested_and_case_insensitive() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kv-lmr-{}-{nonce}", std::process::id()));
+    let outer = base.join("repos");
+    let inner = outer.join("service-a");
+    let sibling = outer.join("service-a-evil");
+    std::fs::create_dir_all(&inner)?;
+    std::fs::create_dir_all(&sibling)?;
+    let al = AllowedRoots::new([&outer, &inner])?;
+    let outer_c = strip_windows_verbatim_prefix(&fs::canonicalize(&outer)?);
+    let inner_c = strip_windows_verbatim_prefix(&fs::canonicalize(&inner)?);
+
+    assert_eq!(al.longest_matching_root(&inner_c.join("src/lib.rs")), Some(inner_c.clone()));
+    assert_eq!(al.longest_matching_root(&outer_c.join("service-a-evil/main.rs")), Some(outer_c.clone()));
+    assert_eq!(al.longest_matching_root(Path::new("relative/a.rs")), None);
+    assert_eq!(al.longest_matching_root(&outer_c.join("../outside/a.rs")), None);
+    if cfg!(windows) {
+      let s = inner_c.display().to_string();
+      let toggled = format!("{}{}", s[..1].to_ascii_lowercase(), s[1..].to_ascii_uppercase());
+      assert_eq!(al.longest_matching_root(&PathBuf::from(toggled).join("a.rs")), Some(inner_c.clone()));
+      let verbatim = PathBuf::from(format!(r"\\?\{}", inner_c.display())).join("a.rs");
+      assert_eq!(al.longest_matching_root(&verbatim), Some(inner_c));
+    }
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn windows_short_path_8_3_confinement_and_secret_denial() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kvor long workspace {}-{nonce}", std::process::id()));
+    let ws = base.join("nested very long project root");
+    let outside = base.join("outside long sibling");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&outside)?;
+    fs::write(ws.join(".env"), "K=1\n")?;
+    fs::write(ws.join("ok.json"), "{}\n")?;
+    fs::write(outside.join("secret.json"), "{}\n")?;
+
+    let short_ws_out = Command::new("cmd")
+      .args(["/C", "for %I in (.) do @echo %~sI"])
+      .current_dir(&ws)
+      .output()?;
+    let short_out_out = Command::new("cmd")
+      .args(["/C", "for %I in (.) do @echo %~sI"])
+      .current_dir(&outside)
+      .output()?;
+    let short_ws = PathBuf::from(String::from_utf8(short_ws_out.stdout)?.trim());
+    let short_outside = PathBuf::from(String::from_utf8(short_out_out.stdout)?.trim());
+    if short_ws == strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?) {
+      let _ = fs::remove_dir_all(&base);
+      return Ok(());
+    }
+
+    let al = AllowedRoots::new([&short_ws])?;
+    let ws_canon = al.validate_workspace_dir(&short_ws)?;
+    assert_eq!(al.longest_matching_root(&short_ws.join("ok.json")), Some(ws_canon.clone()));
+    assert!(al.longest_matching_root(&short_outside.join("secret.json")).is_none());
+    assert!(matches!(
+      al.validate_workspace_dir(&short_outside),
+      Err(PathError::OutsideAllowedRoots(_))
+    ));
+    assert!(matches!(
+      ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join(".env")),
+      Err(PathError::DeniedSecretPath(_))
+    ));
+    assert!(ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join("ok.json")).is_ok());
+    let (_, exists_missing) = ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_ws.join("sub/new.json"))?;
+    assert!(!exists_missing);
+    let _ = fs::remove_dir_all(&base);
     Ok(())
   }
 }

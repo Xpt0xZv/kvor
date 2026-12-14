@@ -1,8 +1,10 @@
 use crate::check::KvorError;
 use crate::path::{
   AllowedRoots, has_reserved_device_name, is_secret_or_vcs_path_allowing_kvor_state, lex_norm,
-  strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, validate_raw_path_with_roots,
+  strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
+#[cfg(any(not(unix), test))]
+use crate::path::strip_windows_verbatim_prefix_str;
 use kvor_json::{JsonValue, obj, parse_json_bytes, write_json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -23,15 +25,16 @@ pub const MAX_BUCKETS_PER_WORKSPACE: usize = 128;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_READ_DIR_ENTRIES: usize = 4096;
 
-const TOOLS: [&str; 6] = [
+const TOOLS: [&str; 7] = [
   "set_workspace",
   "get_diagnostics",
   "apply_safe_fixes",
   "inspect_symbol",
   "validate_edit",
+  "file_outline",
   "invalid_call",
 ];
-pub const LSPS: [&str; 8] = [
+pub const LSPS: [&str; 13] = [
   "-",
   "tvek",
   "svol",
@@ -39,9 +42,14 @@ pub const LSPS: [&str; 8] = [
   "ty",
   "rust-analyzer",
   "gopls",
+  "biome",
+  "taplo",
+  "typescript-language-server",
+  "svelteserver",
+  "astro-ls",
   "multi",
 ];
-pub const LANGS: [&str; 8] = [
+pub const LANGS: [&str; 16] = [
   "-",
   "json",
   "jsonc",
@@ -49,6 +57,14 @@ pub const LANGS: [&str; 8] = [
   "python",
   "rust",
   "go",
+  "typescript",
+  "typescriptreact",
+  "javascript",
+  "javascriptreact",
+  "css",
+  "toml",
+  "svelte",
+  "astro",
   "multi",
 ];
 const ROW_KEYS: [&str; 10] = [
@@ -855,7 +871,7 @@ impl TelemetryRecorder {
       .get("params")
       .and_then(|params| params.get("name"))
       .and_then(JsonValue::as_str)
-      .and_then(|name| pick_closed(name, &TOOLS[..5]))
+      .and_then(|name| pick_closed(name, &TOOLS[..6]))
       .unwrap_or("invalid_call");
     let latency_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     let tokens_used = estimate_tokens(in_bytes).saturating_add(estimate_tokens(out_bytes));
@@ -1238,5 +1254,23 @@ mod tests {
     let _ = fs::remove_dir_all(&temp_dir);
     assert_eq!(recovered.workspaces.len(), MAX_HISTORY_WORKSPACES);
     Ok(())
+  }
+
+  #[test]
+  fn telemetry_closed_sets_cover_all_tools_and_routable_languages() {
+    for tool in crate::toolchain::ToolId::ALL {
+      assert!(LSPS.contains(&tool.bin_name()), "LSPS missing {}", tool.bin_name());
+    }
+    let mut langs = std::collections::BTreeSet::new();
+    for sample in [
+      "a.json", "a.jsonc", "a.xml", "a.py", "a.rs", "a.go",
+      "a.ts", "a.tsx", "a.js", "a.jsx", "a.css", "a.toml", "a.svelte", "a.astro",
+    ] {
+      if let Some((spec, _)) = crate::routing::route_path(Path::new(sample)) {
+        langs.insert(spec.lang);
+        assert!(LANGS.contains(&spec.lang), "LANGS missing {}", spec.lang);
+      }
+    }
+    assert_eq!(langs.len(), crate::routing::ROUTABLE_LANG_COUNT);
   }
 }
