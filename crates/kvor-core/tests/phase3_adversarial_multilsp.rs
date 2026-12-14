@@ -1325,6 +1325,7 @@ fn max_lsp_procs_one_partial_failure_rollback_and_pool_cap() -> TestResult {
 #[allow(clippy::too_many_lines)]
 fn directory_get_diagnostics_five_subprojects_enforces_max_lsp_procs_two() -> TestResult {
     let tmp = TempWorkspace::new("five-subroots")?;
+    fs::write(tmp.0.join(".gitignore"), "Cargo.toml\n")?;
     for idx in 0..5_usize {
         let crate_dir = tmp.0.join(format!("crate_{idx}"));
         fs::create_dir_all(crate_dir.join("src"))?;

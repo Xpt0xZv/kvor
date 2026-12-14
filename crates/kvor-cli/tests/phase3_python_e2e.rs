@@ -132,7 +132,7 @@ fn cli_live_python_check_mcp_multilsp_and_gitignore_e2e() -> TestResult {
         ws.join("pyproject.toml"),
         "[project]\nname = \"kvor-cli-py-e2e\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
     )?;
-    fs::write(ws.join(".gitignore"), "generated/\n*.skip.py\n")?;
+    fs::write(ws.join(".gitignore"), "generated/\n*.skip.py\npyproject.toml\n")?;
     fs::write(ws.join(".kvorignore"), "!.env\n!.git/config\n!.venv/ignored.py\n")?;
     fs::write(ws.join(".env"), "TOKEN=secret\n")?;
     fs::write(ws.join(".git/config"), "[core]\n")?;

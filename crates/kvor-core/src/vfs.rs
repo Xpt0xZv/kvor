@@ -1738,7 +1738,7 @@ impl WorkspaceSession {
     let can_commit = write_if_clean
       && clean
       && !self.is_read_only()
-      && server_status.iter().all(|s| s.state == ServerState::Ready);
+      && server_status.iter().all(|s| matches!(s.state, ServerState::Ready | ServerState::UntrustedSkipped));
 
     let mut committed = false;
     if can_commit {
@@ -2744,7 +2744,7 @@ fn is_test_path(rel: &str) -> bool {
 mod tests {
   use super::*;
   use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
-  use kvor_json::{JsonValue, obj, parse_json, rpc_response_ok};
+  use kvor_json::{JsonValue, obj, parse_json, rpc_response_err, rpc_response_ok};
   use kvor_lsp::{LspRange, LspSpawnConfig};
   use std::io::{BufReader, BufWriter, Cursor, Read};
   use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -3624,6 +3624,147 @@ mod tests {
     let json_sym = sess.inspect_symbol_with(Path::new("cfg.json"), OneBasedLine::new(1).ok_or("l1")?, Some("k"), 0, None, false, 15, None, true, CallOptions::default())?;
     assert!(!json_sym.callers_supported && json_sym.callers.is_empty() && !json_sym.callers_truncated);
     sess.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn phase5_slice3_partial_trust_web_and_toml_fanout() -> Result<(), Box<dyn std::error::Error>> {
+    let spawn_log: Arc<Mutex<Vec<ToolId>>> = Arc::new(Mutex::new(Vec::new()));
+    let ts_crash: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let (log_tx, crash_tx) = (Arc::clone(&spawn_log), Arc::clone(&ts_crash));
+    let mock: Arc<CustomSpawner> = Arc::new(move |tool, ws, root| {
+      lk(&log_tx).push(tool);
+      let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+      let (mut sr, mut sw, crash_flag) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)), Arc::clone(&crash_tx));
+      thread::spawn(move || {
+        let (mut wb, mut rb, mut docs) = (Vec::new(), Vec::new(), HashMap::<String, String>::new());
+        while let Ok(Some(m)) = read_content_length_frame(&mut sr, &mut rb) {
+          let meth = m.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+          if let Some(p) = m.get("params")
+            && let Some(u) = p.get("textDocument").and_then(|d| d.get("uri")).and_then(JsonValue::as_str)
+            && let Some(t) = p.get("textDocument").and_then(|d| d.get("text")).or_else(|| p.get("contentChanges").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text"))).and_then(JsonValue::as_str)
+          {
+            docs.insert(norm_uri(u), t.to_owned());
+          }
+          let Some(id) = m.get("id").cloned() else { continue };
+          if meth == "shutdown" {
+            let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb);
+            break;
+          }
+          if meth == "textDocument/diagnostic" && tool == ToolId::TypeScriptLanguageServer && crash_flag.load(Ordering::Relaxed) {
+            let _ = write_content_length_frame(&mut sw, &rpc_response_err(id, -32603, "ts crashed"), &mut wb);
+            continue;
+          }
+          let u = m.get("params").and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(JsonValue::as_str).unwrap_or("");
+          let txt = docs.get(&norm_uri(u)).cloned().unwrap_or_default();
+          let rng = || obj([("start", obj([("line", 0.into()), ("character", 0.into())])), ("end", obj([("line", 0.into()), ("character", 3.into())]))]);
+          let res = match meth.as_str() {
+            "initialize" => parse_json(r#"{"capabilities":{"positionEncoding":"utf-8","diagnosticProvider":true,"hoverProvider":true,"codeActionProvider":true,"documentFormattingProvider":true,"documentSymbolProvider":true}}"#).unwrap_or(JsonValue::Null),
+            "textDocument/diagnostic" => {
+              let mut items = Vec::new();
+              if txt.contains("BIOME_ERR") && tool == ToolId::Biome {
+                items.push(obj([("range", rng()), ("severity", 1.into()), ("code", "lint/err".into()), ("message", "biome err".into())]));
+              }
+              if txt.contains("TS_ERR") && tool == ToolId::TypeScriptLanguageServer {
+                items.push(obj([("range", rng()), ("severity", 1.into()), ("code", "TS2322".into()), ("message", "ts err".into())]));
+              }
+              obj([("kind", "full".into()), ("items", JsonValue::Array(items))])
+            }
+            "textDocument/hover" => obj([("contents", format!("hover:{}", tool.bin_name()).into())]),
+            "textDocument/codeAction" | "textDocument/formatting" => JsonValue::Array(Vec::new()),
+            "textDocument/documentSymbol" => JsonValue::Array(vec![obj([("name", "sym".into()), ("kind", 12.into()), ("range", rng()), ("selectionRange", rng())])]),
+            _ => JsonValue::Null,
+          };
+          let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+        }
+      });
+      Ok(LspServerHandle::from_io(LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/m"), Vec::new(), root, ws.to_path_buf()), ChR(rx2, Cursor::new(Vec::new())), ChW(tx1))?)
+    });
+
+    let tmp = Tmp::new("p5s3")?;
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("a.ts"), "export const x = 1; // BIOME_ERR\n")?;
+    fs::write(ws.join("b.tsx"), "export const B = () => <div/>;\n")?;
+    fs::write(ws.join("c.js"), "export const j = 1;\n")?;
+    fs::write(ws.join("s.css"), "body { color: red; }\n")?;
+    fs::write(ws.join("k.toml"), "[package]\nname = \"demo\"\n")?;
+    fs::write(ws.join("App.svelte"), "<script>let a = 1;</script>\n")?;
+    fs::write(ws.join("Page.astro"), "---\nconst p = 1;\n---\n")?;
+
+    // 1. Untrusted workspace: partial-trust fan-out runs Biome & Taplo while reporting TS/Svelte/Astro untrusted_skipped
+    let ut = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&mock), 1 << 20)?
+      .with_trust_policy(TrustPolicy::untrusted());
+
+    let (ts_rep, _) = ut.get_diagnostics(Some(Path::new("a.ts")))?;
+    assert_eq!((ts_rep.checked_files, ts_rep.skipped_files, ts_rep.error_count), (1, 0, 1));
+    assert_eq!(ts_rep.skipped_untrusted, vec!["typescript-language-server"]);
+    assert_eq!(
+      ts_rep.server_status,
+      vec![
+        ServerStatus { tool: "biome", state: ServerState::Ready },
+        ServerStatus { tool: "typescript-language-server", state: ServerState::UntrustedSkipped },
+      ]
+    );
+
+    let (dir_rep, is_dir) = ut.get_diagnostics(None)?;
+    assert!(is_dir && !dir_rep.degraded);
+    assert_eq!((dir_rep.checked_files, dir_rep.skipped_files), (5, 2));
+    assert_eq!(dir_rep.skipped_untrusted, vec!["typescript-language-server", "svelteserver", "astro-ls"]);
+
+    // Single-file & multi-file validate_edit on untrusted JS/TS commits cleanly using Biome and reports TS untrusted_skipped
+    let ve = ut.validate_edit(Path::new("b.tsx"), Some(&[HunkEdit { old_text: "<div/>".into(), new_text: "<span/>".into(), occurrence: None }]), None, true, false)?;
+    assert!(ve.clean && ve.committed && !ve.is_unvalidated_untrusted());
+    assert_eq!(ve.validated_by, vec!["biome"]);
+    assert_eq!(ve.skipped_untrusted, vec!["typescript-language-server"]);
+    assert_eq!(
+      ve.server_status,
+      vec![
+        ServerStatus { tool: "biome", state: ServerState::Ready },
+        ServerStatus { tool: "typescript-language-server", state: ServerState::UntrustedSkipped },
+      ]
+    );
+
+    let mve = ut.validate_edits_with(&[
+      FileEditRequest { file: PathBuf::from("c.js"), edits: None, full_content: Some("export const j = 2;\n".into()) },
+      FileEditRequest { file: PathBuf::from("k.toml"), edits: None, full_content: Some("[package]\nname = \"ok\"\n".into()) },
+    ], true, false, CallOptions::default())?;
+    assert!(mve.clean && mve.committed && mve.validated_by == vec!["biome", "taplo"]);
+    assert_eq!(mve.skipped_untrusted, vec!["typescript-language-server"]);
+
+    let fx = ut.apply_safe_fixes(Path::new("b.tsx"), true)?;
+    assert_eq!(fx.skipped_untrusted, vec!["typescript-language-server"]);
+    assert!(fx.server_status.iter().any(|s| s.tool == "biome" && s.state == ServerState::Ready));
+
+    let sym = ut.inspect_symbol(Path::new("b.tsx"), OneBasedLine::new(1).ok_or("l1")?, Some("B"), 0, None, false, 5, None)?;
+    assert_eq!(sym.hover.as_deref(), Some("hover:biome"));
+    assert_eq!(sym.skipped_untrusted, vec!["typescript-language-server"]);
+
+    let out = ut.file_outline_with(Path::new("b.tsx"), 10, CallOptions::default())?;
+    assert!(out.outline_supported && out.skipped_untrusted == vec!["typescript-language-server"]);
+
+    assert!(!lk(&spawn_log).iter().any(|t| t.executes_repo_code()), "no trust-gated server may spawn in untrusted ws");
+    ut.shutdown();
+
+    // 2. Trusted workspace: both Biome and TS run; TS failure degrades gracefully while Biome succeeds
+    let tr = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&mock), 1 << 20)?
+      .with_trust_policy(TrustPolicy::for_cli_root(&ws)?);
+    fs::write(ws.join("both.ts"), "export const z: number = 'TS_ERR'; // BIOME_ERR\n")?;
+    let (both_rep, _) = tr.get_diagnostics(Some(Path::new("both.ts")))?;
+    assert!(!both_rep.degraded && both_rep.error_count == 2 && both_rep.skipped_untrusted.is_empty());
+
+    ts_crash.store(true, Ordering::Relaxed);
+    let (deg_rep, _) = tr.get_diagnostics(Some(Path::new("c.js")))?;
+    assert!(deg_rep.degraded);
+    assert_eq!(
+      deg_rep.server_status,
+      vec![
+        ServerStatus { tool: "biome", state: ServerState::Ready },
+        ServerStatus { tool: "typescript-language-server", state: ServerState::Degraded },
+      ]
+    );
+    tr.shutdown();
     Ok(())
   }
 }

@@ -148,6 +148,8 @@ pub struct LspSpawnConfig {
   pub env_set: Vec<(String, String)>,
   /// Variables stripped from the child after `scrub_command_env` (case-insensitive on Windows).
   pub env_remove: Vec<String>,
+  /// Optional JSON value sent as `initializationOptions` during the LSP `initialize` handshake.
+  pub initialization_options: Option<JsonValue>,
 }
 impl LspSpawnConfig {
   #[must_use]
@@ -156,6 +158,7 @@ impl LspSpawnConfig {
       server_name: name.into(), executable: exe, args, root_uri: root_uri.into(), workspace_dir: ws,
       init_timeout: Duration::from_secs(20), rpc_timeout: Duration::from_secs(5),
       circuit_breaker: Arc::new(Mutex::new(CircuitBreaker::default())), env_set: Vec::new(), env_remove: Vec::new(),
+      initialization_options: None,
     }
   }
 
@@ -164,6 +167,13 @@ impl LspSpawnConfig {
   pub fn with_env_overrides(mut self, set: &[(&str, &str)], remove: &[&str]) -> Self {
     self.env_set = set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
     self.env_remove = remove.iter().map(|&k| k.to_owned()).collect();
+    self
+  }
+
+  /// Attaches optional `initializationOptions` sent in the LSP `initialize` request.
+  #[must_use]
+  pub fn with_initialization_options(mut self, opts: JsonValue) -> Self {
+    self.initialization_options = Some(opts);
     self
   }
 }
@@ -404,7 +414,15 @@ impl LspServerHandle {
       }
     }
     let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"callHierarchy":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
-    let res = self.req("initialize", obj([("processId", std::process::id().into()), ("rootUri", self.cfg.root_uri.as_str().into()), ("capabilities", cc)]), self.cfg.init_timeout).and_then(|v| {
+    let mut init_params = vec![
+      ("processId", std::process::id().into()),
+      ("rootUri", self.cfg.root_uri.as_str().into()),
+      ("capabilities", cc),
+    ];
+    if let Some(opts) = &self.cfg.initialization_options {
+      init_params.push(("initializationOptions", opts.clone()));
+    }
+    let res = self.req("initialize", obj(init_params), self.cfg.init_timeout).and_then(|v| {
       let c = v.get("capabilities");
       let enc = c.and_then(|x| x.get("positionEncoding")).and_then(JsonValue::as_str).map_or(PositionEncoding::Utf16, |e| if e.eq_ignore_ascii_case("utf-8") { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 });
       let ws_diag = c
@@ -1375,6 +1393,48 @@ mod tests {
     if cfg!(windows) { assert_eq!(lookup("node_options"), Some(None), "Windows env removal must be case-insensitive"); }
     assert_eq!(lookup("GITHUB_TOKEN"), Some(None), "secret scrub must still apply");
     assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec!["--stdio".to_owned()]);
+  }
+
+  #[test]
+  fn initialize_emits_initialization_options_only_when_configured() -> Result<(), Box<dyn std::error::Error>> {
+    for with_opts in [false, true] {
+      let (c2s, s2c) = (MemPipe::default(), MemPipe::default());
+      let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+      let seen_init = Arc::new(Mutex::new(None::<JsonValue>));
+      let seen_s = Arc::clone(&seen_init);
+      let srv = thread::spawn(move || -> Result<(), FrameError> {
+        let (mut b, mut rb) = (Vec::new(), Vec::new());
+        let init_msg = read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof)?;
+        *lk(&seen_s) = init_msg.get("params").cloned();
+        let id = init_msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", obj(Vec::<(&str, JsonValue)>::new()))])), &mut b)?;
+        let _ = read_content_length_frame(&mut sr, &mut rb)?;
+        if let Some(sd) = read_content_length_frame(&mut sr, &mut rb)? {
+          write_content_length_frame(&mut sw, &rpc_response_ok(sd.get("id").cloned().unwrap_or(JsonValue::Null), JsonValue::Null), &mut b)?;
+        }
+        sc.close();
+        Ok(())
+      });
+      let mut cfg = LspSpawnConfig::new("astro-ls", PathBuf::from("/astro"), Vec::new(), "file:///w", PathBuf::from("."));
+      if with_opts {
+        cfg = cfg.with_initialization_options(obj([("typescript", obj([("tsdk", "/w/node_modules/typescript/lib".into())]))]));
+      }
+      let mut h = LspServerHandle::start(cfg, s2c, c2s.clone(), None, None)?;
+      h.ensure_initialized()?;
+      h.shutdown();
+      c2s.close();
+      let _ = srv.join();
+      let params = lk(&seen_init).take().ok_or("missing initialize params")?;
+      if with_opts {
+        assert_eq!(
+          params.get("initializationOptions").and_then(|o| o.get("typescript")).and_then(|t| t.get("tsdk")).and_then(JsonValue::as_str),
+          Some("/w/node_modules/typescript/lib")
+        );
+      } else {
+        assert!(params.get("initializationOptions").is_none());
+      }
+    }
+    Ok(())
   }
 
   struct GateW(Arc<(Mutex<bool>, Condvar)>);

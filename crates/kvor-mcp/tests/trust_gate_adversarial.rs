@@ -296,12 +296,12 @@ fn untrusted_mixed_workspace_never_reaches_spawner_for_gated_tools_and_returns_o
     let sess = session(&[&ws], &ws, &log, &kvor_dir, &stats)?;
     assert!(sess.trust_policy().store_roots().is_empty() && sess.trust_policy().cli_root().is_none());
 
-    // Directory sweep: python/go/json still run; rust-analyzer is skipped before any spawn.
+    // Directory sweep: python/go/json/toml still run; rust-analyzer is skipped before any spawn.
     let (err, dir) = call(&sess, "get_diagnostics", obj([("min_severity", "hint".into())]))?;
     assert!(!err, "untrusted directory sweep must not be an error: {}", to_json_string(&dir));
     assert_eq!(strings(&dir, "skipped_untrusted"), GATED, "{}", to_json_string(&dir));
     assert_eq!(uint(&dir, "skipped_files"), Some(1), "{}", to_json_string(&dir));
-    assert_eq!(uint(&dir, "checked_files"), Some(3), "python, go, and json must all be checked: {}", to_json_string(&dir));
+    assert_eq!(uint(&dir, "checked_files"), Some(4), "python, go, json, and toml must all be checked: {}", to_json_string(&dir));
     assert!(uint(&dir, "error_count").is_some_and(|n| n >= 2), "ruff/ty and gopls mock BAD diagnostics must surface");
     assert_eq!(key_count(&dir, "degraded"), 0, "trust skips must never set degraded");
     assert_single_hint(&dir, "dir get_diagnostics");
@@ -337,8 +337,9 @@ fn untrusted_mixed_workspace_never_reaches_spawner_for_gated_tools_and_returns_o
         spawned(&log, ToolId::Ruff) >= 1
             && spawned(&log, ToolId::Ty) >= 1
             && spawned(&log, ToolId::Gopls) >= 1
-            && spawned(&log, ToolId::Tvek) >= 1,
-        "ungated python/go/json servers must still spawn: {:?}",
+            && spawned(&log, ToolId::Tvek) >= 1
+            && spawned(&log, ToolId::Taplo) >= 1,
+        "ungated python/go/json/toml servers must still spawn: {:?}",
         lock(&log)
     );
     assert!(!kvor_dir.join(TRUST_STORE_FILE_NAME).exists(), "read-only gate must never create a store");
@@ -460,7 +461,7 @@ fn trusting_repo_never_trusts_repo_evil_rep_or_tampered_store_entries() -> TestR
 
     let (err, dir) = call(&sess, "get_diagnostics", JsonValue::Object(Vec::new()))?;
     assert!(!err, "{}", to_json_string(&dir));
-    assert_eq!((uint(&dir, "checked_files"), uint(&dir, "skipped_files")), (Some(2), Some(3)), "{}", to_json_string(&dir));
+    assert_eq!((uint(&dir, "checked_files"), uint(&dir, "skipped_files")), (Some(7), Some(3)), "{}", to_json_string(&dir));
     assert_eq!(strings(&dir, "skipped_untrusted"), ["rust-analyzer"]);
     assert_single_hint(&dir, "sibling sweep");
     let ra = gated_spawns(&log);
@@ -908,29 +909,40 @@ fn build_command_env_hardening_gopls_and_empty_spawn_env_in_get_envs_and_real_ch
     }
     let exe = std::env::temp_dir().join(if cfg!(windows) { "qa-mock-lsp.exe" } else { "qa-mock-lsp" });
 
-    assert_eq!(ToolId::ALL.len(), 6);
+    assert_eq!(ToolId::ALL.len(), 11);
     assert_eq!(ToolId::Gopls.spawn_env(), (&[("GOTOOLCHAIN", "local")][..], &["GOFLAGS"][..]));
     let go = envs(&LspServerHandle::build_command(&hardened_cfg(ToolId::Gopls, &exe)));
     assert_eq!(env_entry(&go, "GOTOOLCHAIN"), Some(&Some("local".to_owned())), "{go:?}");
     assert_eq!(env_entry(&go, "GOFLAGS"), Some(&None), "{go:?}");
 
-    // Hardening is per server: the other 5 tools have empty `spawn_env()` and still scrub `SCRUB_ENV`.
+    // Hardening is per server: gopls sets GOTOOLCHAIN=local & strips GOFLAGS; Node LSPs strip NODE_OPTIONS; others stay empty.
     for tool in ToolId::ALL {
         let e = envs(&LspServerHandle::build_command(&hardened_cfg(tool, &exe)));
         for secret in SCRUB_ENV {
             assert_eq!(env_entry(&e, secret), Some(&None), "{tool:?} must scrub {secret}");
         }
-        if tool != ToolId::Gopls {
-            assert_eq!(tool.spawn_env(), (&[][..], &[][..]), "{tool:?} must have empty spawn_env");
-            assert_eq!(env_entry(&e, "GOTOOLCHAIN"), None, "{tool:?} must not export GOTOOLCHAIN");
-            assert_eq!(env_entry(&e, "GOFLAGS"), None, "{tool:?} must not touch GOFLAGS");
+        match tool {
+            ToolId::Gopls => {}
+            ToolId::TypeScriptLanguageServer | ToolId::SvelteServer | ToolId::AstroLs => {
+                assert_eq!(tool.spawn_env(), (&[][..], &["NODE_OPTIONS"][..]), "{tool:?} must remove NODE_OPTIONS");
+                assert_eq!(env_entry(&e, "NODE_OPTIONS"), Some(&None), "{tool:?} must strip NODE_OPTIONS");
+                assert_eq!(env_entry(&e, "GOTOOLCHAIN"), None, "{tool:?} must not export GOTOOLCHAIN");
+                assert_eq!(env_entry(&e, "GOFLAGS"), None, "{tool:?} must not touch GOFLAGS");
+            }
+            _ => {
+                assert_eq!(tool.spawn_env(), (&[][..], &[][..]), "{tool:?} must have empty spawn_env");
+                assert_eq!(env_entry(&e, "GOTOOLCHAIN"), None, "{tool:?} must not export GOTOOLCHAIN");
+                assert_eq!(env_entry(&e, "GOFLAGS"), None, "{tool:?} must not touch GOFLAGS");
+                assert_eq!(env_entry(&e, "NODE_OPTIONS"), None, "{tool:?} must not touch NODE_OPTIONS");
+            }
         }
     }
 
     // Real child: re-exec this test with poisoned (on Windows: lower/mixed-case) variables and dump the LSP env.
-    let poison: [(&str, &str); 4] = [
+    let poison: [(&str, &str); 5] = [
         ("GOFLAGS", "-toolexec=/evil"),
         ("GOTOOLCHAIN", "go1.99.0+auto"),
+        ("NODE_OPTIONS", "--require=/tmp/pwn.js"),
         ("OPENAI_API_KEY", "sk-evil-secret"),
         ("CARGO_REGISTRY_TOKEN", "cio-evil-secret"),
     ];
@@ -957,7 +969,7 @@ fn build_command_env_hardening_gopls_and_empty_spawn_env_in_get_envs_and_real_ch
 type EnvCheck<'a> = (ToolId, &'a [&'a str], Option<(&'a str, &'a str)>);
 
 fn child_env_probe() -> TestResult {
-    for var in ["GOFLAGS", "GOTOOLCHAIN", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"] {
+    for var in ["GOFLAGS", "GOTOOLCHAIN", "NODE_OPTIONS", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"] {
         assert!(std::env::var_os(var).is_some(), "probe precondition: {var} must be visible to the child");
     }
     let (shell, args): (PathBuf, Vec<String>) = if cfg!(windows) {
@@ -966,10 +978,14 @@ fn child_env_probe() -> TestResult {
     } else {
         (PathBuf::from("/usr/bin/env"), Vec::new())
     };
-    let checks: [EnvCheck<'_>; 3] = [
+    let checks: [EnvCheck<'_>; 7] = [
         (ToolId::Gopls, &["GOFLAGS", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "local"))),
         (ToolId::RustAnalyzer, &["OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "go1.99.0+auto"))),
         (ToolId::Ruff, &["OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "go1.99.0+auto"))),
+        (ToolId::Biome, &["OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("NODE_OPTIONS", "--require=/tmp/pwn.js"))),
+        (ToolId::TypeScriptLanguageServer, &["NODE_OPTIONS", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "go1.99.0+auto"))),
+        (ToolId::SvelteServer, &["NODE_OPTIONS", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "go1.99.0+auto"))),
+        (ToolId::AstroLs, &["NODE_OPTIONS", "OPENAI_API_KEY", "CARGO_REGISTRY_TOKEN"], Some(("GOTOOLCHAIN", "go1.99.0+auto"))),
     ];
     for (tool, forbidden, required) in checks {
         let mut cfg = hardened_cfg(tool, &shell);

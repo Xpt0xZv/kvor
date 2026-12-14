@@ -491,6 +491,35 @@ mod tests {
     assert_eq!(route_extension(Path::new("a.svg")), Some((ToolId::Svol, "xml", "svg".into())));
     assert_eq!(route_extension(Path::new("a.py")), Some((ToolId::Ruff, "python", "py".into())));
     assert_eq!(route_extension(Path::new("a.rs")), Some((ToolId::RustAnalyzer, "rust", "rs".into())));
+    assert_eq!(route_extension(Path::new("a.ts")), Some((ToolId::Biome, "typescript", "ts".into())));
+    assert_eq!(route_extension(Path::new("a.tsx")), Some((ToolId::Biome, "typescriptreact", "tsx".into())));
+    assert_eq!(route_extension(Path::new("a.js")), Some((ToolId::Biome, "javascript", "js".into())));
+    assert_eq!(route_extension(Path::new("a.jsx")), Some((ToolId::Biome, "javascriptreact", "jsx".into())));
+    assert_eq!(route_extension(Path::new("a.css")), Some((ToolId::Biome, "css", "css".into())));
+    assert_eq!(route_extension(Path::new("a.toml")), Some((ToolId::Taplo, "toml", "toml".into())));
+    assert_eq!(route_extension(Path::new("a.svelte")), Some((ToolId::SvelteServer, "svelte", "svelte".into())));
+    assert_eq!(route_extension(Path::new("a.astro")), Some((ToolId::AstroLs, "astro", "astro".into())));
     assert!(route_extension(Path::new("a.unknown")).is_none());
+  }
+
+  #[test]
+  fn check_untrusted_reports_node_lsps_in_skipped_untrusted() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let ws = std::env::temp_dir().join(format!("kv-chk-ut-{}-{}", std::process::id(), nonce));
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("App.svelte"), "<script>let x = 1;</script>\n")?;
+    fs::write(ws.join("Page.astro"), "---\nconst x = 1;\n---\n")?;
+    let rep = run_check_with_trust(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::untrusted())?;
+    assert_eq!((rep.checked_files, rep.skipped_files), (0, 2));
+    assert_eq!(rep.skipped_untrusted, vec!["svelteserver", "astro-ls"]);
+    assert_eq!(
+      rep.server_status,
+      vec![
+        ServerStatus { tool: "svelteserver", state: ServerState::UntrustedSkipped },
+        ServerStatus { tool: "astro-ls", state: ServerState::UntrustedSkipped },
+      ]
+    );
+    let _ = fs::remove_dir_all(&ws);
+    Ok(())
   }
 }

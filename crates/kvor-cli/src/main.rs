@@ -329,7 +329,7 @@ fn grant_trust(kvor_dir: &Path, dir: &Path) -> ExitCode {
   };
   if let Err(e) = load_store(kvor_dir) { eprintln!("error: {e}"); return ExitCode::from(2); }
   eprintln!("Workspace: {}", clean_term(&root.as_path().display().to_string()));
-  eprintln!("rust-analyzer will run here: build scripts and proc-macros in this tree will execute.");
+  eprintln!("Trust-gated LSPs (rust-analyzer, typescript-language-server, svelteserver, astro-ls) will run here and may execute repository build scripts, proc-macros, or plugins.");
   eprint!("Trust this workspace? [y/N] ");
   let mut answer = String::new();
   if io::stdin().lock().take(64).read_line(&mut answer).is_err() || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -459,7 +459,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
 }
 
 fn parse_managed_tool(raw: &str) -> Result<ManagedTool, String> {
-  ManagedTool::parse(raw).ok_or_else(|| format!("unknown managed tool `{raw}` (expected: tvek, svol, ruff, ty)"))
+  ManagedTool::parse(raw).ok_or_else(|| format!("unknown managed tool `{raw}` (expected: tvek, svol, ruff, ty, biome, taplo)"))
 }
 
 fn parse_install(args: &[OsString]) -> Result<Cmd, String> {
@@ -636,6 +636,8 @@ mod tests {
       assert!(parse_cli(&bad.iter().map(OsString::from).collect::<Vec<_>>()).is_err(), "accepted {bad:?}");
     }
     assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), false, false));
+    assert_eq!(parse_cli(&["install".into(), "biome".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Biome), false, false));
+    assert_eq!(parse_cli(&["update".into(), "taplo".into()])?, Cmd::Update(Some(ManagedTool::Taplo), false));
     assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, true, true));
     assert_eq!(parse_cli(&["update".into()])?, Cmd::Update(None, false));
     assert_eq!(parse_cli(&["update".into(), "ty".into(), "--json".into()])?, Cmd::Update(Some(ManagedTool::Ty), true));
