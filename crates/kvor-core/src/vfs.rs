@@ -324,7 +324,7 @@ pub(crate) struct SessionShared {
   /// `~/.kvor` (or an injected test dir) the store is reloaded from on `set_workspace`; `None` = static policy.
   pub trust_store_dir: Mutex<Option<PathBuf>>,
   /// Active `kvor` state dirs (`KVOR_HOME`, XDG, `KVOR_STATS_DIR`, injected dirs) blocked from MCP access.
-  pub protected_state_dirs: Mutex<Vec<PathBuf>>,
+  pub protected_state_dirs: Mutex<Arc<[PathBuf]>>,
   pub read_only: AtomicBool,
 }
 
@@ -612,11 +612,19 @@ impl SessionShared {
   }
 
   pub(crate) fn extend_protected_state_dir(&self, dir: &Path) {
-    let mut dirs = lk(&self.protected_state_dirs);
-    for entry in crate::state::protected_state_dirs(Some(dir), None) {
-      if !dirs.contains(&entry) {
-        dirs.push(entry);
+    let entries = crate::state::protected_state_dirs(Some(dir), None);
+    if entries.is_empty() { return; }
+    let mut guard = lk(&self.protected_state_dirs);
+    let mut next: Vec<PathBuf> = guard.iter().cloned().collect();
+    let mut changed = false;
+    for entry in entries {
+      if !next.contains(&entry) {
+        next.push(entry);
+        changed = true;
       }
+    }
+    if changed {
+      *guard = Arc::from(next);
     }
   }
 
@@ -734,7 +742,7 @@ impl WorkspaceSession {
       max_lsp_procs: AtomicUsize::new(DEFAULT_MAX_LSP_PROCS), idle_ttl_override: Mutex::new(None),
       telemetry: TelemetryRecorder::new(stats_store),
       trust: Mutex::new(Arc::new(trust)), trust_store_dir: Mutex::new(trust_store_dir),
-      protected_state_dirs: Mutex::new(protected),
+      protected_state_dirs: Mutex::new(Arc::from(protected)),
       read_only: AtomicBool::new(false),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
@@ -948,8 +956,8 @@ impl WorkspaceSession {
     validate_raw_path_with_roots(candidate, Some(&self.inner.allowed))?;
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
-    let next = self.inner.allowed.validate_workspace_dir(&target)?;
     self.inner.check_not_protected(&target)?;
+    let next = self.inner.allowed.validate_workspace_dir(&target)?;
     self.inner.check_not_protected(&next)?;
     trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.inner.active_ws), next.clone());
@@ -4054,6 +4062,14 @@ mod tests {
     ));
     assert!(matches!(
       sess.set_workspace(&state_dir),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.set_workspace(&state_dir.join("missing")),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.set_workspace(&state_dir.join("trusted-workspaces.json")),
       Err(KvorError::Path(PathError::DeniedSecretPath(_)))
     ));
     assert!(matches!(

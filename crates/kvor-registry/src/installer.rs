@@ -570,14 +570,25 @@ fn remove_file_with_retry(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn is_trusted_usr_local_bin_dir() -> bool {
+  is_trusted_system_bin_pair(Path::new("/usr/local"), Path::new("/usr/local/bin"))
+}
+
+#[cfg(unix)]
+fn is_trusted_system_bin_pair(parent_dir: &Path, bin_dir: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
-  let Ok(canon) = fs::canonicalize("/usr/local/bin") else { return false };
-  let Ok(dm) = fs::metadata(&canon) else { return false };
-  if !dm.is_dir() || (dm.mode() & 0o022 != 0) {
+  let Ok(pm) = fs::symlink_metadata(parent_dir) else { return false };
+  if pm.file_type().is_symlink() || !pm.is_dir() || (pm.mode() & 0o022 != 0) {
     return false;
   }
-  let Some(parent) = canon.parent() else { return false };
-  crate::store::is_owned_by_root_or_current_user(parent, dm.uid()).unwrap_or(false)
+  let Some(grandparent) = parent_dir.parent() else { return false };
+  if !crate::store::is_owned_by_root_or_current_user(grandparent, pm.uid()).unwrap_or(false) {
+    return false;
+  }
+  let Ok(bm) = fs::symlink_metadata(bin_dir) else { return false };
+  if bm.file_type().is_symlink() || !bm.is_dir() || (bm.mode() & 0o022 != 0) {
+    return false;
+  }
+  crate::store::is_owned_by_root_or_current_user(parent_dir, bm.uid()).unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -1916,6 +1927,37 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
     let bomb_spec = ArtifactSpec { sha256: bomb_sha, ..spec };
     assert!(matches!(install_spec(&kvor, &bomb_spec, true, &SpyFetcher { payload: bomb_gz.stdout, calls: Cell::new(0) }), Err(RegistryError::ArchiveAudit(_))));
     assert_eq!(fs::read(&res.executable)?, payload);
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn unix_trusted_system_bin_pair_rejects_symlinks_and_writable_dirs() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempEnv::new("sys-bin")?;
+    let parent = tmp.0.join("local");
+    let bin = parent.join("bin");
+    fs::create_dir_all(&bin)?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    #[cfg(target_os = "linux")]
+    assert!(is_trusted_system_bin_pair(&parent, &bin));
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o775))?;
+    assert!(!is_trusted_system_bin_pair(&parent, &bin));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o775))?;
+    assert!(!is_trusted_system_bin_pair(&parent, &bin));
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+
+    let sym_parent = tmp.0.join("sym_local");
+    std::os::unix::fs::symlink(&parent, &sym_parent)?;
+    assert!(!is_trusted_system_bin_pair(&sym_parent, &sym_parent.join("bin")));
+
+    let sym_bin = parent.join("sym_bin");
+    std::os::unix::fs::symlink(&bin, &sym_bin)?;
+    assert!(!is_trusted_system_bin_pair(&parent, &sym_bin));
     Ok(())
   }
 }

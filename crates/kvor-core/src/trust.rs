@@ -4,8 +4,8 @@
 //! Trust is granted by a human through `kvor trust <dir>` (persisted in `~/.kvor/trusted-workspaces.json`) or
 //! per process through `--trust-workspace`. Nothing reachable from MCP can create, widen or persist trust.
 
-use crate::path::{is_secret_or_vcs_path, strip_windows_verbatim_prefix};
-use crate::state::resolve_kvor_dir;
+use crate::path::{has_reserved_device_name, is_secret_or_vcs_path, strip_windows_verbatim_prefix};
+use crate::state::{is_unc_or_leading_double_slash, resolve_kvor_dir};
 use crate::toolchain::{ToolId, home_dir};
 use kvor_json::{JsonValue, obj, parse_json, to_json_string};
 use std::fmt;
@@ -88,18 +88,45 @@ impl From<io::Error> for TrustStoreError {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrustRoot(PathBuf);
 
+/// Cached state-directory and home-directory context for validating batches of [`TrustRoot`]s.
+#[derive(Clone, Debug)]
+pub struct TrustRootContext {
+  protected: Vec<PathBuf>,
+  canonical_home: Option<PathBuf>,
+}
+
+impl TrustRootContext {
+  /// Snapshots the active protected state directories and canonical `$HOME` once.
+  #[must_use]
+  pub fn current() -> Self {
+    Self {
+      protected: crate::state::protected_state_dirs(None, None),
+      canonical_home: home_dir().and_then(|h| fs::canonicalize(h).ok()).map(|h| normalize_trust_path(&h)),
+    }
+  }
+
+  /// Canonicalises and validates `dir` against this cached context.
+  ///
+  /// # Errors
+  /// Returns [`TrustRootError`] when `dir` cannot be resolved or must never be trusted.
+  pub fn resolve(&self, dir: &Path) -> Result<TrustRoot, TrustRootError> {
+    TrustRoot::from_dir_with_context(dir, &self.protected, self.canonical_home.as_deref())
+  }
+}
+
 impl TrustRoot {
   /// Canonicalises `dir` and rejects non-directories, secret/VCS paths, filesystem roots and the home directory.
   ///
   /// # Errors
   /// Returns [`TrustRootError`] when `dir` cannot be resolved or must never be trusted.
   pub fn from_dir(dir: &Path) -> Result<Self, TrustRootError> {
-    let protected = crate::state::protected_state_dirs(None, None);
-    let canonical_home = home_dir().and_then(|h| fs::canonicalize(h).ok()).map(|h| normalize_trust_path(&h));
-    Self::from_dir_with_context(dir, &protected, canonical_home.as_deref())
+    TrustRootContext::current().resolve(dir)
   }
 
   fn from_dir_with_context(dir: &Path, protected: &[PathBuf], canonical_home: Option<&Path>) -> Result<Self, TrustRootError> {
+    if is_unc_or_leading_double_slash(dir) || has_reserved_device_name(dir) {
+      return Err(TrustRootError::SecretOrVcsPath);
+    }
     let canonical = fs::canonicalize(dir).map_err(TrustRootError::Io)?;
     if !fs::metadata(&canonical).map_err(TrustRootError::Io)?.is_dir() { return Err(TrustRootError::NotADirectory); }
     let normalized = normalize_trust_path(&canonical);
@@ -389,6 +416,9 @@ fn validate_store_entry(entry: &str) -> Result<(), TrustStoreError> {
   if entry.is_empty() || entry.len() > MAX_TRUST_ROOT_BYTES { return Err(TrustStoreError::Schema("root length out of bounds")); }
   if entry.contains('\0') { return Err(TrustStoreError::Schema("root contains NUL")); }
   let path = Path::new(entry);
+  if is_unc_or_leading_double_slash(path) || has_reserved_device_name(path) {
+    return Err(TrustStoreError::Schema("root must not be a UNC or device path"));
+  }
   if !path.is_absolute() { return Err(TrustStoreError::Schema("root must be absolute")); }
   if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) { return Err(TrustStoreError::Schema("root must not contain `..`")); }
   Ok(())
@@ -675,6 +705,37 @@ mod tests {
     write_store(&dir, &[])?;
     assert!(load_store(&dir)?.is_empty());
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+  }
+
+  #[test]
+  fn trust_root_and_store_reject_unc_and_device_paths() {
+    let ctx = TrustRootContext::current();
+    for bad in [
+      r"\\192.0.2.9\share\repo",
+      r"//192.0.2.9/share/repo",
+      r"/\192.0.2.9\share\repo",
+      r"\/192.0.2.9\share\repo",
+      r"\\?\UNC\192.0.2.9\share\repo",
+      r"C:\CON",
+      r"\??\C:\repo",
+    ] {
+      assert!(matches!(ctx.resolve(Path::new(bad)), Err(TrustRootError::SecretOrVcsPath)), "must reject {bad}");
+      assert!(matches!(validate_store_entry(bad), Err(TrustStoreError::Schema(_))), "store must reject {bad}");
+    }
+  }
+
+  #[test]
+  fn trust_root_context_matches_from_dir_for_batch_resolution() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = TempTree::new("ctx-batch")?;
+    let a = tree.0.join("a");
+    let b = tree.0.join("b");
+    fs::create_dir_all(&a)?;
+    fs::create_dir_all(&b)?;
+    let ctx = TrustRootContext::current();
+    assert_eq!(ctx.resolve(&a)?, TrustRoot::from_dir(&a)?);
+    assert_eq!(ctx.resolve(&b)?, TrustRoot::from_dir(&b)?);
+    assert!(matches!(ctx.resolve(Path::new(r"\\192.0.2.9\share\repo")), Err(TrustRootError::SecretOrVcsPath)));
     Ok(())
   }
 }

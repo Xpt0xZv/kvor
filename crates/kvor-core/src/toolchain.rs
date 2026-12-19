@@ -346,15 +346,22 @@ fn verify_kvor_entry_unix(_owner_ref: &Path, _meta: &fs::Metadata) -> bool {
   true
 }
 
-/// The user's home directory from `USERPROFILE`/`HOME`, only when it is a clean absolute path.
+/// The user's home directory from `USERPROFILE`/`HOME`, only when it is a clean absolute non-UNC path.
 pub(crate) fn home_dir() -> Option<PathBuf> {
-  let h = if cfg!(windows) { std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) } else { std::env::var_os("HOME") }?;
-  let p = PathBuf::from(h);
+  let h = if cfg!(windows) { std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) } else { std::env::var_os("HOME") };
+  home_dir_from(h)
+}
+
+fn home_dir_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+  let p = PathBuf::from(raw?);
   is_clean_abs_path(&p).then_some(p)
 }
 
 pub(crate) fn is_clean_abs_path(p: &Path) -> bool {
-  !p.as_os_str().is_empty() && p.is_absolute() && !p.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+  !p.as_os_str().is_empty()
+    && !crate::state::is_unc_or_leading_double_slash(p)
+    && p.is_absolute()
+    && !p.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
 }
 
 /// Probes a user-trusted executable directory (`~/.kvor/bin` or an absolute `$PATH` entry) for `bin`.
@@ -842,5 +849,19 @@ mod tests {
 
     let _ = fs::remove_dir_all(&temp);
     Ok(())
+  }
+
+  #[test]
+  fn home_dir_and_clean_abs_path_reject_unc_and_double_slash() {
+    for bad in [
+      r"\\192.0.2.9\share",
+      r"//192.0.2.9/share",
+      r"/\192.0.2.9\share",
+      r"\/192.0.2.9\share",
+      r"\\?\UNC\192.0.2.9\share",
+    ] {
+      assert!(!is_clean_abs_path(Path::new(bad)), "must reject {bad}");
+      assert!(home_dir_from(Some(std::ffi::OsString::from(bad))).is_none(), "home_dir must reject {bad}");
+    }
   }
 }

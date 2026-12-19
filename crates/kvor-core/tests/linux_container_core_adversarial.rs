@@ -383,6 +383,21 @@ fn trust_root_and_policy_adversarial_boundaries() -> TestResult {
   let ra = TrustRoot::from_dir(&ws_a)?;
   let p_a = TrustPolicy::untrusted().with_cli_trust_roots([ra]);
   assert!(p_a.is_trusted(&ws_a) && !p_a.is_trusted(&ws_a_evil));
+
+  // UNC, mixed-slash UNC, and reserved device paths must be rejected pre-canonicalize (SecretOrVcsPath, not Io).
+  for bad_pre in [
+    r"\\192.0.2.9\share\repo",
+    r"/\192.0.2.9\share\repo",
+    r"\/192.0.2.9\share\repo",
+    r"\\?\UNC\192.0.2.9\share\repo",
+    r"\\.\pipe\evil",
+    r"C:\CON",
+  ] {
+    assert!(
+      matches!(TrustRoot::from_dir(Path::new(bad_pre)), Err(TrustRootError::SecretOrVcsPath)),
+      "TrustRoot::from_dir must reject {bad_pre} before canonicalize"
+    );
+  }
   Ok(())
 }
 
@@ -688,6 +703,10 @@ fn session_rejects_initial_ws_and_explicit_ws_inside_state_dir() -> TestResult {
   ));
   assert!(matches!(
     sess.resolve_call_workspace(Some(&state_sub), &[]),
+    Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+  ));
+  assert!(matches!(
+    sess.set_workspace(&state_dir.join("does_not_exist_yet")),
     Err(KvorError::Path(PathError::DeniedSecretPath(_)))
   ));
   sess.shutdown();

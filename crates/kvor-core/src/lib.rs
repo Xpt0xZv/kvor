@@ -48,7 +48,7 @@ pub use toolchain::{
 };
 pub use trust::{
     MAX_CLI_TRUST_ROOTS, MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES,
-    TRUST_STORE_FILE_NAME, TrustPolicy, TrustRoot, TrustRootError, TrustStoreError,
+    TRUST_STORE_FILE_NAME, TrustPolicy, TrustRoot, TrustRootContext, TrustRootError, TrustStoreError,
     add_trusted_root, default_kvor_dir, load_store, remove_trusted_root, strip_control_and_bidi,
     untrusted_hint, write_store,
 };

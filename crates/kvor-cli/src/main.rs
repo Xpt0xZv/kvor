@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `install`, `update`, `list`, `remove`, `stats`, `trust`).
 
-use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, ToolHealth, TrustPolicy, TrustRoot, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
+use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, ToolHealth, TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
 use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, TargetTriple, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_all_for_target, install_tool, install_tool_for_target, list_tools, remove_tool, update_all, update_tool};
@@ -374,12 +374,16 @@ fn resolve_cli_trust_roots(
   raw_trust_roots: &[PathBuf],
   allowed: Option<&AllowedRoots>,
 ) -> Result<Vec<TrustRoot>, String> {
+  if trust_workspace_dir.is_none() && raw_trust_roots.is_empty() {
+    return Ok(Vec::new());
+  }
+  let ctx = TrustRootContext::current();
   let mut out = Vec::new();
   if let Some(ws_dir) = trust_workspace_dir {
-    out.push(TrustRoot::from_dir(ws_dir).map_err(|e| format!("--trust-workspace: {e}"))?);
+    out.push(ctx.resolve(ws_dir).map_err(|e| format!("--trust-workspace: {e}"))?);
   }
   for raw in raw_trust_roots {
-    let root = TrustRoot::from_dir(raw).map_err(|e| format!("--trust-root: {e}"))?;
+    let root = ctx.resolve(raw).map_err(|e| format!("--trust-root: {e}"))?;
     if let Some(al) = allowed
       && !al.contains(root.as_path())
     {
