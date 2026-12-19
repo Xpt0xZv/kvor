@@ -405,10 +405,16 @@ impl StatsStore {
   /// # Errors
   /// Returns [`StatsError`] if `raw` contains traversal components, symlinks, reserved devices, or secret paths.
   pub fn new(raw: PathBuf) -> io::Result<Self> {
-    if raw.as_os_str().is_empty() || raw.components().any(|comp| matches!(comp, Component::ParentDir)) {
+    if raw.as_os_str().is_empty()
+      || crate::state::is_unc_or_leading_double_slash(&raw)
+      || raw.components().any(|comp| matches!(comp, Component::ParentDir))
+    {
       return Err(io_err("invalid stats directory path"));
     }
     let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
+    if crate::state::is_unc_or_leading_double_slash(&abs) {
+      return Err(io_err("disallowed stats directory path"));
+    }
     let clean = lex_norm(&strip_windows_verbatim_prefix(&abs))
       .ok_or_else(|| io_err("invalid stats directory path"))?;
     if validate_raw_path_with_roots(&clean, None).is_err()
@@ -432,11 +438,7 @@ impl StatsStore {
       cur = cur.parent().ok_or_else(|| io_err("invalid stats directory path"))?;
     }
     for anc in cur.ancestors().skip(1) {
-      #[cfg(target_os = "macos")]
-      if anc.parent() == Some(Path::new("/")) {
-        continue;
-      }
-      if let Some(meta) = lstat_non_symlink(anc)?
+      if let Ok(meta) = fs::metadata(anc)
         && !meta.is_dir()
       {
         return Err(io_err("stats path is not a directory"));
@@ -469,43 +471,46 @@ impl StatsStore {
     if let Some(override_dir) = std::env::var_os("KVOR_STATS_DIR") {
       return Self::new(override_dir.into());
     }
-    let home_os = if cfg!(windows) {
-      std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-    } else {
-      std::env::var_os("HOME")
-    };
-    let home = PathBuf::from(home_os.ok_or_else(|| io_err("HOME is not set"))?);
-    if !home.is_absolute() || home.components().any(|comp| matches!(comp, Component::ParentDir)) {
-      return Err(io_err("HOME must be an absolute path"));
+    let resolved = crate::state::resolve_kvor_dir()
+      .ok_or_else(|| io_err("kvor state directory is unavailable"))?;
+    if resolved.kvor_dir == resolved.existing_ancestor
+      && let Some(kvor_meta) = lstat_non_symlink(&resolved.kvor_dir)?
+    {
+      if !kvor_meta.is_dir() {
+        return Err(io_err("stats path is not a directory"));
+      }
+      verify_stats_dir_unix(&resolved.kvor_dir, &kvor_meta)?;
     }
-    let Some(home_meta) = lstat_non_symlink(&home)? else {
-      return Err(io_err("HOME does not exist"));
-    };
-    if !home_meta.is_dir() {
-      return Err(io_err("HOME is not a directory"));
-    }
-    let canon_home = strip_windows_verbatim_prefix(&fs::canonicalize(&home)?);
-    let mut store = Self::new(canon_home.join(".kvor/stats"))?;
-    if !store.dir.starts_with(&canon_home) {
+    let mut store = Self::new(resolved.kvor_dir.join("stats"))?;
+    if !store.dir.starts_with(&resolved.existing_ancestor) {
       return Err(io_err("disallowed stats directory path"));
     }
-    store.base = canon_home;
+    store.base = resolved.existing_ancestor;
     store.check_dirs(false)?;
     Ok(store)
   }
 
+  pub(crate) fn dir(&self) -> &Path { &self.dir }
+
   fn check_dirs(&self, create: bool) -> io::Result<bool> {
-    if !ensure_dir(&self.base, false)? {
+    if !ensure_dir(&self.base, false, false)? {
       return if create { Err(io_err("stats base directory missing")) } else { Ok(false) };
     }
     let rel = self.dir.strip_prefix(&self.base).map_err(|_| io_err("disallowed stats directory path"))?;
     let mut step = self.base.clone();
     for comp in rel.components() {
       step.push(comp);
-      if !ensure_dir(&step, create)? {
+      if !ensure_dir(&step, create, true)? {
         return Ok(false);
       }
     }
+    let Some(dir_meta) = lstat_non_symlink(&self.dir)? else {
+      return Ok(false);
+    };
+    if !dir_meta.is_dir() {
+      return Err(io_err("stats path is not a directory"));
+    }
+    verify_stats_dir_unix(&self.dir, &dir_meta)?;
     let actual = strip_windows_verbatim_prefix(&fs::canonicalize(&self.dir)?);
     if !actual.starts_with(&self.base)
       || has_reserved_device_name(&actual)
@@ -1048,7 +1053,26 @@ fn lstat_non_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
   }
 }
 
-fn ensure_dir(path: &Path, create: bool) -> io::Result<bool> {
+#[cfg(unix)]
+fn verify_stats_dir_unix(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+  use std::os::unix::fs::MetadataExt;
+  if meta.mode() & 0o022 != 0 {
+    return Err(io_err("stats directory is group/world-writable; chmod 700 or set KVOR_HOME to a private POSIX path"));
+  }
+  let parent = path.parent().ok_or_else(|| io_err("stats directory has no parent"))?;
+  if !crate::state::verify_owner_uid(parent, meta.uid())? {
+    return Err(io_err("stats directory is not owned by the current user or home directory owner"));
+  }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_stats_dir_unix(_path: &Path, _meta: &fs::Metadata) -> io::Result<()> {
+  Ok(())
+}
+
+fn ensure_dir(path: &Path, create: bool, verify_private: bool) -> io::Result<bool> {
   if lstat_non_symlink(path)?.is_none() {
     if !create {
       return Ok(false);
@@ -1074,8 +1098,11 @@ fn ensure_dir(path: &Path, create: bool) -> io::Result<bool> {
   if !meta.is_dir() {
     return Err(io_err("stats path is not a directory"));
   }
+  if verify_private {
+    verify_stats_dir_unix(path, &meta)?;
+  }
   #[cfg(unix)]
-  if create {
+  if create && verify_private {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
   }
@@ -1209,7 +1236,8 @@ mod tests {
     let linked = std::os::unix::fs::symlink(temp_dir.join("real_target"), &sym_anc).is_ok();
     if linked {
       assert!(StatsStore::new(sym_anc.join("stats")).is_err());
-      assert!(StatsStore::new(sym_anc.join("existing_sub/stats")).is_err());
+      let resolved_sub = StatsStore::new(sym_anc.join("existing_sub/stats"))?;
+      assert_eq!(resolved_sub.dir, strip_windows_verbatim_prefix(&fs::canonicalize(&real_target)?).join("stats"));
     }
 
     let within_caps = fs::read_dir(&stats_dir)?.count() <= MAX_SHARD_FILES + 2
@@ -1272,5 +1300,35 @@ mod tests {
       }
     }
     assert_eq!(langs.len(), crate::routing::ROUTABLE_LANG_COUNT);
+  }
+
+  #[test]
+  fn stats_store_rejects_unc_and_double_slash_paths() {
+    for bad in [
+      r"\\192.0.2.9\share\stats",
+      r"//192.0.2.9/share/stats",
+      r"/\192.0.2.9\share\stats",
+      r"\/192.0.2.9\share\stats",
+      r"\\?\UNC\192.0.2.9\share\stats",
+    ] {
+      assert!(StatsStore::new(PathBuf::from(bad)).is_err(), "must reject {bad}");
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn unix_group_writable_stats_dir_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = std::env::temp_dir().join(format!("kv-perms-{}", new_session_id()));
+    let stats_dir = temp_dir.join("stats");
+    fs::create_dir_all(&stats_dir)?;
+    let store = StatsStore::new(stats_dir.clone())?;
+    fs::set_permissions(&stats_dir, fs::Permissions::from_mode(0o775))?;
+    assert!(store.check_dirs(false).is_err());
+    assert!(store.check_dirs(true).is_err());
+    fs::set_permissions(&stats_dir, fs::Permissions::from_mode(0o700))?;
+    assert!(store.check_dirs(false)?);
+    let _ = fs::remove_dir_all(&temp_dir);
+    Ok(())
   }
 }

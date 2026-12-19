@@ -2,17 +2,20 @@
 //! Verified binary fetcher (`OsCurlFetcher`), `tar -tvf` preflight auditor,
 //! private staging extraction, and atomic `install` / `update` / `list` / `remove` operations.
 
-use crate::manifest::{ArchiveFormat, ArtifactSpec, ManagedTool, current_target, lookup_current_artifact, validate_pinned_url};
+use crate::manifest::{
+  ArchiveFormat, ArtifactSpec, ManagedTool, TargetTriple, current_target,
+  current_target_triple, lookup_artifact_for_target, lookup_current_artifact, validate_pinned_url,
+};
 use crate::sha256::{ct_eq_hex, is_sha256_hex, sha256_file, to_hex};
 use crate::store::{
-  InstalledRecord, create_private_dir, ensure_private_dir, home_parent,
-  load_receipts, rename_with_retry, save_receipts,
+  InstalledRecord, create_private_dir, ensure_private_dir, ensure_private_kvor_dir, home_parent,
+  load_receipts, rename_with_retry, save_receipts, verify_dir_hardened,
 };
 use crate::{RegistryError, clean_term};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -30,6 +33,7 @@ pub const MAX_TAR_UNCOMPRESSED_BYTES: u64 = 524_288_000;
 pub const MAX_BIN_BYTES: u64 = 209_715_200;
 
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
+const MAX_CA_ENV_BYTES: usize = 4096;
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
   "CON", "PRN", "AUX", "NUL",
   "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -47,7 +51,7 @@ pub trait Fetcher {
   fn fetch(&self, url: &str, dest: &Path) -> Result<(), RegistryError>;
 }
 
-/// OS-pinned `curl` downloader (`%SystemRoot%\System32\curl.exe` on Windows, `/usr/bin/curl` on Unix).
+/// OS-pinned `curl` downloader (`%SystemRoot%\System32\curl.exe` on Windows, `/usr/bin/curl`, `/bin/curl`, or `/usr/local/bin/curl` on Unix).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct OsCurlFetcher;
 
@@ -162,27 +166,50 @@ struct StagingDir {
   path: PathBuf,
   out_dir: PathBuf,
   archive_path: PathBuf,
+  cleanup_empty_bin_dir: Option<PathBuf>,
 }
 
 impl StagingDir {
-  fn create(kvor_dir: &Path) -> Result<Self, RegistryError> {
+  fn create_in_kvor(kvor_dir: &Path, home: &Path) -> Result<(Self, PathBuf), RegistryError> {
+    let bin_dir = kvor_dir.join("bin");
+    let bin_existed = verify_dir_hardened(&bin_dir, home, "~/.kvor/bin")?;
+    if !bin_existed {
+      ensure_private_dir(&bin_dir, home, "~/.kvor/bin")?;
+    }
+    let staging = Self::create(&bin_dir, !bin_existed)?;
+    Ok((staging, bin_dir))
+  }
+
+  fn create(bin_dir: &Path, created_bin_dir: bool) -> Result<Self, RegistryError> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = kvor_dir.join(format!(".staging-{}-{nanos}-{seq}", std::process::id()));
-    create_private_dir(&path)?;
+    let path = bin_dir.join(format!(".staging-{}-{nanos}-{seq}", std::process::id()));
+    if let Err(e) = create_private_dir(&path) {
+      if created_bin_dir {
+        let _ = fs::remove_dir(bin_dir);
+      }
+      return Err(e.into());
+    }
     let out_dir = path.join("out");
     if let Err(e) = create_private_dir(&out_dir) {
       let _ = fs::remove_dir_all(&path);
+      if created_bin_dir {
+        let _ = fs::remove_dir(bin_dir);
+      }
       return Err(e.into());
     }
     let archive_path = path.join("archive");
-    Ok(Self { path, out_dir, archive_path })
+    let cleanup_empty_bin_dir = created_bin_dir.then(|| bin_dir.to_path_buf());
+    Ok(Self { path, out_dir, archive_path, cleanup_empty_bin_dir })
   }
 }
 
 impl Drop for StagingDir {
   fn drop(&mut self) {
     let _ = fs::remove_dir_all(&self.path);
+    if let Some(ref bin_dir) = self.cleanup_empty_bin_dir {
+      let _ = fs::remove_dir(bin_dir);
+    }
   }
 }
 
@@ -214,6 +241,22 @@ pub fn install_tool(
   install_spec(kvor_dir, spec, force, fetcher)
 }
 
+/// Installs `tool` for an explicit validated [`TargetTriple`] into `<kvor_dir>/bin`.
+///
+/// # Errors
+/// Returns [`RegistryError::UnsupportedTargetLibc`] when no verified pin exists for a musl target,
+/// or [`RegistryError`] if verification or I/O fails.
+pub fn install_tool_for_target(
+  kvor_dir: &Path,
+  tool: ManagedTool,
+  target: TargetTriple,
+  force: bool,
+  fetcher: &dyn Fetcher,
+) -> Result<InstallResult, RegistryError> {
+  let spec = lookup_artifact_for_target(tool, target)?;
+  install_spec(kvor_dir, spec, force, fetcher)
+}
+
 /// Installs all 6 managed tools for the current host target into `<kvor_dir>/bin`.
 ///
 /// # Errors
@@ -223,9 +266,23 @@ pub fn install_all(
   force: bool,
   fetcher: &dyn Fetcher,
 ) -> Result<Vec<InstallResult>, RegistryError> {
+  let target = current_target_triple().ok_or(RegistryError::UnsupportedTarget)?;
+  install_all_for_target(kvor_dir, target, force, fetcher)
+}
+
+/// Installs all 6 managed tools for an explicit validated [`TargetTriple`] into `<kvor_dir>/bin`.
+///
+/// # Errors
+/// Returns [`RegistryError`] on the first tool installation failure.
+pub fn install_all_for_target(
+  kvor_dir: &Path,
+  target: TargetTriple,
+  force: bool,
+  fetcher: &dyn Fetcher,
+) -> Result<Vec<InstallResult>, RegistryError> {
   let mut out = Vec::with_capacity(ManagedTool::ALL.len());
   for tool in ManagedTool::ALL {
-    out.push(install_tool(kvor_dir, tool, force, fetcher)?);
+    out.push(install_tool_for_target(kvor_dir, tool, target, force, fetcher)?);
   }
   Ok(out)
 }
@@ -261,8 +318,13 @@ pub fn update_all(kvor_dir: &Path, fetcher: &dyn Fetcher) -> Result<Vec<InstallR
   }
 
   let mut results = Vec::with_capacity(targets.len());
+  if targets.is_empty() {
+    return Ok(results);
+  }
+  let host_target = current_target_triple().ok_or(RegistryError::UnsupportedTarget)?;
   for tool in targets {
-    results.push(update_tool(kvor_dir, tool, fetcher)?);
+    let spec = lookup_artifact_for_target(tool, host_target)?;
+    results.push(update_spec(kvor_dir, spec, fetcher)?);
   }
   Ok(results)
 }
@@ -383,9 +445,8 @@ pub fn install_spec(
 
   let had_prior = dest_exists || store.tools.contains_key(&spec.tool);
   let home = home_parent(kvor_dir)?;
-  ensure_private_dir(kvor_dir, home, "~/.kvor")?;
-
-  let staging = StagingDir::create(kvor_dir)?;
+  ensure_private_kvor_dir(kvor_dir, home, "~/.kvor")?;
+  let (mut staging, bin_dir) = StagingDir::create_in_kvor(kvor_dir, home)?;
   fetcher.fetch(spec.url, &staging.archive_path)?;
 
   let archive_meta = fs::symlink_metadata(&staging.archive_path)?;
@@ -410,9 +471,9 @@ pub fn install_spec(
   let extracted_bin = match spec.format {
     ArchiveFormat::TarGz | ArchiveFormat::Zip => {
       let tar_path = resolve_os_tar()?;
-      let listing = run_tar_list(&tar_path, &staging.archive_path)?;
+      let listing = run_tar_list(&tar_path, &staging.archive_path, spec.format)?;
       let selected = audit_tar_listing(&listing, spec.tool.exe_name())?;
-      run_tar_extract(&tar_path, &staging.archive_path, &staging.out_dir, &selected.raw_entry)?;
+      run_tar_extract(&tar_path, &staging.archive_path, &staging.out_dir, &selected.raw_entry, spec.format)?;
       verify_extracted_binary(&staging.out_dir, &selected)?
     }
     ArchiveFormat::RawBinary => {
@@ -430,11 +491,11 @@ pub fn install_spec(
   }
 
   let bin_sha256 = to_hex(&sha256_file(&extracted_bin)?);
-  let bin_dir = kvor_dir.join("bin");
   ensure_private_dir(&bin_dir, home, "~/.kvor/bin")?;
   let _ = check_bin_dest(&dest_path)?;
 
   rename_with_retry(&extracted_bin, &dest_path)?;
+  staging.cleanup_empty_bin_dir = None;
 
   // Reload store right before writing so concurrent updates to other tools are preserved and tampering fails closed.
   store = load_receipts(kvor_dir)?;
@@ -507,6 +568,43 @@ fn remove_file_with_retry(path: &Path) -> io::Result<()> {
   unreachable!("loop returns on final attempt")
 }
 
+#[cfg(unix)]
+fn is_trusted_usr_local_bin_dir() -> bool {
+  use std::os::unix::fs::MetadataExt;
+  let Ok(canon) = fs::canonicalize("/usr/local/bin") else { return false };
+  let Ok(dm) = fs::metadata(&canon) else { return false };
+  if !dm.is_dir() || (dm.mode() & 0o022 != 0) {
+    return false;
+  }
+  let Some(parent) = canon.parent() else { return false };
+  crate::store::is_owned_by_root_or_current_user(parent, dm.uid()).unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn resolve_unix_system_tool(candidates: &[&str], err_msg: &str, is_archive: bool) -> Result<PathBuf, RegistryError> {
+  use std::os::unix::fs::MetadataExt;
+  for candidate in candidates {
+    let path = PathBuf::from(candidate);
+    let Ok(meta) = fs::metadata(&path) else { continue };
+    if !meta.is_file() || (meta.mode() & 0o111 == 0) { continue; }
+    if candidate.starts_with("/usr/local/bin/") {
+      if meta.mode() & 0o022 != 0 || !is_trusted_usr_local_bin_dir() {
+        continue;
+      }
+      let Some(parent) = path.parent() else { continue };
+      if !crate::store::is_owned_by_root_or_current_user(parent, meta.uid()).unwrap_or(false) {
+        continue;
+      }
+    }
+    return Ok(path);
+  }
+  Err(if is_archive {
+    RegistryError::ArchiveAudit(err_msg.into())
+  } else {
+    RegistryError::Fetch(err_msg.into())
+  })
+}
+
 fn resolve_os_curl() -> Result<PathBuf, RegistryError> {
   #[cfg(windows)]
   {
@@ -524,11 +622,11 @@ fn resolve_os_curl() -> Result<PathBuf, RegistryError> {
   }
   #[cfg(not(windows))]
   {
-    let curl = PathBuf::from("/usr/bin/curl");
-    if !fs::metadata(&curl).is_ok_and(|m| m.is_file()) {
-      return Err(RegistryError::Fetch("OS /usr/bin/curl not found".into()));
-    }
-    Ok(curl)
+    resolve_unix_system_tool(
+      &["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"],
+      "OS curl not found in /usr/bin, /bin, or /usr/local/bin",
+      false,
+    )
   }
 }
 
@@ -562,19 +660,72 @@ fn build_curl_command(curl_path: &Path, url: &str, dest: &Path) -> Command {
 }
 
 fn preserve_curl_env(cmd: &mut Command) {
-  for (key, val) in std::env::vars_os() {
+  preserve_curl_env_from(cmd, std::env::vars_os(), cfg!(windows));
+}
+
+fn preserve_curl_env_from<I>(cmd: &mut Command, vars: I, is_windows: bool)
+where
+  I: IntoIterator<Item = (OsString, OsString)>,
+{
+  for (key, val) in vars {
     let Some(name) = key.to_str() else { continue };
-    let keep = if cfg!(windows) {
+    let keep_basic = if is_windows {
       ["SystemRoot", "TEMP", "TMP", "HTTPS_PROXY", "NO_PROXY"]
         .iter()
         .any(|allowed| name.eq_ignore_ascii_case(allowed))
     } else {
       matches!(name, "HTTPS_PROXY" | "https_proxy" | "NO_PROXY" | "no_proxy")
     };
-    if keep {
+    if keep_basic || is_valid_ca_env_path(name, &val, is_windows) {
       cmd.env(key, val);
     }
   }
+}
+
+fn is_valid_ca_env_path(name: &str, val: &OsStr, is_windows: bool) -> bool {
+  let expect_dir = if is_windows {
+    if name.eq_ignore_ascii_case("SSL_CERT_DIR") {
+      true
+    } else if name.eq_ignore_ascii_case("SSL_CERT_FILE")
+      || name.eq_ignore_ascii_case("CURL_CA_BUNDLE")
+    {
+      false
+    } else {
+      return false;
+    }
+  } else {
+    match name {
+      "SSL_CERT_DIR" => true,
+      "SSL_CERT_FILE" | "CURL_CA_BUNDLE" => false,
+      _ => return false,
+    }
+  };
+  let Some(raw) = val.to_str() else { return false };
+  if raw.is_empty() || raw.len() > MAX_CA_ENV_BYTES {
+    return false;
+  }
+  if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    return false;
+  }
+  if matches!(raw.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+    || raw.starts_with(r"\??\")
+    || raw == r"\??"
+    || raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+  {
+    return false;
+  }
+  let path = Path::new(raw);
+  if crate::store::is_unc_or_leading_double_slash(path)
+    || crate::store::has_reserved_device_name(path)
+    || !path.is_absolute()
+    || path
+      .components()
+      .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+  {
+    return false;
+  }
+  let Ok(meta) = fs::metadata(path) else { return false };
+  if expect_dir { meta.is_dir() } else { meta.is_file() }
 }
 
 fn resolve_os_tar() -> Result<PathBuf, RegistryError> {
@@ -594,13 +745,11 @@ fn resolve_os_tar() -> Result<PathBuf, RegistryError> {
   }
   #[cfg(not(windows))]
   {
-    for candidate in ["/usr/bin/tar", "/bin/tar"] {
-      let path = PathBuf::from(candidate);
-      if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-        return Ok(path);
-      }
-    }
-    Err(RegistryError::ArchiveAudit("OS /usr/bin/tar or /bin/tar not found".into()))
+    resolve_unix_system_tool(
+      &["/usr/bin/tar", "/bin/tar", "/usr/local/bin/tar"],
+      "OS tar not found in /usr/bin, /bin, or /usr/local/bin",
+      true,
+    )
   }
 }
 
@@ -614,6 +763,15 @@ fn build_tar_command(tar_path: &Path) -> Command {
         cmd.env(key, val);
       }
     }
+  }
+  #[cfg(unix)]
+  {
+    let safe_path = if is_trusted_usr_local_bin_dir() {
+      "/usr/bin:/bin:/usr/local/bin"
+    } else {
+      "/usr/bin:/bin"
+    };
+    cmd.env("PATH", safe_path);
   }
   cmd.env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null());
   cmd
@@ -641,13 +799,11 @@ fn stage_raw_binary(archive_path: &Path, out_dir: &Path, exe_name: &str) -> Resu
 fn resolve_os_gzip() -> Result<PathBuf, RegistryError> {
   #[cfg(unix)]
   {
-    for candidate in ["/usr/bin/gzip", "/bin/gzip"] {
-      let path = PathBuf::from(candidate);
-      if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-        return Ok(path);
-      }
-    }
-    Err(RegistryError::ArchiveAudit("OS /usr/bin/gzip or /bin/gzip not found".into()))
+    resolve_unix_system_tool(
+      &["/usr/bin/gzip", "/bin/gzip", "/usr/local/bin/gzip"],
+      "OS gzip not found in /usr/bin, /bin, or /usr/local/bin",
+      true,
+    )
   }
   #[cfg(not(unix))]
   {
@@ -754,9 +910,10 @@ fn decompress_gzip_bounded(archive_path: &Path, out_dir: &Path, exe_name: &str) 
   Ok(dest_path)
 }
 
-fn run_tar_list(tar_path: &Path, archive_path: &Path) -> Result<String, RegistryError> {
+fn run_tar_list(tar_path: &Path, archive_path: &Path, format: ArchiveFormat) -> Result<String, RegistryError> {
   let mut cmd = build_tar_command(tar_path);
-  cmd.arg("-tvf").arg(archive_path).stdout(Stdio::piped()).stderr(Stdio::piped());
+  let flag = if format == ArchiveFormat::TarGz { "-ztvf" } else { "-tvf" };
+  cmd.arg(flag).arg(archive_path).stdout(Stdio::piped()).stderr(Stdio::piped());
 
   let mut child = cmd
     .spawn()
@@ -793,19 +950,24 @@ fn run_tar_list(tar_path: &Path, archive_path: &Path) -> Result<String, Registry
     .map_err(|_| RegistryError::ArchiveAudit("tar listing contains invalid UTF-8".into()))
 }
 
-fn run_tar_extract(
+fn build_tar_extract_command(
   tar_path: &Path,
+  format: ArchiveFormat,
   archive_path: &Path,
   out_dir: &Path,
   raw_entry: &str,
-) -> Result<(), RegistryError> {
-  if raw_entry.starts_with('-') || raw_entry.contains('\0') {
-    return Err(RegistryError::ArchiveAudit("unsafe raw archive entry".into()));
-  }
-
+) -> Command {
   let mut cmd = build_tar_command(tar_path);
+  let flag = if cfg!(unix) {
+    if format == ArchiveFormat::TarGz { "-zxof" } else { "-xof" }
+  } else if format == ArchiveFormat::TarGz {
+    "-zxf"
+  } else {
+    "-xf"
+  };
   cmd
-    .arg("-xf")
+    .current_dir(out_dir)
+    .arg(flag)
     .arg(archive_path)
     .arg("-C")
     .arg(out_dir)
@@ -813,6 +975,21 @@ fn run_tar_extract(
     .arg(OsStr::new(raw_entry))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+  cmd
+}
+
+fn run_tar_extract(
+  tar_path: &Path,
+  archive_path: &Path,
+  out_dir: &Path,
+  raw_entry: &str,
+  format: ArchiveFormat,
+) -> Result<(), RegistryError> {
+  if raw_entry.starts_with('-') || raw_entry.contains('\0') {
+    return Err(RegistryError::ArchiveAudit("unsafe raw archive entry".into()));
+  }
+
+  let mut cmd = build_tar_extract_command(tar_path, format, archive_path, out_dir, raw_entry);
 
   let mut child = cmd
     .spawn()
@@ -884,6 +1061,15 @@ fn verify_extracted_binary(
           meta.len(),
           selected.expected_size
         )));
+      }
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::MetadataExt;
+        if !crate::store::verify_owner_uid(out_dir, meta.uid())? {
+          return Err(RegistryError::UnsafePath(
+            "extracted binary owner does not match current user".into(),
+          ));
+        }
       }
     } else if !meta.is_dir() {
       return Err(RegistryError::ArchiveAudit("extracted parent component is not a directory".into()));
@@ -1250,7 +1436,7 @@ mod tests {
     for (k, _) in cmd.get_envs() {
       let ks = k.to_string_lossy();
       assert!(
-        ["SystemRoot", "TEMP", "TMP", "HTTPS_PROXY", "NO_PROXY"]
+        ["SystemRoot", "TEMP", "TMP", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"]
           .iter()
           .any(|ok| ks.eq_ignore_ascii_case(ok)),
         "unexpected preserved env var: {ks}"
@@ -1309,6 +1495,140 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
   }
 
   #[test]
+  fn tar_audit_accepts_busybox_format_and_rejects_attacks() -> Result<(), Box<dyn std::error::Error>> {
+    let busybox_ok = "\
+drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
+-rwxr-xr-x 0/0     12345 2025-01-15 12:34:56 ruff-x86_64/ruff
+-rw-r--r-- 1000/1000 50 2025-01-15 00:01:02 ruff-x86_64/LICENSE
+";
+    let sel = audit_tar_listing(busybox_ok, "ruff")?;
+    assert_eq!(sel.raw_entry, "ruff-x86_64/ruff");
+    assert_eq!(sel.components, vec!["ruff-x86_64", "ruff"]);
+    assert_eq!(sel.expected_size, 12_345);
+
+    for bad in [
+      "-rwxr-xr-x 0/0\t12345 2025-01-15 12:34:56 ruff\n",
+      "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ../ruff\n",
+      "lrwxr-xr-x 0/0 0 2025-01-15 12:34:56 ruff -> /bin/sh\n",
+      "hrwxr-xr-x 0/0 0 2025-01-15 12:34:56 ruff link to /bin/sh\n",
+      "crw-rw-rw- 0/0 1,3 2025-01-15 12:34:56 null\n-rwxr-xr-x 0/0 10 2025-01-15 12:34:56 ruff\n",
+      "-rwxr-xr-x 0/0 10 2025-01-15 12:34:56 a/b/ruff\n",
+      "-rwxr-xr-x 0/0 524288001 2025-01-15 12:34:56 ruff\n",
+    ] {
+      assert!(audit_tar_listing(bad, "ruff").is_err(), "accepted bad busybox listing: {bad}");
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn preserve_curl_env_validates_ca_paths_strictly() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempEnv::new("ca-env")?;
+    let ca_file = tmp.0.join("ca.pem");
+    let ca_dir = tmp.0.join("certs");
+    fs::write(&ca_file, b"-----BEGIN CERTIFICATE-----\n")?;
+    fs::create_dir_all(&ca_dir)?;
+    let missing = tmp.0.join("missing.pem");
+    let dotdot = tmp.0.join("a").join("..").join("ca.pem");
+    let ca_newline = format!("{}\n", ca_file.display());
+    let ca_nul = format!("{}\0", ca_file.display());
+
+    // Valid values preserved
+    let mut cmd_ok = Command::new("curl");
+    cmd_ok.env_clear();
+    preserve_curl_env_from(
+      &mut cmd_ok,
+      [
+        (OsString::from("SSL_CERT_FILE"), ca_file.as_os_str().to_os_string()),
+        (OsString::from("CURL_CA_BUNDLE"), ca_file.as_os_str().to_os_string()),
+        (OsString::from("SSL_CERT_DIR"), ca_dir.as_os_str().to_os_string()),
+        (OsString::from("GITHUB_TOKEN"), OsString::from("secret")),
+      ],
+      false,
+    );
+    let kept: Vec<String> = cmd_ok.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    assert!(kept.contains(&"SSL_CERT_FILE".to_owned()));
+    assert!(kept.contains(&"CURL_CA_BUNDLE".to_owned()));
+    assert!(kept.contains(&"SSL_CERT_DIR".to_owned()));
+    assert!(!kept.contains(&"GITHUB_TOKEN".to_owned()));
+
+    // Invalid values dropped
+    for (k, v) in [
+      ("SSL_CERT_FILE", OsString::from("relative/ca.pem")),
+      ("SSL_CERT_FILE", dotdot.as_os_str().to_os_string()),
+      ("SSL_CERT_FILE", missing.as_os_str().to_os_string()),
+      ("SSL_CERT_FILE", ca_dir.as_os_str().to_os_string()),
+      ("SSL_CERT_FILE", OsString::from(ca_newline)),
+      ("SSL_CERT_FILE", OsString::from(ca_nul)),
+      ("SSL_CERT_FILE", OsString::from("a".repeat(MAX_CA_ENV_BYTES + 1))),
+      ("CURL_CA_BUNDLE", ca_dir.as_os_str().to_os_string()),
+      ("SSL_CERT_DIR", ca_file.as_os_str().to_os_string()),
+      ("SSL_CERT_DIR", missing.as_os_str().to_os_string()),
+      ("SSL_CERT_FILE", OsString::from(r"\\192.0.2.9\share\ca.pem")),
+      ("SSL_CERT_FILE", OsString::from(r"/\192.0.2.9\share\ca.pem")),
+      ("SSL_CERT_FILE", OsString::from(r"\/192.0.2.9\share\ca.pem")),
+      ("SSL_CERT_FILE", OsString::from(r"\\?\UNC\192.0.2.9\share\ca.pem")),
+      ("SSL_CERT_FILE", OsString::from(r"\\.\pipe\evil")),
+      ("SSL_CERT_FILE", OsString::from(r"\??\pipe\evil")),
+      ("SSL_CERT_FILE", OsString::from(r"\??\C:\ca.pem")),
+      ("SSL_CERT_FILE", OsString::from(r"C:\CON")),
+      ("SSL_CERT_FILE", OsString::from(format!("{}/./ca.pem", tmp.0.display()))),
+    ] {
+      let mut cmd_bad = Command::new("curl");
+      cmd_bad.env_clear();
+      preserve_curl_env_from(&mut cmd_bad, [(OsString::from(k), v)], false);
+      assert_eq!(cmd_bad.get_envs().count(), 0, "should drop invalid {k}");
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn staging_dir_lives_under_bin_and_musl_target_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempEnv::new("staging-bin")?;
+    let bin_dir = tmp.kvor_dir().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let staged_path = {
+      let staging = StagingDir::create(&bin_dir, false)?;
+      assert_eq!(staging.path.parent(), Some(bin_dir.as_path()));
+      assert!(staging.path.exists());
+      staging.path.clone()
+    };
+    assert!(!staged_path.exists(), "StagingDir Drop must clean up");
+
+    let ephemeral_bin = tmp.kvor_dir().join("ephemeral_bin");
+    fs::create_dir_all(&ephemeral_bin)?;
+    {
+      let staging = StagingDir::create(&ephemeral_bin, true)?;
+      assert!(staging.path.exists());
+    }
+    assert!(!ephemeral_bin.exists(), "newly created empty bin dir must be removed on failure");
+
+    let fetcher = SpyFetcher { payload: Vec::new(), calls: Cell::new(0) };
+    let err = install_tool_for_target(&tmp.kvor_dir(), ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl, false, &fetcher);
+    assert!(matches!(err, Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Ruff, target: "x86_64-unknown-linux-musl" })));
+    assert_eq!(fetcher.calls.get(), 0, "musl without verified pin must never fetch");
+    Ok(())
+  }
+
+  #[test]
+  fn tar_extract_command_places_archive_immediately_after_f_flag() {
+    let tar = Path::new("/usr/bin/tar");
+    let archive = Path::new("/tmp/staging/archive");
+    let out_dir = Path::new("/tmp/staging/out");
+    for format in [ArchiveFormat::TarGz, ArchiveFormat::Zip] {
+      let cmd = build_tar_extract_command(tar, format, archive, out_dir, "ruff");
+      assert_eq!(cmd.get_current_dir(), Some(out_dir));
+      let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+      assert_eq!(args.get(1).map(String::as_str), Some("/tmp/staging/archive"), "archive must directly follow -f flag: {args:?}");
+      let flag = args.first().map_or("", String::as_str);
+      assert!(flag.ends_with('f') && flag.starts_with('-'), "expected combined flag ending in 'f', got {flag:?}");
+      if cfg!(unix) {
+        assert!(flag.contains('o'), "Unix tar extract must include -o before -f: {flag:?}");
+      }
+      assert!(!args.iter().any(|a| a == "-o"), "-o must never appear as standalone arg after -f: {args:?}");
+    }
+  }
+
+  #[test]
   fn corrupted_digest_rejected_before_tar_and_staging_cleaned() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempEnv::new("digest")?;
     let kvor = tmp.kvor_dir();
@@ -1316,6 +1636,13 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
     let res = install_tool(&kvor, ManagedTool::Ruff, false, &fetcher);
     assert!(matches!(res, Err(RegistryError::DigestMismatch { .. })));
     assert_eq!(fetcher.calls.get(), 1);
+    let bin_dir = kvor.join("bin");
+    if bin_dir.exists() {
+      for entry in fs::read_dir(&bin_dir)? {
+        let name = entry?.file_name();
+        assert!(!name.to_string_lossy().starts_with(".staging-"), "leaked staging dir in bin");
+      }
+    }
     for entry in fs::read_dir(&kvor)? {
       let name = entry?.file_name();
       assert!(!name.to_string_lossy().starts_with(".staging-"), "leaked staging dir");

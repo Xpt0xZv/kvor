@@ -5,7 +5,9 @@ use crate::RegistryError;
 use crate::manifest::ManagedTool;
 use crate::sha256::is_sha256_hex;
 use kvor_json::{JsonValue, obj, parse_json_bytes, to_json_string};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +21,21 @@ pub const RECEIPT_FILE_NAME: &str = "installed.json";
 pub const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 /// Supported receipt schema version.
 pub const RECEIPT_STORE_VERSION: u32 = 1;
+/// Maximum bytes read from `/proc/self/status` (`16 KiB`).
+pub const MAX_PROC_STATUS_BYTES: usize = 16 * 1024;
+/// Directory name appended to `XDG_STATE_HOME` / `XDG_DATA_HOME`.
+pub const KVOR_XDG_DIR: &str = "kvor";
+const KVOR_STATE_DIR: &str = ".kvor";
+const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2"];
+
+/// Canonicalized state directory location and its verified existing ancestor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStateDir {
+  /// Target `kvor` state directory (canonicalized existing ancestor plus any missing leaf tail).
+  pub kvor_dir: PathBuf,
+  /// Canonicalized longest existing ancestor directory (or `kvor_dir` itself if it already exists).
+  pub existing_ancestor: PathBuf,
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -45,22 +62,415 @@ impl Default for ReceiptStore {
   }
 }
 
-/// Returns `~/.kvor` when `USERPROFILE`/`HOME` is a clean absolute path.
+/// Resolves the `kvor` state directory from the current process environment.
+#[must_use]
+pub fn resolve_kvor_dir() -> Option<ResolvedStateDir> {
+  resolve_kvor_dir_with(|key| std::env::var_os(key))
+}
+
+/// Resolves the `kvor` state directory using an injected env lookup (parity contract with `kvor_core::state`).
+#[must_use]
+pub fn resolve_kvor_dir_with<F>(get_env: F) -> Option<ResolvedStateDir>
+where
+  F: Fn(&str) -> Option<OsString>,
+{
+  resolve_kvor_dir_with_platform(get_env, cfg!(windows))
+}
+
+/// Platform-parameterized state directory resolver matching `kvor_core::state::resolve_kvor_dir_with_platform`.
+#[must_use]
+pub fn resolve_kvor_dir_with_platform<F>(get_env: F, is_windows: bool) -> Option<ResolvedStateDir>
+where
+  F: Fn(&str) -> Option<OsString>,
+{
+  if let Some(raw_kvor_home) = get_env("KVOR_HOME").filter(|v| !v.is_empty()) {
+    let clean = clean_valid_base_path(&raw_kvor_home)?;
+    return canonicalize_state_target(&clean, true);
+  }
+
+  let home_raw = if is_windows {
+    get_env("USERPROFILE")
+      .filter(|v| !v.is_empty())
+      .or_else(|| get_env("HOME").filter(|v| !v.is_empty()))
+  } else {
+    get_env("HOME").filter(|v| !v.is_empty())
+  };
+  let canon_home = home_raw.as_deref().and_then(canonicalize_existing_home);
+  if let Some(ref home) = canon_home {
+    let candidate = home.join(KVOR_STATE_DIR);
+    match fs::symlink_metadata(&candidate) {
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+      Ok(_) | Err(_) => {
+        return Some(ResolvedStateDir {
+          kvor_dir: candidate,
+          existing_ancestor: home.clone(),
+        });
+      }
+    }
+  }
+
+  if !is_windows {
+    for key in ["XDG_STATE_HOME", "XDG_DATA_HOME"] {
+      if let Some(raw_xdg) = get_env(key).filter(|v| !v.is_empty())
+        && let Some(clean_xdg) = clean_valid_base_path(&raw_xdg)
+        && let Some(resolved_xdg) = canonicalize_state_target(&clean_xdg, false)
+      {
+        let kvor_dir = resolved_xdg.kvor_dir.join(KVOR_XDG_DIR);
+        if !has_reserved_device_name(&kvor_dir)
+          && !is_secret_or_vcs_path_allowing_kvor_state(&kvor_dir)
+        {
+          return Some(ResolvedStateDir {
+            kvor_dir,
+            existing_ancestor: resolved_xdg.existing_ancestor,
+          });
+        }
+      }
+    }
+  }
+
+  canon_home.map(|home| ResolvedStateDir {
+    kvor_dir: home.join(KVOR_STATE_DIR),
+    existing_ancestor: home,
+  })
+}
+
+/// Returns the resolved `kvor` state directory (`KVOR_HOME`, existing `~/.kvor`, Unix XDG fallback, or default `~/.kvor`).
 #[must_use]
 pub fn default_kvor_dir() -> Option<PathBuf> {
-  let home = if cfg!(windows) {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-  } else {
-    std::env::var_os("HOME")
-  }?;
-  let path = PathBuf::from(home);
-  if path.as_os_str().is_empty()
-    || !path.is_absolute()
-    || path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+  resolve_kvor_dir().map(|r| r.kvor_dir)
+}
+
+/// Parses effective UID and GID (field index 1 of `Uid:` and `Gid:`) from Linux `/proc/self/status`.
+#[must_use]
+pub fn parse_proc_status_ids(raw: &str) -> Option<(u32, u32)> {
+  if raw.len() > MAX_PROC_STATUS_BYTES {
+    return None;
+  }
+  let mut user_id = None;
+  let mut group_id = None;
+  for line in raw.lines() {
+    if let Some(rest) = line.strip_prefix("Uid:") {
+      if user_id.is_some() {
+        return None;
+      }
+      user_id = Some(parse_effective_id_field(rest)?);
+    } else if let Some(rest) = line.strip_prefix("Gid:") {
+      if group_id.is_some() {
+        return None;
+      }
+      group_id = Some(parse_effective_id_field(rest)?);
+    }
+  }
+  Some((user_id?, group_id?))
+}
+
+fn parse_effective_id_field(rest: &str) -> Option<u32> {
+  let mut parts = rest.split_ascii_whitespace();
+  let _real = parts.next()?.parse::<u32>().ok()?;
+  parts.next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> io::Result<u32> {
+  let file = File::open("/proc/self/status")?;
+  let mut raw = Vec::new();
+  file
+    .take((MAX_PROC_STATUS_BYTES as u64) + 1)
+    .read_to_end(&mut raw)?;
+  if raw.len() > MAX_PROC_STATUS_BYTES {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "/proc/self/status exceeded byte limit",
+    ));
+  }
+  let text = std::str::from_utf8(&raw)
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "/proc/self/status is not valid UTF-8"))?;
+  parse_proc_status_ids(text)
+    .map(|(uid, _)| uid)
+    .ok_or_else(|| {
+      io::Error::new(
+        io::ErrorKind::InvalidData,
+        "missing or invalid Uid/Gid in /proc/self/status",
+      )
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_owner_uid(parent: &Path, actual_uid: u32) -> io::Result<bool> {
+  #[cfg(target_os = "linux")]
+  {
+    let _ = parent;
+    Ok(actual_uid == effective_uid()?)
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    Ok(actual_uid == non_linux_reference_uid(parent)?)
+  }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn non_linux_reference_uid(parent: &Path) -> io::Result<u32> {
+  use std::os::unix::fs::MetadataExt;
+  if let Some(raw_home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+    && let Some(clean_home) = clean_valid_base_path(&raw_home)
+    && let Ok(meta) = fs::symlink_metadata(&clean_home)
+    && !meta.file_type().is_symlink()
+    && meta.is_dir()
+  {
+    return Ok(meta.uid());
+  }
+  Ok(fs::metadata(parent)?.uid())
+}
+
+#[cfg(unix)]
+pub(crate) fn is_owned_by_root_or_current_user(parent: &Path, actual_uid: u32) -> io::Result<bool> {
+  if actual_uid == 0 {
+    return Ok(true);
+  }
+  #[cfg(target_os = "linux")]
+  {
+    verify_owner_uid(parent, actual_uid)
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    let _ = parent;
+    Ok(false)
+  }
+}
+
+pub(crate) fn is_unc_or_leading_double_slash(raw: &Path) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::OsStrExt;
+    if matches!(raw.as_os_str().as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) {
+      return true;
+    }
+  }
+  let lossy = raw.as_os_str().to_string_lossy();
+  if matches!(lossy.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) {
+    return true;
+  }
+  raw.components().any(|c| {
+    matches!(
+      c,
+      Component::Prefix(pfx) if matches!(pfx.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
+    )
+  })
+}
+
+fn clean_valid_base_path(raw: &OsStr) -> Option<PathBuf> {
+  if raw.is_empty() {
+    return None;
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::OsStrExt;
+    if raw.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7F) {
+      return None;
+    }
+  }
+  if raw.to_string_lossy().chars().any(char::is_control) {
+    return None;
+  }
+  let raw_path = Path::new(raw);
+  if is_unc_or_leading_double_slash(raw_path) || has_reserved_device_name(raw_path) {
+    return None;
+  }
+  let clean = strip_windows_verbatim_prefix(raw_path);
+  if clean.as_os_str().is_empty()
+    || !clean.is_absolute()
+    || clean
+      .components()
+      .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    || clean
+      .to_string_lossy()
+      .split(['/', '\\'])
+      .any(|seg| seg == "." || seg == "..")
+    || !clean
+      .components()
+      .any(|c| matches!(c, Component::Normal(_)))
+    || has_reserved_device_name(&clean)
+    || is_secret_or_vcs_path_allowing_kvor_state(&clean)
   {
     return None;
   }
-  Some(path.join(".kvor"))
+  Some(clean)
+}
+
+fn canonicalize_existing_home(raw: &OsStr) -> Option<PathBuf> {
+  let clean = clean_valid_base_path(raw)?;
+  let canon = strip_windows_verbatim_prefix(&fs::canonicalize(&clean).ok()?);
+  if !canon.components().any(|c| matches!(c, Component::Normal(_)))
+    || has_reserved_device_name(&canon)
+    || is_secret_or_vcs_path_allowing_kvor_state(&canon)
+    || !fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+  {
+    return None;
+  }
+  Some(canon)
+}
+
+fn canonicalize_state_target(clean: &Path, reject_symlink_leaf: bool) -> Option<ResolvedStateDir> {
+  let mut tail = Vec::new();
+  let mut cur = clean;
+  loop {
+    match fs::symlink_metadata(cur) {
+      Ok(meta) => {
+        if tail.is_empty() {
+          if reject_symlink_leaf && (meta.file_type().is_symlink() || !meta.is_dir()) {
+            return None;
+          }
+          if !reject_symlink_leaf && !fs::metadata(cur).is_ok_and(|m| m.is_dir()) {
+            return None;
+          }
+        } else if !fs::metadata(cur).is_ok_and(|m| m.is_dir()) {
+          return None;
+        }
+        break;
+      }
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        let seg = cur.file_name()?;
+        tail.push(seg.to_os_string());
+        cur = cur.parent()?;
+      }
+      Err(_) => return None,
+    }
+  }
+  let canon_anc = strip_windows_verbatim_prefix(&fs::canonicalize(cur).ok()?);
+  if has_reserved_device_name(&canon_anc) || is_secret_or_vcs_path_allowing_kvor_state(&canon_anc) {
+    return None;
+  }
+  let mut kvor_dir = canon_anc.clone();
+  for seg in tail.into_iter().rev() {
+    kvor_dir.push(seg);
+  }
+  if !kvor_dir.starts_with(&canon_anc)
+    || !kvor_dir
+      .components()
+      .any(|c| matches!(c, Component::Normal(_)))
+    || has_reserved_device_name(&kvor_dir)
+    || is_secret_or_vcs_path_allowing_kvor_state(&kvor_dir)
+  {
+    return None;
+  }
+  Some(ResolvedStateDir {
+    kvor_dir,
+    existing_ancestor: canon_anc,
+  })
+}
+
+fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+  p.to_str().map_or_else(|| p.to_path_buf(), |s| {
+    let b = s.as_bytes();
+    if b.len() >= 8 && &b[..4] == br"\\?\" && b[4..8].eq_ignore_ascii_case(b"UNC\\") {
+      return PathBuf::from(s);
+    }
+    if b.len() >= 6
+      && &b[..4] == br"\\?\"
+      && b[4].is_ascii_alphabetic()
+      && b[5] == b':'
+      && (b.len() == 6 || b[6] == b'\\' || b[6] == b'/')
+    {
+      return PathBuf::from(&s[4..]);
+    }
+    PathBuf::from(s)
+  })
+}
+
+fn to_backslashes(s: &str) -> Cow<'_, str> {
+  if s.contains('/') { Cow::Owned(s.replace('/', r"\")) } else { Cow::Borrowed(s) }
+}
+
+pub(crate) fn has_reserved_device_name(p: &Path) -> bool {
+  let raw = p.as_os_str().to_string_lossy();
+  let norm = to_backslashes(&raw);
+  if norm.starts_with(r"\\.\") || norm == r"\\." || norm.starts_with(r"\??\") || norm == r"\??" || norm.starts_with(r"\\??\") || norm == r"\\??" {
+    return true;
+  }
+  let b = norm.as_bytes();
+  let body = if norm.starts_with(r"\\?\") || norm == r"\\?" {
+    if b.len() >= 8 && b[4..8].eq_ignore_ascii_case(b"UNC\\") {
+      &norm[8..]
+    } else if b.len() >= 6 && b[4].is_ascii_alphabetic() && b[5] == b':' && (b.len() == 6 || b[6] == b'\\') {
+      &norm[6..]
+    } else {
+      return true;
+    }
+  } else if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+    &norm[2..]
+  } else {
+    &norm
+  };
+  for seg in body.split('\\') {
+    if seg.is_empty() { continue; }
+    if seg != "." && seg != ".." && seg.ends_with([' ', '.']) { return true; }
+    let no_ads = seg.split(':').next().unwrap_or("");
+    let stem = no_ads.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
+    if is_reserved_stem(stem) || seg.contains(':') { return true; }
+  }
+  false
+}
+
+fn is_reserved_stem(stem: &str) -> bool {
+  let b = stem.as_bytes();
+  if b.len() < 3 || b.len() > 7 { return false; }
+  if ["CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"].iter().any(|d| stem.eq_ignore_ascii_case(d)) {
+    return true;
+  }
+  let pfx = matches!(
+    [b[0].to_ascii_uppercase(), b[1].to_ascii_uppercase(), b[2].to_ascii_uppercase()],
+    [b'C', b'O', b'M'] | [b'L', b'P', b'T']
+  );
+  pfx && ((b.len() == 4 && matches!(b[3], b'1'..=b'9')) || matches!(&b[3..], b"\xC2\xB9" | b"\xC2\xB2" | b"\xC2\xB3"))
+}
+
+fn is_secret_filename(raw_name: &str) -> bool {
+  let l_raw = raw_name.to_ascii_lowercase();
+  let l = l_raw.trim_end_matches([' ', '.']);
+  if l.is_empty() { return false; }
+  if l.starts_with(".env") { return !matches!(l, ".env.example" | ".env.sample" | ".env.template"); }
+  let ext = Path::new(l).extension().and_then(|e| e.to_str());
+  matches!(
+    l,
+    ".npmrc"
+      | ".pypirc"
+      | ".netrc"
+      | "credentials.json"
+      | "application_default_credentials.json"
+      | "settings-security.xml"
+      | "auth.json"
+      | ".tfvars"
+      | ".tfvars.json"
+      | "trusted-workspaces.json"
+      | "installed.json"
+  )
+    || l.starts_with("id_rsa") || l.starts_with("id_ed25519") || l.starts_with("id_ecdsa")
+    || (l.starts_with("client_secret") && ext == Some("json"))
+    || l.contains(".tfstate")
+    || (ext == Some("json") && l[..l.len() - 5].ends_with(".tfvars"))
+    || matches!(ext, Some("env" | "pem" | "key" | "pfx" | "p12" | "tfvars"))
+}
+
+fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool {
+  let mut last_seg: Option<String> = None;
+  for c in p.components() {
+    if let Component::Normal(s) = c {
+      let ls = s.to_string_lossy();
+      for seg in ls.split(['/', '\\']) {
+        let tr = seg.trim_end_matches([' ', '.']);
+        if tr.is_empty() { continue; }
+        last_seg = Some(tr.to_owned());
+        if tr.eq_ignore_ascii_case(KVOR_STATE_DIR) { continue; }
+        if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
+      }
+    }
+  }
+  if let Some(ref seg) = last_seg
+    && is_secret_filename(seg)
+  {
+    return true;
+  }
+  p.file_name().is_some_and(|raw_n| is_secret_filename(&raw_n.to_string_lossy()))
 }
 
 /// Loads and strictly validates `~/.kvor/installed.json`. Missing `~/.kvor` or `installed.json` yields an empty store.
@@ -116,7 +526,7 @@ pub fn save_receipts(kvor_dir: &Path, store: &ReceiptStore) -> Result<(), Regist
   }
 
   let home = home_parent(kvor_dir)?;
-  ensure_private_dir(kvor_dir, home, "~/.kvor")?;
+  ensure_private_kvor_dir(kvor_dir, home, "~/.kvor")?;
 
   let receipt_path = kvor_dir.join(RECEIPT_FILE_NAME);
   match fs::symlink_metadata(&receipt_path) {
@@ -180,6 +590,20 @@ pub(crate) fn verify_dir_hardened(dir: &Path, home_dir: &Path, label: &str) -> R
   Ok(true)
 }
 
+pub(crate) fn ensure_private_kvor_dir(dir: &Path, home_dir: &Path, label: &str) -> Result<(), RegistryError> {
+  if !verify_dir_hardened(dir, home_dir, label)? {
+    match create_private_dir_all(dir) {
+      Ok(()) => {}
+      Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+      Err(e) => return Err(e.into()),
+    }
+    if !verify_dir_hardened(dir, home_dir, label)? {
+      return Err(RegistryError::UnsafePath(format!("{label} vanished after creation")));
+    }
+  }
+  Ok(())
+}
+
 pub(crate) fn ensure_private_dir(dir: &Path, home_dir: &Path, label: &str) -> Result<(), RegistryError> {
   if !verify_dir_hardened(dir, home_dir, label)? {
     match create_private_dir(dir) {
@@ -192,6 +616,17 @@ pub(crate) fn ensure_private_dir(dir: &Path, home_dir: &Path, label: &str) -> Re
     }
   }
   Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+  use std::os::unix::fs::DirBuilderExt;
+  fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+  fs::DirBuilder::new().recursive(true).create(dir)
 }
 
 #[cfg(unix)]
@@ -209,11 +644,14 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
 fn verify_dir_unix(home_dir: &Path, dir_meta: &fs::Metadata, label: &str) -> Result<(), RegistryError> {
   use std::os::unix::fs::MetadataExt;
   if dir_meta.mode() & 0o022 != 0 {
-    return Err(RegistryError::UnsafePath(format!("{label} is group/world-writable")));
+    return Err(RegistryError::UnsafePath(format!(
+      "{label} is group/world-writable; chmod 700/600 or set KVOR_HOME to a private POSIX path"
+    )));
   }
-  let home_uid = fs::metadata(home_dir)?.uid();
-  if dir_meta.uid() != home_uid {
-    return Err(RegistryError::UnsafePath(format!("{label} is not owned by the home directory owner")));
+  if !verify_owner_uid(home_dir, dir_meta.uid())? {
+    return Err(RegistryError::UnsafePath(format!(
+      "{label} is not owned by the current user or home directory owner"
+    )));
   }
   Ok(())
 }
@@ -235,11 +673,14 @@ fn verify_opened_file_hardened(
     return Err(RegistryError::UnsafePath("installed.json changed while opening".into()));
   }
   if open_meta.mode() & 0o022 != 0 {
-    return Err(RegistryError::UnsafePath("installed.json is group/world-writable".into()));
+    return Err(RegistryError::UnsafePath(
+      "installed.json is group/world-writable; chmod 700/600 or set KVOR_HOME to a private POSIX path".into(),
+    ));
   }
-  let home_uid = fs::metadata(home_dir)?.uid();
-  if open_meta.uid() != home_uid {
-    return Err(RegistryError::UnsafePath("installed.json is not owned by the home directory owner".into()));
+  if !verify_owner_uid(home_dir, open_meta.uid())? {
+    return Err(RegistryError::UnsafePath(
+      "installed.json is not owned by the current user or home directory owner".into(),
+    ));
   }
   Ok(())
 }
@@ -560,6 +1001,18 @@ mod tests {
     fs::remove_file(&receipt)?;
     std::os::unix::fs::symlink(&target, &receipt)?;
     assert!(load_receipts(&kvor).is_err());
+    Ok(())
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn linux_receipt_store_accepts_parent_with_different_uid_when_euid_matches() -> Result<(), Box<dyn std::error::Error>> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let kvor = std::env::temp_dir().join(format!("kvor-reg-euid-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&kvor);
+    save_receipts(&kvor, &ReceiptStore::default())?;
+    assert_eq!(load_receipts(&kvor)?, ReceiptStore::default());
+    let _ = fs::remove_dir_all(&kvor);
     Ok(())
   }
 }

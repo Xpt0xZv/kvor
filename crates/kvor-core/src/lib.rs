@@ -7,6 +7,7 @@ pub mod fixes;
 pub mod path;
 pub mod routing;
 pub mod scanner;
+pub mod state;
 pub mod telemetry;
 pub mod toolchain;
 pub mod trust;
@@ -33,18 +34,23 @@ pub use scanner::{
     MAX_PATTERN_STARS, MAX_RULES_PER_FILE, MAX_SCAN_STATS, MAX_TOTAL_RULES, MAX_TRACKED_STAMPS,
     MAX_WALK_DEPTH, PRUNED, is_pruned_dir_name, match_segment,
 };
+pub use state::{
+    KVOR_XDG_DIR, MAX_PROC_STATUS_BYTES, ResolvedStateDir, parse_proc_status_ids,
+    resolve_kvor_dir, resolve_kvor_dir_with, resolve_kvor_dir_with_platform,
+};
 pub use telemetry::{
     CounterRow, StatsReport, StatsStore, TelemetryRecorder, Trace, WorkspaceId, estimate_tokens,
     estimate_tokens_bytes, trace_base, with_call_trace,
 };
 pub use toolchain::{
-    DoctorToolReport, ResolvedTool, ToolId, ToolSource, resolve_tool, resolve_tool_in_dirs,
-    run_doctor,
+    DoctorToolReport, ResolvedTool, ToolHealth, ToolId, ToolSource, resolve_tool,
+    resolve_tool_in_dirs, run_doctor,
 };
 pub use trust::{
-    MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES, TRUST_STORE_FILE_NAME, TrustPolicy,
-    TrustRoot, TrustRootError, TrustStoreError, add_trusted_root, default_kvor_dir, load_store,
-    remove_trusted_root, strip_control_and_bidi, untrusted_hint, write_store,
+    MAX_CLI_TRUST_ROOTS, MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES,
+    TRUST_STORE_FILE_NAME, TrustPolicy, TrustRoot, TrustRootError, TrustStoreError,
+    add_trusted_root, default_kvor_dir, load_store, remove_trusted_root, strip_control_and_bidi,
+    untrusted_hint, write_store,
 };
 pub use vfs::{
     CallOptions, CallerLocation, CustomSpawner, DEFAULT_COLD_WAIT_READY_MS, DEFAULT_MAX_LSP_PROCS,

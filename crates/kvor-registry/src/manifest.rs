@@ -3,6 +3,7 @@
 
 use crate::RegistryError;
 use crate::sha256::is_sha256_hex;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 /// Closed set of tools managed by `kvor install` / `kvor update`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -395,24 +396,244 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
   },
 ];
 
-/// Returns the supported host target triple for the current build, or `None` if unsupported.
+/// Detected Linux C library ABI.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinuxLibc {
+  Glibc,
+  Musl,
+  Unknown,
+}
+
+/// Closed set of recognized platform target triples.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TargetTriple {
+  Aarch64AppleDarwin,
+  X86_64AppleDarwin,
+  Aarch64UnknownLinuxGnu,
+  X86_64UnknownLinuxGnu,
+  Aarch64UnknownLinuxMusl,
+  X86_64UnknownLinuxMusl,
+  X86_64PcWindowsMsvc,
+  Aarch64PcWindowsMsvc,
+}
+
+impl TargetTriple {
+  /// All recognized target triples.
+  pub const ALL: [Self; 8] = [
+    Self::Aarch64AppleDarwin,
+    Self::X86_64AppleDarwin,
+    Self::Aarch64UnknownLinuxGnu,
+    Self::X86_64UnknownLinuxGnu,
+    Self::Aarch64UnknownLinuxMusl,
+    Self::X86_64UnknownLinuxMusl,
+    Self::X86_64PcWindowsMsvc,
+    Self::Aarch64PcWindowsMsvc,
+  ];
+
+  /// Parses an exact known target triple string.
+  #[must_use]
+  pub fn parse(raw: &str) -> Option<Self> {
+    match raw {
+      "aarch64-apple-darwin" => Some(Self::Aarch64AppleDarwin),
+      "x86_64-apple-darwin" => Some(Self::X86_64AppleDarwin),
+      "aarch64-unknown-linux-gnu" => Some(Self::Aarch64UnknownLinuxGnu),
+      "x86_64-unknown-linux-gnu" => Some(Self::X86_64UnknownLinuxGnu),
+      "aarch64-unknown-linux-musl" => Some(Self::Aarch64UnknownLinuxMusl),
+      "x86_64-unknown-linux-musl" => Some(Self::X86_64UnknownLinuxMusl),
+      "x86_64-pc-windows-msvc" => Some(Self::X86_64PcWindowsMsvc),
+      "aarch64-pc-windows-msvc" => Some(Self::Aarch64PcWindowsMsvc),
+      _ => None,
+    }
+  }
+
+  /// Canonical Rust target triple string.
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Aarch64AppleDarwin => "aarch64-apple-darwin",
+      Self::X86_64AppleDarwin => "x86_64-apple-darwin",
+      Self::Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
+      Self::X86_64UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
+      Self::Aarch64UnknownLinuxMusl => "aarch64-unknown-linux-musl",
+      Self::X86_64UnknownLinuxMusl => "x86_64-unknown-linux-musl",
+      Self::X86_64PcWindowsMsvc => "x86_64-pc-windows-msvc",
+      Self::Aarch64PcWindowsMsvc => "aarch64-pc-windows-msvc",
+    }
+  }
+
+  /// Returns `true` for Linux musl target triples.
+  #[must_use]
+  pub const fn is_musl(self) -> bool {
+    matches!(self, Self::Aarch64UnknownLinuxMusl | Self::X86_64UnknownLinuxMusl)
+  }
+}
+
+const ELF64_HEADER_LEN: usize = 64;
+const ELF64_PHDR_MIN_LEN: usize = 56;
+const ELF64_MAX_PHDR_LEN: usize = 4096;
+const ELF64_MAX_PHDRS: usize = 128;
+const ELF64_MAX_INTERP_BYTES: usize = 256;
+const PT_INTERP: u32 = 3;
+
+/// Parses the `PT_INTERP` dynamic loader string from an ELF64 byte slice using pure safe Rust and bounded reads.
 #[must_use]
-pub const fn current_target() -> Option<&'static str> {
-  if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    Some("aarch64-apple-darwin")
-  } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
-    Some("x86_64-apple-darwin")
-  } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-    Some("aarch64-unknown-linux-gnu")
-  } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    Some("x86_64-unknown-linux-gnu")
-  } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
-    Some("x86_64-pc-windows-msvc")
-  } else if cfg!(all(target_arch = "aarch64", target_os = "windows")) {
-    Some("aarch64-pc-windows-msvc")
+pub fn parse_elf64_interp(bytes: &[u8]) -> Option<String> {
+  read_elf64_interp(Cursor::new(bytes))
+}
+
+fn read_elf64_interp<R: Read + Seek>(mut reader: R) -> Option<String> {
+  let mut hdr = [0u8; ELF64_HEADER_LEN];
+  reader.read_exact(&mut hdr).ok()?;
+  if hdr.get(0..4) != Some(b"\x7fELF") || hdr[4] != 2 {
+    return None;
+  }
+  let is_le = match hdr[5] {
+    1 => true,
+    2 => false,
+    _ => return None,
+  };
+  let e_phoff = read_u64(&hdr, 32, is_le)?;
+  let e_phentsize = usize::from(read_u16(&hdr, 54, is_le)?);
+  let e_phnum = usize::from(read_u16(&hdr, 56, is_le)?);
+  if !(ELF64_PHDR_MIN_LEN..=ELF64_MAX_PHDR_LEN).contains(&e_phentsize) || e_phnum == 0 {
+    return None;
+  }
+  let phnum = e_phnum.min(ELF64_MAX_PHDRS);
+  let mut phdr = [0u8; ELF64_PHDR_MIN_LEN];
+  for idx in 0..phnum {
+    let rel = u64::try_from(idx.checked_mul(e_phentsize)?).ok()?;
+    let off = e_phoff.checked_add(rel)?;
+    reader.seek(SeekFrom::Start(off)).ok()?;
+    reader.read_exact(&mut phdr).ok()?;
+    if read_u32(&phdr, 0, is_le)? != PT_INTERP {
+      continue;
+    }
+    let p_offset = read_u64(&phdr, 8, is_le)?;
+    let p_filesz = usize::try_from(read_u64(&phdr, 32, is_le)?).ok()?;
+    if p_filesz == 0 || p_filesz > ELF64_MAX_INTERP_BYTES {
+      return None;
+    }
+    // Validate offset + size does not overflow u64 before seeking.
+    let _ = p_offset.checked_add(u64::try_from(p_filesz).ok()?)?;
+    reader.seek(SeekFrom::Start(p_offset)).ok()?;
+    let mut raw = [0u8; ELF64_MAX_INTERP_BYTES];
+    let slice = raw.get_mut(..p_filesz)?;
+    reader.read_exact(slice).ok()?;
+    let nul_pos = slice.iter().position(|&b| b == 0)?;
+    let trimmed = &slice[..nul_pos];
+    if trimmed.is_empty() || trimmed.iter().any(|&b| b < 0x20 || b == 0x7F) {
+      return None;
+    }
+    return std::str::from_utf8(trimmed).ok().map(str::to_owned);
+  }
+  None
+}
+
+fn read_u16(buf: &[u8], off: usize, is_le: bool) -> Option<u16> {
+  let bytes: [u8; 2] = buf.get(off..off.checked_add(2)?)?.try_into().ok()?;
+  Some(if is_le { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) })
+}
+
+fn read_u32(buf: &[u8], off: usize, is_le: bool) -> Option<u32> {
+  let bytes: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
+  Some(if is_le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+}
+
+fn read_u64(buf: &[u8], off: usize, is_le: bool) -> Option<u64> {
+  let bytes: [u8; 8] = buf.get(off..off.checked_add(8)?)?.try_into().ok()?;
+  Some(if is_le { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_libc_from_interp(interp: &str) -> Option<LinuxLibc> {
+  if interp.contains("ld-musl") {
+    Some(LinuxLibc::Musl)
+  } else if interp.contains("ld-linux") {
+    Some(LinuxLibc::Glibc)
   } else {
     None
   }
+}
+
+/// Detects the active Linux C library (`glibc` vs `musl`) via `/proc/self/exe` ELF64 `PT_INTERP` and host loader probing.
+#[must_use]
+pub fn detect_linux_libc() -> LinuxLibc {
+  #[cfg(not(target_os = "linux"))]
+  {
+    LinuxLibc::Unknown
+  }
+  #[cfg(target_os = "linux")]
+  {
+    if let Ok(file) = std::fs::File::open("/proc/self/exe")
+      && let Some(interp) = read_elf64_interp(std::io::BufReader::with_capacity(4096, file))
+      && let Some(libc) = classify_libc_from_interp(&interp)
+    {
+      return libc;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let glibc_loaders: &[&str] = &[
+      "/lib64/ld-linux-x86-64.so.2",
+      "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    ];
+    #[cfg(target_arch = "aarch64")]
+    let glibc_loaders: &[&str] = &[
+      "/lib/ld-linux-aarch64.so.1",
+      "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+    ];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let glibc_loaders: &[&str] = &[];
+    if glibc_loaders.iter().any(|p| std::fs::metadata(p).is_ok()) {
+      return LinuxLibc::Glibc;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let musl_loaders: &[&str] = &["/lib/ld-musl-x86_64.so.1"];
+    #[cfg(target_arch = "aarch64")]
+    let musl_loaders: &[&str] = &["/lib/ld-musl-aarch64.so.1"];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let musl_loaders: &[&str] = &[];
+    if musl_loaders.iter().any(|p| std::fs::metadata(p).is_ok()) {
+      return LinuxLibc::Musl;
+    }
+    if cfg!(target_env = "musl") {
+      LinuxLibc::Musl
+    } else {
+      LinuxLibc::Unknown
+    }
+  }
+}
+
+/// Returns the recognized host [`TargetTriple`] for the current platform and detected Linux libc.
+#[must_use]
+pub fn current_target_triple() -> Option<TargetTriple> {
+  if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+    Some(TargetTriple::Aarch64AppleDarwin)
+  } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+    Some(TargetTriple::X86_64AppleDarwin)
+  } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+    if detect_linux_libc() == LinuxLibc::Musl {
+      Some(TargetTriple::Aarch64UnknownLinuxMusl)
+    } else {
+      Some(TargetTriple::Aarch64UnknownLinuxGnu)
+    }
+  } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    if detect_linux_libc() == LinuxLibc::Musl {
+      Some(TargetTriple::X86_64UnknownLinuxMusl)
+    } else {
+      Some(TargetTriple::X86_64UnknownLinuxGnu)
+    }
+  } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+    Some(TargetTriple::X86_64PcWindowsMsvc)
+  } else if cfg!(all(target_arch = "aarch64", target_os = "windows")) {
+    Some(TargetTriple::Aarch64PcWindowsMsvc)
+  } else {
+    None
+  }
+}
+
+/// Returns the supported host target triple for the current build, or `None` if unsupported.
+#[must_use]
+pub fn current_target() -> Option<&'static str> {
+  current_target_triple().map(TargetTriple::as_str)
 }
 
 /// Looks up the pinned artifact for `(tool, target)`.
@@ -421,18 +642,37 @@ pub fn lookup_artifact(tool: ManagedTool, target: &str) -> Option<&'static Artif
   MANIFEST.iter().find(|spec| spec.tool == tool && spec.target == target)
 }
 
-/// Looks up the pinned artifact for `tool` on the current host target and validates its URL.
+/// Looks up and validates the pinned artifact for `(tool, target)`.
 ///
 /// # Errors
-/// Returns [`RegistryError::UnsupportedTarget`] on unsupported hosts or [`RegistryError::InvalidUrl`] on bad manifest URLs.
-pub fn lookup_current_artifact(tool: ManagedTool) -> Result<&'static ArtifactSpec, RegistryError> {
-  let target = current_target().ok_or(RegistryError::UnsupportedTarget)?;
-  let spec = lookup_artifact(tool, target).ok_or(RegistryError::UnsupportedTarget)?;
+/// Returns [`RegistryError::UnsupportedTargetLibc`] when `target` is a musl triple with no verified pin yet,
+/// [`RegistryError::UnsupportedTarget`] on other unsupported targets, or [`RegistryError::InvalidUrl`] on bad manifest URLs.
+pub fn lookup_artifact_for_target(
+  tool: ManagedTool,
+  target: TargetTriple,
+) -> Result<&'static ArtifactSpec, RegistryError> {
+  let triple = target.as_str();
+  let Some(spec) = lookup_artifact(tool, triple) else {
+    if target.is_musl() {
+      return Err(RegistryError::UnsupportedTargetLibc { tool, target: triple });
+    }
+    return Err(RegistryError::UnsupportedTarget);
+  };
   validate_pinned_url(spec.url)?;
   if !is_sha256_hex(spec.sha256) {
     return Err(RegistryError::Store("manifest entry has invalid sha256".into()));
   }
   Ok(spec)
+}
+
+/// Looks up the pinned artifact for `tool` on the current host target and validates its URL.
+///
+/// # Errors
+/// Returns [`RegistryError::UnsupportedTargetLibc`] on musl hosts without verified pins,
+/// [`RegistryError::UnsupportedTarget`] on unsupported hosts, or [`RegistryError::InvalidUrl`] on bad manifest URLs.
+pub fn lookup_current_artifact(tool: ManagedTool) -> Result<&'static ArtifactSpec, RegistryError> {
+  let target = current_target_triple().ok_or(RegistryError::UnsupportedTarget)?;
+  lookup_artifact_for_target(tool, target)
 }
 
 /// Validates that `url` is a clean `https://github.com/...` artifact URL with no smuggling or traversal.
@@ -536,5 +776,89 @@ mod tests {
     }
     assert!(validate_pinned_url("https://GitHub.com/astral-sh/ruff/releases/download/0.17.7/ruff-x86_64-unknown-linux-gnu.tar.gz").is_ok());
     assert!(validate_pinned_url("https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64").is_ok());
+  }
+
+  fn build_elf64_with_interp(is_le: bool, interp: Option<&[u8]>) -> Vec<u8> {
+    let put_u16 = |buf: &mut [u8], off: usize, v: u16| {
+      let bytes = if is_le { v.to_le_bytes() } else { v.to_be_bytes() };
+      buf[off..off + 2].copy_from_slice(&bytes);
+    };
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+      let bytes = if is_le { v.to_le_bytes() } else { v.to_be_bytes() };
+      buf[off..off + 4].copy_from_slice(&bytes);
+    };
+    let put_u64 = |buf: &mut [u8], off: usize, v: u64| {
+      let bytes = if is_le { v.to_le_bytes() } else { v.to_be_bytes() };
+      buf[off..off + 8].copy_from_slice(&bytes);
+    };
+    let mut img = vec![0u8; ELF64_HEADER_LEN + ELF64_PHDR_MIN_LEN + interp.map_or(0, <[u8]>::len)];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = if is_le { 1 } else { 2 };
+    put_u64(&mut img, 32, ELF64_HEADER_LEN as u64); // e_phoff
+    put_u16(&mut img, 54, u16::try_from(ELF64_PHDR_MIN_LEN).unwrap_or(56)); // e_phentsize
+    put_u16(&mut img, 56, 1); // e_phnum
+    let ph_off = ELF64_HEADER_LEN;
+    if let Some(interp_bytes) = interp {
+      put_u32(&mut img, ph_off, PT_INTERP);
+      put_u64(&mut img, ph_off + 8, (ELF64_HEADER_LEN + ELF64_PHDR_MIN_LEN) as u64);
+      put_u64(&mut img, ph_off + 32, interp_bytes.len() as u64);
+      img[ELF64_HEADER_LEN + ELF64_PHDR_MIN_LEN..].copy_from_slice(interp_bytes);
+    } else {
+      put_u32(&mut img, ph_off, 1); // PT_LOAD
+    }
+    img
+  }
+
+  #[test]
+  fn elf64_interp_parser_handles_le_be_static_and_malformed_inputs() {
+    let musl_le = build_elf64_with_interp(true, Some(b"/lib/ld-musl-x86_64.so.1\0"));
+    assert_eq!(parse_elf64_interp(&musl_le).as_deref(), Some("/lib/ld-musl-x86_64.so.1"));
+    assert_eq!(classify_libc_from_interp("/lib/ld-musl-x86_64.so.1"), Some(LinuxLibc::Musl));
+
+    let glibc_be = build_elf64_with_interp(false, Some(b"/lib64/ld-linux-x86-64.so.2\0"));
+    assert_eq!(parse_elf64_interp(&glibc_be).as_deref(), Some("/lib64/ld-linux-x86-64.so.2"));
+    assert_eq!(classify_libc_from_interp("/lib64/ld-linux-x86-64.so.2"), Some(LinuxLibc::Glibc));
+
+    let static_elf = build_elf64_with_interp(true, None);
+    assert_eq!(parse_elf64_interp(&static_elf), None);
+
+    // Truncated / bad magic / ELF32 / overflowing e_phoff / overflowing p_offset / oversized interp
+    assert_eq!(parse_elf64_interp(&[]), None);
+    assert_eq!(parse_elf64_interp(b"\x7fELF"), None);
+    let mut bad_magic = musl_le.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(parse_elf64_interp(&bad_magic), None);
+    let mut elf32 = musl_le.clone();
+    elf32[4] = 1;
+    assert_eq!(parse_elf64_interp(&elf32), None);
+    let mut bad_phdr_off = musl_le.clone();
+    bad_phdr_off[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(parse_elf64_interp(&bad_phdr_off), None);
+    let mut bad_interp_off = musl_le.clone();
+    bad_interp_off[ELF64_HEADER_LEN + 8..ELF64_HEADER_LEN + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(parse_elf64_interp(&bad_interp_off), None);
+    let mut huge_interp = build_elf64_with_interp(true, Some(&[b'a'; 257]));
+    huge_interp[ELF64_HEADER_LEN + 32..ELF64_HEADER_LEN + 40].copy_from_slice(&257u64.to_le_bytes());
+    assert_eq!(parse_elf64_interp(&huge_interp), None);
+    let no_nul = build_elf64_with_interp(true, Some(b"/lib/ld-musl-x86_64.so.1"));
+    assert_eq!(parse_elf64_interp(&no_nul), None);
+  }
+
+  #[test]
+  fn target_triple_parse_and_musl_lookup_fail_closed() {
+    for triple in TargetTriple::ALL {
+      assert_eq!(TargetTriple::parse(triple.as_str()), Some(triple));
+    }
+    assert_eq!(TargetTriple::parse("x86_64-unknown-evil"), None);
+    assert!(matches!(
+      lookup_artifact_for_target(ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl),
+      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Ruff, target: "x86_64-unknown-linux-musl" })
+    ));
+    assert!(matches!(
+      lookup_artifact_for_target(ManagedTool::Tvek, TargetTriple::Aarch64UnknownLinuxMusl),
+      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Tvek, target: "aarch64-unknown-linux-musl" })
+    ));
+    assert!(lookup_artifact_for_target(ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxGnu).is_ok());
   }
 }

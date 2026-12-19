@@ -1,15 +1,16 @@
 use crate::check::{
   CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, ServerState, ServerStatus, Target,
-  collect_server_status, collect_targets, collect_targets_lenient_ext, norm_diag,
-  probe_workspace_languages, read_utf8, record_server_status, run_group, skipped_bin_names,
+  collect_server_status, collect_targets_lenient_ext_with_protected,
+  collect_targets_with_protected, norm_diag, probe_workspace_languages, read_utf8,
+  record_server_status, run_group, skipped_bin_names,
 };
 use crate::diagnostics::{
   classify_diagnostic_delta, classify_diagnostic_delta_multi, merge_and_dedup_diagnostics,
 };
 use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
-  file_uri_to_path_with_roots, path_starts_with_in_root, path_to_file_uri, prep_candidate,
-  validate_raw_path_with_roots,
+  file_uri_to_path_with_roots, path_starts_with_in_root, path_to_file_uri,
+  prep_candidate_with_protected, validate_raw_path_with_roots,
 };
 use crate::routing::{RouteSpec, resolve_subroot_cached, route_path};
 use crate::scanner::{DEFAULT_SCAN_INTERVAL, WorkspaceScanner};
@@ -322,6 +323,8 @@ pub(crate) struct SessionShared {
   pub trust: Mutex<Arc<TrustPolicy>>,
   /// `~/.kvor` (or an injected test dir) the store is reloaded from on `set_workspace`; `None` = static policy.
   pub trust_store_dir: Mutex<Option<PathBuf>>,
+  /// Active `kvor` state dirs (`KVOR_HOME`, XDG, `KVOR_STATS_DIR`, injected dirs) blocked from MCP access.
+  pub protected_state_dirs: Mutex<Vec<PathBuf>>,
   pub read_only: AtomicBool,
 }
 
@@ -608,6 +611,22 @@ impl SessionShared {
     self.install_trust_policy(reloaded);
   }
 
+  pub(crate) fn extend_protected_state_dir(&self, dir: &Path) {
+    let mut dirs = lk(&self.protected_state_dirs);
+    for entry in crate::state::protected_state_dirs(Some(dir), None) {
+      if !dirs.contains(&entry) {
+        dirs.push(entry);
+      }
+    }
+  }
+
+  pub(crate) fn check_not_protected(&self, path: &Path) -> Result<(), KvorError> {
+    if crate::state::is_inside_protected_state_dir(path, &lk(&self.protected_state_dirs)) {
+      return Err(KvorError::Path(PathError::DeniedSecretPath(path.to_path_buf())));
+    }
+    Ok(())
+  }
+
   /// `pending` lists keys of not-yet-started groups in the same call; they are evicted only as a last resort.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn acquire_lsp_with_pending(&self, ws: &Path, subroot: &Path, tool: ToolId, ext: &str, active_keys: &[RouteKey], pending: &[RouteKey], skip_replay: Option<&str>) -> Result<Arc<LspServerHandle>, KvorError> {
@@ -700,13 +719,22 @@ impl WorkspaceSession {
   fn build_inner(allowed: AllowedRoots, initial_ws: &Path, spawner: Option<Arc<CustomSpawner>>, overlay_cap: usize) -> Result<Self, KvorError> {
     let ws = allowed.validate_workspace_dir(initial_ws)?;
     let trust_store_dir = default_kvor_dir();
+    let stats_store = StatsStore::from_env().ok();
+    let protected = crate::state::protected_state_dirs(
+      trust_store_dir.as_deref(),
+      stats_store.as_ref().map(StatsStore::dir),
+    );
+    if crate::state::is_inside_protected_state_dir(&ws, &protected) {
+      return Err(KvorError::Path(PathError::DeniedSecretPath(ws)));
+    }
     let trust = TrustPolicy::load(trust_store_dir.as_deref(), None);
     let inner = Arc::new(SessionShared {
       allowed, active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()),
       spawner, leases: Mutex::new(HashMap::new()), overlay: Mutex::new(OverlayInner::default()), overlay_cap,
       max_lsp_procs: AtomicUsize::new(DEFAULT_MAX_LSP_PROCS), idle_ttl_override: Mutex::new(None),
-      telemetry: TelemetryRecorder::new(StatsStore::from_env().ok()),
+      telemetry: TelemetryRecorder::new(stats_store),
       trust: Mutex::new(Arc::new(trust)), trust_store_dir: Mutex::new(trust_store_dir),
+      protected_state_dirs: Mutex::new(protected),
       read_only: AtomicBool::new(false),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
@@ -716,6 +744,7 @@ impl WorkspaceSession {
   #[must_use]
   pub fn with_stats_store(mut self, store: StatsStore) -> Self {
     self.scanner.shutdown();
+    self.inner.extend_protected_state_dir(store.dir());
     if let Some(sh) = Arc::get_mut(&mut self.inner) { sh.telemetry = TelemetryRecorder::new(Some(store)); }
     self.scanner = WorkspaceScanner::spawn(&self.inner, DEFAULT_SCAN_INTERVAL);
     self
@@ -738,6 +767,7 @@ impl WorkspaceSession {
   /// Loads (and on every `set_workspace` reloads) the trust store from `kvor_dir`, keeping any CLI root.
   #[must_use]
   pub fn with_trust_store_dir(self, kvor_dir: PathBuf) -> Self {
+    self.inner.extend_protected_state_dir(&kvor_dir);
     *lk(&self.inner.trust_store_dir) = Some(kvor_dir);
     self.inner.reload_trust();
     self
@@ -751,6 +781,16 @@ impl WorkspaceSession {
     self
   }
 
+  /// Appends per-process `--trust-root` entries (deduplicated, capped at `MAX_CLI_TRUST_ROOTS`, never persisted).
+  #[must_use]
+  pub fn with_cli_trust_roots(self, roots: impl IntoIterator<Item = TrustRoot>) -> Self {
+    let current = self.inner.trust_policy();
+    let next = TrustPolicy::new(current.store_roots().to_vec(), None)
+      .with_cli_trust_roots(current.cli_roots().iter().cloned().chain(roots));
+    self.inner.install_trust_policy(next);
+    self
+  }
+
   #[must_use] pub fn trust_policy(&self) -> Arc<TrustPolicy> { self.inner.trust_policy() }
   pub fn scan_once(&self) { self.scanner.scan_once(&self.inner); }
   #[must_use] pub fn max_lsp_procs(&self) -> usize { self.inner.max_lsp_procs.load(Ordering::Relaxed) }
@@ -760,7 +800,15 @@ impl WorkspaceSession {
   #[must_use] pub fn active_workspace_id(&self) -> WorkspaceId { WorkspaceId::from_canonical_dir(&self.active_workspace()) }
   #[must_use] pub fn unleased_overlay_bytes(&self) -> usize { lk(&self.inner.overlay).unleased_bytes }
   #[must_use] pub fn telemetry(&self) -> &TelemetryRecorder { &self.inner.telemetry }
-  pub(crate) fn res_file(&self, ws: &Path, c: &Path) -> Result<ValidatedWorkspacePath, KvorError> { Ok(ValidatedWorkspacePath::resolve_under_canonical_workspace(&self.inner.allowed, ws, c)?) }
+  pub(crate) fn res_file(&self, ws: &Path, c: &Path) -> Result<ValidatedWorkspacePath, KvorError> {
+    let protected = lk(&self.inner.protected_state_dirs).clone();
+    Ok(ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, c, &protected)?)
+  }
+
+  fn res_allow_missing(&self, ws: &Path, c: &Path) -> Result<(ValidatedWorkspacePath, bool), KvorError> {
+    let protected = lk(&self.inner.protected_state_dirs).clone();
+    Ok(ValidatedWorkspacePath::resolve_allow_missing_with_protected(&self.inner.allowed, ws, c, &protected)?)
+  }
 
   pub(crate) fn active_routes_for_tools(&self, ws: &Path, canon_file: &Path, tools: &[ToolId], ext: &str) -> Result<RouteSelection, KvorError> {
     let (mut tool_cache, mut subroot_cache) = (HashMap::new(), HashMap::new());
@@ -811,7 +859,9 @@ impl WorkspaceSession {
     if let Some(raw_ws) = explicit_ws {
       validate_raw_path_with_roots(raw_ws, Some(&self.inner.allowed))?;
       let candidate = if raw_ws.is_absolute() { raw_ws.to_path_buf() } else { active.join(raw_ws) };
+      self.inner.check_not_protected(&candidate)?;
       let ws = self.inner.allowed.validate_workspace_dir(&candidate)?;
+      self.inner.check_not_protected(&ws)?;
       for &raw_target in targets {
         validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
         if !raw_target.is_absolute() {
@@ -899,6 +949,8 @@ impl WorkspaceSession {
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
     let next = self.inner.allowed.validate_workspace_dir(&target)?;
+    self.inner.check_not_protected(&target)?;
+    self.inner.check_not_protected(&next)?;
     trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.inner.active_ws), next.clone());
     if prev != next {
@@ -916,7 +968,8 @@ impl WorkspaceSession {
       drop(old);
     }
     self.inner.reload_trust();
-    let (langs, tools) = probe_workspace_languages(&self.inner.allowed, &next);
+    let protected = lk(&self.inner.protected_state_dirs).clone();
+    let (langs, tools) = probe_workspace_languages(&self.inner.allowed, &next, &protected);
     let avail = ToolId::ALL.into_iter().filter(|&t| (tools.is_empty() || tools.contains(&t)) && resolve_tool(t).is_some()).map(|t| t.bin_name().to_owned()).collect();
     Ok(WorkspaceSummary { workspace: next, detected_languages: langs.into_iter().collect(), available_tools: avail })
   }
@@ -951,11 +1004,12 @@ impl WorkspaceSession {
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
 
+    let protected = lk(&self.inner.protected_state_dirs).clone();
     if paths.is_none()
       && let Some(raw) = single_path.filter(|_| !root)
-      && !fs::symlink_metadata(prep_candidate(&self.inner.allowed, &ws, raw)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+      && !fs::symlink_metadata(prep_candidate_with_protected(&self.inner.allowed, &ws, raw, &protected)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
-      let vp = self.res_file(&ws, raw)?;
+      let vp = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, &ws, raw, &protected)?;
       let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
       let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
       for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
@@ -987,10 +1041,10 @@ impl WorkspaceSession {
     }
 
     let (targets, unsupported_skipped, use_dir_default_sev) = if let Some(ps) = paths {
-      collect_targets_lenient_ext(&self.inner.allowed, &ws, ps)?
+      collect_targets_lenient_ext_with_protected(&self.inner.allowed, &ws, ps, &protected)?
     } else {
       let raw_vec = single_path.filter(|_| !root).map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-      (collect_targets(&self.inner.allowed, &ws, &raw_vec)?, 0usize, true)
+      (collect_targets_with_protected(&self.inner.allowed, &ws, &raw_vec, &protected)?, 0usize, true)
     };
     let (mut by_group, mut tset, mut lset) = (BTreeMap::<RouteKey, Vec<(Target, Vec<RouteKey>)>>::new(), BTreeSet::new(), BTreeSet::new());
     let (mut tool_cache, mut subroot_cache, trust) = (HashMap::new(), HashMap::new(), self.inner.trust_policy());
@@ -1380,7 +1434,7 @@ impl WorkspaceSession {
     trace_ws(&ws);
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
-    let (vp, exists) = ValidatedWorkspacePath::resolve_allow_missing(&self.inner.allowed, &ws, file)?;
+    let (vp, exists) = self.res_allow_missing(&ws, file)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
     let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
     for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
@@ -1802,7 +1856,7 @@ impl WorkspaceSession {
     let mut out = Vec::with_capacity(changes.len());
 
     for req in changes {
-      let (vp, exists) = ValidatedWorkspacePath::resolve_allow_missing(&self.inner.allowed, &ws, &req.file)?;
+      let (vp, exists) = self.res_allow_missing(&ws, &req.file)?;
       let lock_key = lease_key(vp.file_uri());
       if !seen_uris.insert(lock_key.clone()) {
         return Err(KvorError::EditConflict(format!("duplicate path in `changes`: `{}`", vp.rel_slash())));
@@ -2337,6 +2391,7 @@ impl WorkspaceSession {
       target_map.insert(norm, (vp, buf));
     }
     if let Some(ws_items) = h.workspace_diagnostics()? {
+      let protected = lk(&self.inner.protected_state_dirs).clone();
       for (raw_uri, raw_diags) in ws_items {
         let norm = norm_uri(&raw_uri);
         if let Some(&(tvp, tbuf)) = target_map.get(&norm) {
@@ -2346,7 +2401,7 @@ impl WorkspaceSession {
         covered.insert(norm);
         if raw_diags.is_empty() { continue; }
         let Ok(cp) = file_uri_to_path_with_roots(&raw_uri, Some(&self.inner.allowed)) else { continue };
-        let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace(&self.inner.allowed, ws, &cp) else { continue };
+        let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, &cp, &protected) else { continue };
         covered.insert(norm_uri(ovp.file_uri()));
         if let Some(obuf) = self.load_extra_buffer(&ovp, extra_buffers) { out.extend(map_diags_raw(&ovp, tool, &obuf, enc, raw_diags)); }
       }
@@ -2370,9 +2425,10 @@ impl WorkspaceSession {
     };
     if !warm.is_empty() {
       let _pg = OverlayPinGuard { sess: self, uris: warm.iter().map(|(u, ..)| u.clone()).collect() };
+      let protected = lk(&self.inner.protected_state_dirs).clone();
       let mut valid = Vec::with_capacity(warm.len());
       for (uri, cp, lang, ver, buf) in &warm {
-        if let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace(&self.inner.allowed, ws, cp) {
+        if let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, cp, &protected) {
           valid.push((ovp, uri.as_str(), *lang, *ver, buf));
         }
       }
@@ -2559,10 +2615,48 @@ pub fn apply_hunk_edits(src: &str, edits: &[HunkEdit]) -> Result<String, KvorErr
   Ok(cur)
 }
 
-pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), KvorError> {
-  let parent = target.parent().ok_or_else(|| KvorError::Io(target.to_path_buf(), io::Error::other("no parent")))?;
-  if !parent.exists() { fs::create_dir_all(parent).map_err(|e| KvorError::Io(parent.to_path_buf(), e))?; }
-  let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+fn stage_atomic_tmp_file(
+  target: &Path,
+  label: &str,
+  expect_exists: Option<bool>,
+) -> Result<(PathBuf, fs::File, Option<fs::Permissions>), KvorError> {
+  let parent = target
+    .parent()
+    .ok_or_else(|| KvorError::Io(target.to_path_buf(), io::Error::other("no parent")))?;
+  match fs::symlink_metadata(parent) {
+    Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+    Ok(_) => return Err(KvorError::EditConflict(format!("unsafe parent path for `{label}`"))),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      fs::create_dir_all(parent).map_err(|ce| KvorError::Io(parent.to_path_buf(), ce))?;
+    }
+    Err(e) => return Err(KvorError::Io(parent.to_path_buf(), e)),
+  }
+  let orig_perms = match fs::symlink_metadata(target) {
+    Ok(m) => {
+      if m.file_type().is_symlink() || !m.is_file() {
+        return Err(KvorError::EditConflict(format!("unsafe target path for `{label}`")));
+      }
+      if expect_exists == Some(false) {
+        return Err(KvorError::EditConflict(format!("new file `{label}` appeared on disk")));
+      }
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(m.permissions().mode() & 0o777))
+      }
+      #[cfg(not(unix))]
+      {
+        Some(m.permissions())
+      }
+    }
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      if expect_exists == Some(true) {
+        return Err(KvorError::EditConflict(format!("target disappeared before write: `{label}`")));
+      }
+      None
+    }
+    Err(e) => return Err(KvorError::Io(target.to_path_buf(), e)),
+  };
   let tmp = parent.join(format!(".kvor-tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
   let mut opts = OpenOptions::new();
   opts.write(true).create_new(true);
@@ -2571,16 +2665,60 @@ pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), KvorE
     use std::os::unix::fs::OpenOptionsExt;
     opts.mode(0o600);
   }
-  let wr = opts.open(&tmp).and_then(|mut f| {
-    f.write_all(bytes)?;
-    if let Some(p) = existing_perms { let _ = f.set_permissions(p); }
-    f.sync_all()
-  });
-  if let Err(e) = wr {
-    let _ = fs::remove_file(&tmp); return Err(KvorError::Io(target.to_path_buf(), e));
+  let file = opts.open(&tmp).map_err(|e| KvorError::Io(target.to_path_buf(), e))?;
+  Ok((tmp, file, orig_perms))
+}
+
+fn finish_staged_tmp_file(file: &mut fs::File, bytes: &[u8], orig_perms: Option<fs::Permissions>) -> io::Result<()> {
+  file.write_all(bytes)?;
+  if let Some(perms) = orig_perms
+    && let Err(pe) = file.set_permissions(perms)
+    && pe.kind() != io::ErrorKind::Unsupported
+  {
+    return Err(pe);
+  }
+  file.sync_all()
+}
+
+fn verify_atomic_target_before_rename(target: &Path, label: &str) -> Result<(), KvorError> {
+  let parent = target
+    .parent()
+    .ok_or_else(|| KvorError::Io(target.to_path_buf(), io::Error::other("no parent")))?;
+  match fs::symlink_metadata(parent) {
+    Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+    Ok(_) => return Err(KvorError::EditConflict(format!("unsafe parent path for `{label}`"))),
+    Err(e) => return Err(KvorError::EditConflict(format!("parent changed before rename for `{label}`: {}", e.kind()))),
+  }
+  match fs::symlink_metadata(target) {
+    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+    Ok(m) if !m.file_type().is_symlink() && m.is_file() => Ok(()),
+    Ok(_) => Err(KvorError::EditConflict(format!("target changed to non-regular/symlink: `{label}`"))),
+    Err(e) => Err(KvorError::EditConflict(format!("target changed before rename for `{label}`: {}", e.kind()))),
+  }
+}
+
+pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), KvorError> {
+  let label = target.file_name().and_then(|n| n.to_str()).unwrap_or("target");
+  let (tmp, mut file, orig_perms) = stage_atomic_tmp_file(target, label, None)?;
+  if let Err(e) = finish_staged_tmp_file(&mut file, bytes, orig_perms) {
+    let _ = fs::remove_file(&tmp);
+    return Err(KvorError::Io(target.to_path_buf(), e));
+  }
+  drop(file);
+  if let Err(e) = verify_atomic_target_before_rename(target, label) {
+    let _ = fs::remove_file(&tmp);
+    return Err(e);
   }
   let mut err = None;
-  for a in 0..5 { match fs::rename(&tmp, target) { Ok(()) => return Ok(()), Err(e) => { err = Some(e); if a < 4 { thread::sleep(Duration::from_millis(15)); } } } }
+  for a in 0..5 {
+    match fs::rename(&tmp, target) {
+      Ok(()) => return Ok(()),
+      Err(e) => {
+        err = Some(e);
+        if a < 4 { thread::sleep(Duration::from_millis(15)); }
+      }
+    }
+  }
   let _ = fs::remove_file(&tmp);
   Err(KvorError::Io(target.to_path_buf(), err.unwrap_or_else(|| io::Error::other("rename failed"))))
 }
@@ -2609,36 +2747,10 @@ fn stage_multi_tmp_files(items: &[MultiMaterializedItem]) -> Result<StagedTmpGua
   let mut staged = StagedTmpGuard { tmps: Vec::with_capacity(items.len()) };
   for it in items {
     let target = it.vp.canonical();
-    let parent = target
-      .parent()
-      .ok_or_else(|| KvorError::Io(target.to_path_buf(), io::Error::other("no parent")))?;
-    match fs::symlink_metadata(parent) {
-      Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
-      Ok(_) => return Err(KvorError::EditConflict(format!("unsafe parent path for `{}`", it.vp.rel_slash()))),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {
-        fs::create_dir_all(parent).map_err(|ce| KvorError::Io(parent.to_path_buf(), ce))?;
-      }
-      Err(e) => return Err(KvorError::Io(parent.to_path_buf(), e)),
-    }
-    let existing_perms = if it.exists { fs::metadata(target).ok().map(|m| m.permissions()) } else { None };
-    let tmp = parent.join(format!(".kvor-tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt;
-      opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp).map_err(|e| KvorError::Io(target.to_path_buf(), e))?;
+    let bytes = it.spec_buf.as_str().as_bytes();
+    let (tmp, mut file, orig_perms) = stage_atomic_tmp_file(target, it.vp.rel_slash(), Some(it.exists))?;
     staged.tmps.push(Some(tmp));
-    let wr = (|| {
-      file.write_all(it.spec_buf.as_str().as_bytes())?;
-      if let Some(p) = existing_perms {
-        let _ = file.set_permissions(p);
-      }
-      file.sync_all()
-    })();
-    if let Err(e) = wr {
+    if let Err(e) = finish_staged_tmp_file(&mut file, bytes, orig_perms) {
       return Err(KvorError::Io(target.to_path_buf(), e));
     }
   }
@@ -2648,6 +2760,14 @@ fn stage_multi_tmp_files(items: &[MultiMaterializedItem]) -> Result<StagedTmpGua
 fn verify_multi_stamps(items: &[MultiMaterializedItem]) -> Result<(), KvorError> {
   for it in items {
     let target = it.vp.canonical();
+    let parent = target
+      .parent()
+      .ok_or_else(|| KvorError::Io(target.to_path_buf(), io::Error::other("no parent")))?;
+    match fs::symlink_metadata(parent) {
+      Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+      Ok(_) => return Err(KvorError::EditConflict(format!("unsafe parent path for `{}`", it.vp.rel_slash()))),
+      Err(e) => return Err(KvorError::EditConflict(format!("parent changed during validation (`{}`): {}", it.vp.rel_slash(), e.kind()))),
+    }
     if it.exists {
       match fs::symlink_metadata(target) {
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
@@ -3821,6 +3941,128 @@ mod tests {
     assert!(!did_spawn.load(Ordering::Relaxed));
     sess.shutdown();
     let _ = fs::remove_dir(&link_ws2);
+    Ok(())
+  }
+
+  #[test]
+  fn atomic_write_file_hardens_symlinks_and_unix_modes() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new("atomic-hard")?;
+    let target = tmp.0.join("script.sh");
+    atomic_write_file(&target, b"echo 1\n")?;
+    assert_eq!(fs::read(&target)?, b"echo 1\n");
+
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      // New file stays 0o600
+      assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
+
+      // Existing 0o755 executable bit is preserved
+      fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+      atomic_write_file(&target, b"echo 2\n")?;
+      assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o755);
+
+      // SUID/SGID/sticky bits (0o4755 / 0o2755) are masked off to 0o755
+      fs::set_permissions(&target, fs::Permissions::from_mode(0o4755))?;
+      let mode_before = fs::metadata(&target)?.permissions().mode() & 0o7777;
+      atomic_write_file(&target, b"echo 3\n")?;
+      let mode_after = fs::metadata(&target)?.permissions().mode() & 0o7777;
+      assert_eq!(mode_after, 0o755, "special bits must be stripped (before={mode_before:o}, after={mode_after:o})");
+
+      fs::set_permissions(&target, fs::Permissions::from_mode(0o2755))?;
+      atomic_write_file(&target, b"echo 4\n")?;
+      assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o755);
+
+      // Symlink target is rejected without modifying link destination
+      let secret = tmp.0.join("secret.txt");
+      fs::write(&secret, b"KEEP")?;
+      let sym_target = tmp.0.join("sym_target");
+      std::os::unix::fs::symlink(&secret, &sym_target)?;
+      assert!(matches!(atomic_write_file(&sym_target, b"OVERWRITE"), Err(KvorError::EditConflict(_))));
+      assert_eq!(fs::read(&secret)?, b"KEEP");
+
+      // Symlink parent is rejected without writing inside destination dir
+      let outside_dir = tmp.0.join("outside_dir");
+      fs::create_dir_all(&outside_dir)?;
+      let sym_parent = tmp.0.join("sym_parent");
+      std::os::unix::fs::symlink(&outside_dir, &sym_parent)?;
+      assert!(matches!(atomic_write_file(&sym_parent.join("new.txt"), b"NOPE"), Err(KvorError::EditConflict(_))));
+      assert!(!outside_dir.join("new.txt").exists());
+    }
+
+    // Cross-platform: directory at target is rejected
+    let dir_target = tmp.0.join("is_dir");
+    fs::create_dir_all(&dir_target)?;
+    assert!(matches!(atomic_write_file(&dir_target, b"x"), Err(KvorError::EditConflict(_))));
+
+    #[cfg(windows)]
+    {
+      let outside_dir = tmp.0.join("outside_dir");
+      fs::create_dir_all(&outside_dir)?;
+      let junc_parent = tmp.0.join("junc_parent");
+      let linked = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc_parent)
+        .arg(&outside_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+      if linked {
+        assert!(matches!(atomic_write_file(&junc_parent.join("new.txt"), b"NOPE"), Err(KvorError::EditConflict(_))));
+        assert!(!outside_dir.join("new.txt").exists());
+        let _ = fs::remove_dir(&junc_parent);
+      }
+    }
+
+    Ok(())
+  }
+
+  #[test]
+  fn relocated_kvor_state_dir_is_blocked_from_mcp_ops() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new("reloc-state")?;
+    let ws = tmp.0.join("ws");
+    let state_dir = ws.join("state");
+    fs::create_dir_all(&state_dir)?;
+    fs::write(ws.join("ok.json"), "{\"ok\": true}\n")?;
+    fs::write(state_dir.join("other.json"), "{\"secret\": true}\n")?;
+    fs::write(state_dir.join("trusted-workspaces.json"), "{\"version\":1,\"roots\":[]}\n")?;
+    let sibling = ws.join("state2");
+    fs::create_dir_all(&sibling)?;
+    fs::write(sibling.join("ok.json"), "{\"ok\": true}\n")?;
+
+    let allowed = AllowedRoots::new([&ws])?;
+    let sess = WorkspaceSession::new(allowed, &ws)?.with_trust_store_dir(state_dir.clone());
+
+    assert!(matches!(
+      sess.validate_edit(Path::new("state/trusted-workspaces.json"), None, Some("{}\n"), true, false),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.validate_edit(Path::new("state/other.json"), None, Some("{}\n"), true, false),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.validate_edit(Path::new("state/new.json"), None, Some("{}\n"), true, false),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.get_diagnostics(Some(Path::new("state/other.json"))),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.get_diagnostics(Some(Path::new("state"))),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.set_workspace(&state_dir),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    assert!(matches!(
+      sess.resolve_call_workspace(Some(&state_dir), &[]),
+      Err(KvorError::Path(PathError::DeniedSecretPath(_)))
+    ));
+    // Component-wise match: sibling prefix `state2/ok.json` is NOT blocked.
+    assert!(sess.res_file(&sess.active_workspace(), Path::new("state2/ok.json")).is_ok());
+    sess.shutdown();
     Ok(())
   }
 }

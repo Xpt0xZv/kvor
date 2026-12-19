@@ -310,6 +310,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
     state.active_ws = Some(ws.clone()); state.initialized_baseline = false; state.tracked.clear();
   }
 
+  let protected = lock_unpoison(&shared.protected_state_dirs).clone();
   let (mut stats_used, mut statted_paths, mut watched) = (0usize, HashSet::new(), HashMap::<(ToolId, PathBuf), Vec<(String, u8)>>::new());
 
   for (uri, canon_path, doc_ws, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
@@ -329,7 +330,8 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
       }
       continue;
     }
-    if ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &doc_ws, &canon_path).is_ok()
+    if !crate::state::is_inside_protected_state_dir(&canon_path, &protected)
+      && ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&shared.allowed, &doc_ws, &canon_path, &protected).is_ok()
       && let Ok(raw) = read_utf8(&canon_path)
     {
       let new_buf = TextBuffer::from_string(raw);
@@ -373,7 +375,9 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           if ft.is_dir() {
             if is_pruned_dir_name(&name.to_string_lossy()) { continue; }
             let sub = strip_windows_verbatim_prefix(&entry.path());
-            if sub.starts_with(&ws) && !ignore_stack.is_ignored(&sub, true) { walk_stack.push(ScanWalkStep::Enter { dir: sub, depth: depth + 1 }); }
+            if sub.starts_with(&ws) && !ignore_stack.is_ignored(&sub, true) && !crate::state::is_inside_protected_state_dir(&sub, &protected) {
+              walk_stack.push(ScanWalkStep::Enter { dir: sub, depth: depth + 1 });
+            }
             continue;
           }
           if !ft.is_file() { continue; }
@@ -381,7 +385,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           let Some((spec, _)) = route_path(name_path) else { continue };
           if is_secret_or_vcs_path(name_path) { continue; }
           let clean_path = strip_windows_verbatim_prefix(&entry.path());
-          if statted_paths.contains(&clean_path) || is_secret_or_vcs_path(&clean_path) || ignore_stack.is_ignored(&clean_path, false) { continue; }
+          if statted_paths.contains(&clean_path) || is_secret_or_vcs_path(&clean_path) || ignore_stack.is_ignored(&clean_path, false) || crate::state::is_inside_protected_state_dir(&clean_path, &protected) { continue; }
           stats_used += 1;
           let Ok(meta) = entry.metadata() else { continue };
           if !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
@@ -389,7 +393,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           statted_paths.insert(clean_path.clone());
           let prev = state.tracked.get(&clean_path).copied();
           if prev == Some(stamp) { continue; }
-          let Ok(vp) = ValidatedWorkspacePath::resolve_under_canonical_workspace(&shared.allowed, &ws, &clean_path) else { continue };
+          let Ok(vp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&shared.allowed, &ws, &clean_path, &protected) else { continue };
           let canon = vp.canonical().to_path_buf();
           statted_paths.insert(canon.clone());
           if prev.is_some() {

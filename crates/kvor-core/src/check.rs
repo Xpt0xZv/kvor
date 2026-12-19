@@ -204,7 +204,8 @@ pub fn run_check_with_limit(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_proc
 pub fn run_check_with_trust(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_procs: usize, trust: &TrustPolicy) -> Result<CheckReport, KvorError> {
   let allowed = AllowedRoots::new([ws_dir])?;
   let ws = allowed.validate_workspace_dir(ws_dir)?;
-  let targets = collect_targets(&allowed, &ws, raw_targets)?;
+  let protected = crate::state::protected_state_dirs(None, None);
+  let targets = collect_targets_with_protected(&allowed, &ws, raw_targets, &protected)?;
   let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
   let empty_report = |skipped_files: usize, skipped: &BTreeSet<ToolId>, status: Vec<ServerStatus>| CheckReport {
     workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0,
@@ -356,15 +357,15 @@ pub(crate) fn read_utf8(p: &Path) -> Result<String, KvorError> {
   String::from_utf8(b).map_err(|_| KvorError::BinaryOrInvalidUtf8(p.to_path_buf()))
 }
 
-pub(crate) fn collect_targets(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf]) -> Result<Vec<Target>, KvorError> {
-  collect_targets_impl(allowed, ws, raw_targets, false).map(|(targets, _, _)| targets)
+pub(crate) fn collect_targets_with_protected(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], protected: &[PathBuf]) -> Result<Vec<Target>, KvorError> {
+  collect_targets_impl(allowed, ws, raw_targets, false, protected).map(|(targets, _, _)| targets)
 }
 
-pub(crate) fn collect_targets_lenient_ext(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf]) -> Result<(Vec<Target>, usize, bool), KvorError> {
-  collect_targets_impl(allowed, ws, raw_targets, true)
+pub(crate) fn collect_targets_lenient_ext_with_protected(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], protected: &[PathBuf]) -> Result<(Vec<Target>, usize, bool), KvorError> {
+  collect_targets_impl(allowed, ws, raw_targets, true, protected)
 }
 
-fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], skip_unsupported: bool) -> Result<(Vec<Target>, usize, bool), KvorError> {
+fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], skip_unsupported: bool, protected: &[PathBuf]) -> Result<(Vec<Target>, usize, bool), KvorError> {
   let inputs = if raw_targets.is_empty() { vec![ws.to_path_buf()] } else { raw_targets.to_vec() };
   let (mut seen, mut out, mut visited, mut unsupported_skipped, mut has_dir) = (HashSet::new(), Vec::new(), 0usize, 0usize, false);
   for raw in &inputs {
@@ -372,14 +373,19 @@ fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBu
     if !raw.is_absolute() { check_rel_escape(raw)?; }
     let joined = if raw.is_absolute() { raw.clone() } else { ws.join(raw) };
     validate_raw_path_with_roots(&joined, Some(allowed))?;
-    if is_secret_or_vcs_path(&joined) { return Err(PathError::DeniedSecretPath(joined).into()); }
+    if is_secret_or_vcs_path(&joined) || crate::state::is_inside_protected_state_dir(&joined, protected) {
+      return Err(PathError::DeniedSecretPath(joined).into());
+    }
     if fs::symlink_metadata(&joined).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
       let dc = allowed.validate_workspace_dir(&joined)?;
       if !dc.starts_with(ws) { return Err(KvorError::Path(PathError::OutsideWorkspace(dc))); }
+      if crate::state::is_inside_protected_state_dir(&dc, protected) {
+        return Err(PathError::DeniedSecretPath(dc).into());
+      }
       has_dir = true;
-      walk_dir(allowed, ws, &dc, &mut visited, &mut seen, &mut out)?;
+      walk_dir(allowed, ws, &dc, protected, &mut visited, &mut seen, &mut out)?;
     } else {
-      let v = ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, raw)?;
+      let v = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(allowed, ws, raw, protected)?;
       if let Some((spec, ext)) = route_path(v.canonical()) {
         if seen.insert(v.canonical().to_path_buf()) { out.push(Target { path: v, spec, ext }); }
       } else if skip_unsupported {
@@ -395,11 +401,13 @@ fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBu
 
 enum WalkStep { Enter { dir: PathBuf, depth: usize }, Leave { checkpoint: usize } }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_routed<S>(
   allowed: &AllowedRoots,
   ws: &Path,
   start: &Path,
   strict_io: bool,
+  protected: &[PathBuf],
   state: &mut S,
   want_spec: impl Fn(&S, &RouteSpec) -> bool,
   mut on_file: impl FnMut(&mut S, ValidatedWorkspacePath, RouteSpec, String) -> Result<bool, KvorError>,
@@ -407,6 +415,7 @@ fn walk_routed<S>(
   let mut ignore_stack = IgnoreStack::for_ancestors(ws, start);
   let start_depth = start.strip_prefix(ws).map_or(0, |rel| rel.components().count());
   if start != ws && ignore_stack.is_ignored(start, true) { return Ok(()); }
+  if crate::state::is_inside_protected_state_dir(start, protected) { return Ok(()); }
   let (mut stack, mut visited) = (vec![WalkStep::Enter { dir: start.to_path_buf(), depth: start_depth }], 0usize);
   while let Some(step) = stack.pop() {
     match step {
@@ -434,7 +443,9 @@ fn walk_routed<S>(
           if ft.is_dir() {
             if is_pruned_dir_name(&nm.to_string_lossy()) { continue; }
             let sub = strip_windows_verbatim_prefix(&entry.path());
-            if sub.starts_with(ws) && !ignore_stack.is_ignored(&sub, true) { stack.push(WalkStep::Enter { dir: sub, depth: depth + 1 }); }
+            if sub.starts_with(ws) && !ignore_stack.is_ignored(&sub, true) && !crate::state::is_inside_protected_state_dir(&sub, protected) {
+              stack.push(WalkStep::Enter { dir: sub, depth: depth + 1 });
+            }
             continue;
           }
           if !ft.is_file() { continue; }
@@ -442,8 +453,8 @@ fn walk_routed<S>(
           let Some((spec, ext)) = route_path(nm_path) else { continue };
           if !want_spec(state, &spec) || is_secret_or_vcs_path(nm_path) { continue; }
           let path = strip_windows_verbatim_prefix(&entry.path());
-          if is_secret_or_vcs_path(&path) || ignore_stack.is_ignored(&path, false) { continue; }
-          let Ok(v) = ValidatedWorkspacePath::resolve_under_canonical_workspace(allowed, ws, &path) else { continue };
+          if is_secret_or_vcs_path(&path) || ignore_stack.is_ignored(&path, false) || crate::state::is_inside_protected_state_dir(&path, protected) { continue; }
+          let Ok(v) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(allowed, ws, &path, protected) else { continue };
           if !on_file(state, v, spec, ext)? { return Ok(()); }
         }
       }
@@ -452,9 +463,9 @@ fn walk_routed<S>(
   Ok(())
 }
 
-fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, _visited: &mut usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Target>) -> Result<(), KvorError> {
+fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, protected: &[PathBuf], _visited: &mut usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Target>) -> Result<(), KvorError> {
   let mut acc = (seen, out);
-  walk_routed(allowed, ws, start, true, &mut acc, |_, _| true, |(seen_set, targets), v, spec, ext| {
+  walk_routed(allowed, ws, start, true, protected, &mut acc, |_, _| true, |(seen_set, targets), v, spec, ext| {
     if seen_set.insert(v.canonical().to_path_buf()) {
       if targets.len() >= 10_000 { return Err(KvorError::WalkLimitExceeded(10_000)); }
       targets.push(Target { path: v, spec, ext });
@@ -463,13 +474,14 @@ fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, _visited: &mut usiz
   })
 }
 
-pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path) -> (BTreeSet<String>, BTreeSet<ToolId>) {
+pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path, protected: &[PathBuf]) -> (BTreeSet<String>, BTreeSet<ToolId>) {
   let mut acc = (BTreeSet::<String>::new(), BTreeSet::<ToolId>::new());
   let _ = walk_routed(
     allowed,
     ws,
     ws,
     false,
+    protected,
     &mut acc,
     |(langs, tools), spec| !langs.contains(spec.lang) || spec.tools.iter().any(|t| !tools.contains(t)),
     |(langs, tools), _, spec, _| {

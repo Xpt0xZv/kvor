@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `install`, `update`, `list`, `remove`, `stats`, `trust`).
 
-use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, TrustPolicy, TrustRoot, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
+use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, ToolHealth, TrustPolicy, TrustRoot, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
-use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_tool, list_tools, remove_tool, update_all, update_tool};
+use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, TargetTriple, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_all_for_target, install_tool, install_tool_for_target, list_tools, remove_tool, update_all, update_tool};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -14,9 +14,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace] [--read-only]\n    kvor install <tool | --all> [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all> [--target <triple>] [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
+const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TrustCmd { Grant(PathBuf), List, Remove(PathBuf) }
@@ -29,9 +30,9 @@ enum Cmd {
   Help,
   Version,
   Doctor(bool),
-  Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool),
-  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool, bool),
-  Install(InstallTarget, bool, bool),
+  Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool, Vec<PathBuf>),
+  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool, bool, Vec<PathBuf>),
+  Install(InstallTarget, Option<TargetTriple>, bool, bool),
   Update(Option<ManagedTool>, bool),
   List(bool),
   Remove(ManagedTool, bool),
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
       } else { print_doctor(&reps); }
       ExitCode::SUCCESS
     }
-    Cmd::Check(paths, ws_opt, max_procs, json, trust_workspace) => {
+    Cmd::Check(paths, ws_opt, max_procs, json, trust_workspace, trust_roots) => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or_else(|| cwd.clone());
       let targets: Vec<PathBuf> = paths.into_iter().map(|p| {
@@ -71,11 +72,11 @@ fn main() -> ExitCode {
         }
         p
       }).collect();
-      let cli_trust = match trust_workspace.then(|| TrustRoot::from_dir(&ws)).transpose() {
-        Ok(root) => root,
-        Err(e) => { eprintln!("error: --trust-workspace: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
+      let cli_trust = match resolve_cli_trust_roots(trust_workspace.then_some(ws.as_path()), &trust_roots, None) {
+        Ok(roots) => roots,
+        Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
       };
-      match run_check_with_trust(&ws, &targets, max_procs, &TrustPolicy::load_default(cli_trust)) {
+      match run_check_with_trust(&ws, &targets, max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust)) {
         Ok(rep) => {
           let hint = untrusted_hint(&rep.skipped_untrusted, Path::new(&rep.workspace));
           if json {
@@ -99,7 +100,7 @@ fn main() -> ExitCode {
         }
       }
     }
-    Cmd::Mcp(ws_opt, roots, max_procs, trust_workspace, read_only) => {
+    Cmd::Mcp(ws_opt, roots, max_procs, trust_workspace, read_only, trust_roots) => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or(cwd);
       let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
@@ -111,12 +112,12 @@ fn main() -> ExitCode {
         Ok(s) => s.with_max_lsp_procs(max_procs).with_read_only(read_only),
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
-      let session = if trust_workspace {
-        match TrustRoot::from_dir(&session.active_workspace()) {
-          Ok(root) => session.with_cli_trust(root),
-          Err(e) => { eprintln!("error: --trust-workspace: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
-        }
-      } else { session };
+      let active_ws = session.active_workspace();
+      let cli_roots = match resolve_cli_trust_roots(trust_workspace.then_some(active_ws.as_path()), &trust_roots, Some(session.allowed_roots())) {
+        Ok(r) => r,
+        Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
+      };
+      let session = if cli_roots.is_empty() { session } else { session.with_cli_trust_roots(cli_roots) };
       let session = Arc::new(session);
       let stdin = BufReader::with_capacity(64 * 1024, io::stdin().lock());
       if let Err(e) = run_stdio_server_with_config(stdin, io::stdout().lock(), session, McpConfig { read_only }) {
@@ -125,7 +126,7 @@ fn main() -> ExitCode {
       }
       ExitCode::SUCCESS
     }
-    Cmd::Install(target, force, json) => run_install(target, force, json),
+    Cmd::Install(target, target_triple, force, json) => run_install(target, target_triple, force, json),
     Cmd::Update(tool, json) => run_update(tool, json),
     Cmd::List(json) => run_list(json),
     Cmd::Remove(tool, json) => run_remove(tool, json),
@@ -138,6 +139,7 @@ fn registry_error_code(err: &RegistryError) -> &'static str {
   match err {
     RegistryError::HomeUnavailable => "home_unavailable",
     RegistryError::UnsupportedTarget => "unsupported_target",
+    RegistryError::UnsupportedTargetLibc { .. } => "unsupported_target_libc",
     RegistryError::NotInstalled(_) => "not_installed",
     RegistryError::InvalidUrl(_) => "invalid_url",
     RegistryError::Store(_) => "store_error",
@@ -200,14 +202,16 @@ fn emit_install_results(results: &[InstallResult], json: bool, empty_msg: &str) 
   ExitCode::SUCCESS
 }
 
-fn run_install(target: InstallTarget, force: bool, json: bool) -> ExitCode {
+fn run_install(target: InstallTarget, target_triple: Option<TargetTriple>, force: bool, json: bool) -> ExitCode {
   let Some(kvor_dir) = registry_kvor_dir() else {
     return report_registry_error(&RegistryError::HomeUnavailable, json);
   };
   let fetcher = OsCurlFetcher;
-  let res = match target {
-    InstallTarget::All => install_all(&kvor_dir, force, &fetcher),
-    InstallTarget::One(tool) => install_tool(&kvor_dir, tool, force, &fetcher).map(|r| vec![r]),
+  let res = match (target, target_triple) {
+    (InstallTarget::All, Some(triple)) => install_all_for_target(&kvor_dir, triple, force, &fetcher),
+    (InstallTarget::All, None) => install_all(&kvor_dir, force, &fetcher),
+    (InstallTarget::One(tool), Some(triple)) => install_tool_for_target(&kvor_dir, tool, triple, force, &fetcher).map(|r| vec![r]),
+    (InstallTarget::One(tool), None) => install_tool(&kvor_dir, tool, force, &fetcher).map(|r| vec![r]),
   };
   match res {
     Ok(results) => emit_install_results(&results, json, "nothing installed"),
@@ -301,7 +305,7 @@ fn run_remove(tool: ManagedTool, json: bool) -> ExitCode {
 
 #[allow(clippy::print_stdout)]
 fn run_trust(cmd: TrustCmd) -> ExitCode {
-  let Some(kvor_dir) = default_kvor_dir() else { eprintln!("error: HOME/USERPROFILE is unset or not an absolute path"); return ExitCode::from(2); };
+  let Some(kvor_dir) = default_kvor_dir() else { eprintln!("error: KVOR_HOME/HOME/USERPROFILE is unset or not a clean absolute path"); return ExitCode::from(2); };
   match cmd {
     TrustCmd::List => match load_store(&kvor_dir) {
       Ok(entries) => { for entry in entries { println!("{}", clean_term(&entry)); } ExitCode::SUCCESS }
@@ -365,6 +369,43 @@ fn run_stats(json: bool, ws: Option<&Path>, reset: bool) -> ExitCode {
   }
 }
 
+fn resolve_cli_trust_roots(
+  trust_workspace_dir: Option<&Path>,
+  raw_trust_roots: &[PathBuf],
+  allowed: Option<&AllowedRoots>,
+) -> Result<Vec<TrustRoot>, String> {
+  let mut out = Vec::new();
+  if let Some(ws_dir) = trust_workspace_dir {
+    out.push(TrustRoot::from_dir(ws_dir).map_err(|e| format!("--trust-workspace: {e}"))?);
+  }
+  for raw in raw_trust_roots {
+    let root = TrustRoot::from_dir(raw).map_err(|e| format!("--trust-root: {e}"))?;
+    if let Some(al) = allowed
+      && !al.contains(root.as_path())
+    {
+      return Err("--trust-root is outside --allowed-root".into());
+    }
+    if !out.contains(&root) {
+      if out.len() >= MAX_CLI_TRUST_ROOTS {
+        return Err(format!("too many trusted roots (max {MAX_CLI_TRUST_ROOTS})"));
+      }
+      out.push(root);
+    }
+  }
+  Ok(out)
+}
+
+fn parse_target_triple(raw: &str) -> Result<TargetTriple, String> {
+  TargetTriple::parse(raw).ok_or_else(|| format!("unknown --target `{raw}`"))
+}
+
+fn push_trust_root(trust_roots: &mut Vec<PathBuf>, raw: &std::ffi::OsStr) -> Result<(), String> {
+  if raw.is_empty() { return Err("empty --trust-root=".into()); }
+  if trust_roots.len() >= MAX_RAW_TRUST_ROOT_ARGS { return Err("too many --trust-root flags".into()); }
+  trust_roots.push(PathBuf::from(raw));
+  Ok(())
+}
+
 fn parse_max_lsp_procs(raw: &str) -> Result<usize, String> {
   let val = raw.parse::<usize>().map_err(|_| format!("invalid --max-lsp-procs `{raw}`"))?;
   (MIN_MAX_LSP_PROCS..=MAX_MAX_LSP_PROCS).contains(&val).then_some(val).ok_or_else(|| format!("--max-lsp-procs `{val}` out of range"))
@@ -384,7 +425,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
     }
     "check" => {
       let (mut paths, mut ws, mut max_procs, mut json, mut raw_only, mut i) = (Vec::new(), None, DEFAULT_MAX_LSP_PROCS, false, false, 1);
-      let mut trust_workspace = false;
+      let (mut trust_workspace, mut trust_roots) = (false, Vec::new());
       while i < args.len() {
         if !raw_only && let Some(s) = args[i].to_str() {
           match s {
@@ -392,8 +433,10 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
             "-h" | "--help" => return Ok(Cmd::Help),
             "--json" => { json = true; i += 1; continue; }
             "--trust-workspace" => { trust_workspace = true; i += 1; continue; }
+            "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; continue; }
             "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; continue; }
             "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; continue; }
+            _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; continue; }
             _ if s.starts_with("--workspace=") => {
               let d = &s["--workspace=".len()..];
               if d.is_empty() { return Err("empty --workspace=".into()); }
@@ -406,19 +449,22 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
         }
         paths.push(PathBuf::from(&args[i])); i += 1;
       }
-      if paths.is_empty() { Err("`kvor check` requires <path...>".into()) } else { Ok(Cmd::Check(paths, ws, max_procs, json, trust_workspace)) }
+      if paths.is_empty() { Err("`kvor check` requires <path...>".into()) } else { Ok(Cmd::Check(paths, ws, max_procs, json, trust_workspace, trust_roots)) }
     }
     "mcp" => {
       let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, 1);
+      let mut trust_roots = Vec::new();
       while i < args.len() {
         let s = args[i].to_str().ok_or("invalid UTF-8")?;
         match s {
           "-h" | "--help" => return Ok(Cmd::Help),
           "--trust-workspace" => { trust_workspace = true; i += 1; }
+          "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; }
           "--read-only" => { read_only = true; i += 1; }
           "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
           "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
           "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; }
+          _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; }
           _ if s.starts_with("--workspace=") => {
             let d = &s["--workspace=".len()..];
             if d.is_empty() { return Err("empty --workspace=".into()); }
@@ -433,7 +479,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
           _ => return Err(format!("unknown argument `{s}`")),
         }
       }
-      Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace, read_only))
+      Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace, read_only, trust_roots))
     }
     "install" => parse_install(&args[1..]),
     "update" => parse_update(&args[1..]),
@@ -463,25 +509,40 @@ fn parse_managed_tool(raw: &str) -> Result<ManagedTool, String> {
 }
 
 fn parse_install(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut target, mut force, mut json) = (None, false, false);
-  for a in args {
-    let s = a.to_str().ok_or("invalid UTF-8")?;
+  let (mut target, mut target_triple, mut force, mut json, mut i) = (None, None, false, false, 0);
+  while i < args.len() {
+    let s = args[i].to_str().ok_or("invalid UTF-8")?;
     match s {
       "-h" | "--help" => return Ok(Cmd::Help),
-      "--force" => force = true,
-      "--json" => json = true,
+      "--force" => { force = true; i += 1; }
+      "--json" => { json = true; i += 1; }
       "--all" => {
         if target.is_some() { return Err("cannot combine `--all` with another target".into()); }
         target = Some(InstallTarget::All);
+        i += 1;
+      }
+      "--target" => {
+        if target_triple.is_some() { return Err("duplicate `--target` flag".into()); }
+        let raw = args.get(i + 1).ok_or("missing --target triple")?.to_str().ok_or("invalid UTF-8")?;
+        target_triple = Some(parse_target_triple(raw)?);
+        i += 2;
+      }
+      _ if s.starts_with("--target=") => {
+        if target_triple.is_some() { return Err("duplicate `--target` flag".into()); }
+        let raw = &s["--target=".len()..];
+        if raw.is_empty() { return Err("empty --target=".into()); }
+        target_triple = Some(parse_target_triple(raw)?);
+        i += 1;
       }
       _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
       _ => {
         if target.is_some() { return Err(format!("unexpected argument `{s}`")); }
         target = Some(InstallTarget::One(parse_managed_tool(s)?));
+        i += 1;
       }
     }
   }
-  target.map(|t| Cmd::Install(t, force, json)).ok_or_else(|| "`kvor install` requires <tool> or --all".into())
+  target.map(|t| Cmd::Install(t, target_triple, force, json)).ok_or_else(|| "`kvor install` requires <tool> or --all".into())
 }
 
 fn parse_update(args: &[OsString]) -> Result<Cmd, String> {
@@ -587,11 +648,18 @@ fn fmt_stats(rep: &StatsReport) -> String {
 fn print_doctor(reps: &[DoctorToolReport]) {
   println!("kvor {VERSION} toolchain:");
   for r in reps {
-    if r.installed {
-      let args_lbl = if r.lsp_args.is_empty() { r.tool.bin_name().to_owned() } else { format!("{} {}", r.tool.bin_name(), r.lsp_args.join(" ")) };
-      println!("  [ok]      {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), clean_term(r.version.as_deref().unwrap_or("?")), r.languages, r.source.map_or("?", |s| s.as_str()), args_lbl, clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())));
-    } else {
-      println!("  [missing] {:<26} not installed  ({})", r.tool.bin_name(), r.languages);
+    match r.status {
+      ToolHealth::Ok => {
+        let args_lbl = if r.lsp_args.is_empty() { r.tool.bin_name().to_owned() } else { format!("{} {}", r.tool.bin_name(), r.lsp_args.join(" ")) };
+        println!("  [ok]      {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), clean_term(r.version.as_deref().unwrap_or("?")), r.languages, r.source.map_or("?", |s| s.as_str()), args_lbl, clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())));
+      }
+      ToolHealth::ExecFailed => {
+        let err_msg = clean_term(r.exec_error.as_deref().unwrap_or("exec failed"));
+        println!("  [broken]  {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), "exec_failed", r.languages, r.source.map_or("?", |s| s.as_str()), clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())), err_msg);
+      }
+      ToolHealth::Missing => {
+        println!("  [missing] {:<26} not installed  ({})", r.tool.bin_name(), r.languages);
+      }
     }
   }
 }
@@ -624,21 +692,25 @@ mod tests {
   #[test]
   fn cli_and_live_tvek_smoke() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(parse_cli(&["doctor".into(), "--json".into()])?, Cmd::Doctor(true));
-    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?, Cmd::Check(vec!["a.py".into()], None, 1, false, false));
-    assert_eq!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?, Cmd::Mcp(None, Vec::new(), 32, false, false));
-    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-workspace".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, true));
-    assert_eq!(parse_cli(&["mcp".into(), "--trust-workspace".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, true, false));
-    assert_eq!(parse_cli(&["mcp".into(), "--read-only".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, true));
+    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?, Cmd::Check(vec!["a.py".into()], None, 1, false, false, Vec::new()));
+    assert_eq!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?, Cmd::Mcp(None, Vec::new(), 32, false, false, Vec::new()));
+    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-workspace".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, true, Vec::new()));
+    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, false, vec!["r1".into(), "r2".into()]));
+    assert_eq!(parse_cli(&["mcp".into(), "--trust-workspace".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, true, false, Vec::new()));
+    assert_eq!(parse_cli(&["mcp".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, vec!["r1".into(), "r2".into()]));
+    assert_eq!(parse_cli(&["mcp".into(), "--read-only".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, true, Vec::new()));
     assert_eq!(parse_cli(&["trust".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Grant("repo".into())));
     assert_eq!(parse_cli(&["trust".into(), "--list".into()])?, Cmd::Trust(TrustCmd::List));
     assert_eq!(parse_cli(&["trust".into(), "--remove".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Remove("repo".into())));
-    for bad in [&["trust"][..], &["trust", "--yes", "repo"], &["trust", "repo", "--yes"], &["trust", "a", "b"], &["trust", "--remove"], &["trust", "--list", "x"]] {
+    for bad in [&["trust"][..], &["trust", "--yes", "repo"], &["trust", "repo", "--yes"], &["trust", "a", "b"], &["trust", "--remove"], &["trust", "--list", "x"], &["check", "a.py", "--trust-root"], &["check", "a.py", "--trust-root="], &["mcp", "--trust-root"], &["mcp", "--trust-root="]] {
       assert!(parse_cli(&bad.iter().map(OsString::from).collect::<Vec<_>>()).is_err(), "accepted {bad:?}");
     }
-    assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), false, false));
-    assert_eq!(parse_cli(&["install".into(), "biome".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Biome), false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), None, false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target".into(), "x86_64-unknown-linux-gnu".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxGnu), false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target=x86_64-unknown-linux-musl".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxMusl), false, false));
+    assert_eq!(parse_cli(&["install".into(), "biome".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Biome), None, false, false));
     assert_eq!(parse_cli(&["update".into(), "taplo".into()])?, Cmd::Update(Some(ManagedTool::Taplo), false));
-    assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, true, true));
+    assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, None, true, true));
     assert_eq!(parse_cli(&["update".into()])?, Cmd::Update(None, false));
     assert_eq!(parse_cli(&["update".into(), "ty".into(), "--json".into()])?, Cmd::Update(Some(ManagedTool::Ty), true));
     assert_eq!(parse_cli(&["list".into(), "--json".into()])?, Cmd::List(true));
@@ -650,6 +722,10 @@ mod tests {
       &["install", "--all", "ruff"],
       &["install", "ruff", "ty"],
       &["install", "--unknown"],
+      &["install", "ruff", "--target"],
+      &["install", "ruff", "--target="],
+      &["install", "ruff", "--target=evil-triple"],
+      &["install", "ruff", "--target=x86_64-unknown-linux-gnu", "--target=x86_64-unknown-linux-musl"],
       &["update", "gopls"],
       &["update", "ruff", "ty"],
       &["list", "ruff"],
@@ -666,6 +742,7 @@ mod tests {
     assert!(parse_cli(&["stats".into(), "--json".into(), "--workspace=d".into()])? == Cmd::Stats(true, Some("d".into()), false) && parse_cli(&["stats".into(), "--reset".into()]).is_ok() && parse_cli(&["stats".into(), "--reset".into(), "--workspace=d".into()]).is_err());
     assert_eq!(clean_term("a\x1b[31mb\u{202E}c"), "a[31mbc");
     assert_eq!(registry_error_code(&RegistryError::NotInstalled(ManagedTool::Ruff)), "not_installed");
+    assert_eq!(registry_error_code(&RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Ruff, target: "x86_64-unknown-linux-musl" }), "unsupported_target_libc");
     assert_eq!(registry_error_code(&RegistryError::DigestMismatch { expected: "a".into(), actual: "b".into() }), "digest_mismatch");
     let t = Tmp::new()?;
     let reg_kvor = t.0.join("reg_home").join(".kvor");
@@ -708,5 +785,114 @@ mod tests {
       assert!(matches!(run_check(&t.0, &[xml_f]), Err(KvorError::ToolNotInstalled { tool: "svol", .. })));
     }
     Ok(())
+  }
+
+  #[test]
+  fn core_and_registry_state_dir_resolvers_are_in_exact_parity() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+    let t = Tmp::new()?;
+    let home = t.0.join("home");
+    let xdg_state = t.0.join("xdg_state");
+    let xdg_data = t.0.join("xdg_data");
+    let custom = t.0.join("custom");
+    let file_kh = t.0.join("file_kh");
+    let ssh_kh = t.0.join(".ssh").join("kvor");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&xdg_state)?;
+    fs::create_dir_all(&xdg_data)?;
+    fs::write(&file_kh, b"not a dir")?;
+
+    let fs_root = t.0.ancestors().last().ok_or("root")?.to_str().ok_or("utf8")?;
+    let h_s = home.to_str().ok_or("utf8")?;
+    let state_str = xdg_state.to_str().ok_or("utf8")?;
+    let data_str = xdg_data.to_str().ok_or("utf8")?;
+    let cu_s = custom.to_str().ok_or("utf8")?;
+    let fk_s = file_kh.to_str().ok_or("utf8")?;
+    let sh_s = ssh_kh.to_str().ok_or("utf8")?;
+    let dotdot = t.0.join("a").join("..").join("b");
+    let dd_s = dotdot.to_str().ok_or("utf8")?;
+
+    let cases: [Vec<(&str, &str)>; 14] = [
+      vec![],
+      vec![("KVOR_HOME", cu_s), ("HOME", h_s), ("XDG_STATE_HOME", state_str)],
+      vec![("KVOR_HOME", ""), ("HOME", h_s)],
+      vec![("KVOR_HOME", "relative/kvor"), ("HOME", h_s), ("XDG_STATE_HOME", state_str)],
+      vec![("KVOR_HOME", fs_root), ("HOME", h_s)],
+      vec![("KVOR_HOME", sh_s), ("HOME", h_s)],
+      vec![("KVOR_HOME", dd_s), ("HOME", h_s)],
+      vec![("KVOR_HOME", fk_s), ("HOME", h_s)],
+      vec![("HOME", h_s), ("XDG_STATE_HOME", state_str), ("XDG_DATA_HOME", data_str)],
+      vec![("HOME", fs_root), ("XDG_STATE_HOME", state_str), ("XDG_DATA_HOME", data_str)],
+      vec![("HOME", fs_root), ("XDG_DATA_HOME", data_str)],
+      vec![("HOME", h_s), ("USERPROFILE", state_str)],
+      vec![("HOME", "relative_home"), ("XDG_STATE_HOME", "relative_xdg")],
+      vec![("KVOR_HOME", r"\\?\pipe\evil"), ("HOME", h_s)],
+    ];
+
+    let check_all = |cases: &[Vec<(&str, &str)>]| {
+      for vars in cases {
+        let map: HashMap<&str, OsString> = vars.iter().map(|(k, v)| (*k, OsString::from(v))).collect();
+        for is_windows in [false, true] {
+          let core = kvor_core::state::resolve_kvor_dir_with_platform(|k| map.get(k).cloned(), is_windows)
+            .map(|r| (r.kvor_dir, r.existing_ancestor));
+          let reg = kvor_registry::resolve_kvor_dir_with_platform(|k| map.get(k).cloned(), is_windows)
+            .map(|r| (r.kvor_dir, r.existing_ancestor));
+          assert_eq!(core, reg, "parity mismatch for is_windows={is_windows}, vars={vars:?}");
+        }
+      }
+    };
+    check_all(&cases);
+    // Also verify parity once ~/.kvor exists (existing ~/.kvor beats XDG).
+    fs::create_dir_all(home.join(".kvor"))?;
+    check_all(&cases);
+    Ok(())
+  }
+
+  #[test]
+  fn cli_trust_roots_enforce_allowed_roots_cap_and_reject_roots() -> Result<(), Box<dyn std::error::Error>> {
+    let t = Tmp::new()?;
+    let a = t.0.join("a");
+    let b = t.0.join("b");
+    let outside = t.0.join("outside");
+    fs::create_dir_all(&a)?;
+    fs::create_dir_all(&b)?;
+    fs::create_dir_all(&outside)?;
+    let allowed = AllowedRoots::new([&a, &b])?;
+
+    // Valid multiple roots + deduplication
+    let resolved = resolve_cli_trust_roots(Some(&a), &[b.clone(), b.clone()], Some(&allowed))?;
+    assert_eq!(resolved.len(), 2);
+
+    // Outside --allowed-root rejected
+    assert!(resolve_cli_trust_roots(Some(&a), std::slice::from_ref(&outside), Some(&allowed)).is_err());
+
+    // Filesystem root rejected
+    let fs_root = t.0.ancestors().last().ok_or("root")?;
+    assert!(resolve_cli_trust_roots(None, &[fs_root.to_path_buf()], None).is_err());
+
+    // > MAX_CLI_TRUST_ROOTS rejected
+    let mut many = Vec::with_capacity(MAX_CLI_TRUST_ROOTS + 1);
+    for idx in 0..=MAX_CLI_TRUST_ROOTS {
+      let d = t.0.join(format!("r{idx}"));
+      fs::create_dir_all(&d)?;
+      many.push(d);
+    }
+    assert!(resolve_cli_trust_roots(None, &many, None).is_err());
+    Ok(())
+  }
+
+  #[test]
+  fn proc_status_parser_parity_between_core_and_registry() {
+    for sample in [
+      "Uid:\t1000\t1001\t1002\t1003\nGid:\t2000\t2001\t2002\t2003\n",
+      "Uid: 0 10001 10001 10001\nGid: 0 0 0 0\n",
+      "Uid:\t1000\nGid:\t2000\t2001\n",
+      "",
+    ] {
+      assert_eq!(
+        kvor_core::parse_proc_status_ids(sample),
+        kvor_registry::parse_proc_status_ids(sample),
+      );
+    }
   }
 }
