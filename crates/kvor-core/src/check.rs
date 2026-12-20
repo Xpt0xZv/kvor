@@ -4,10 +4,7 @@ use crate::path::{
   is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
 use crate::profile::{ToolActivation, ToolFilter, WorkspaceProfile, scan_workspace_profile};
-use crate::resources::{
-  DEFAULT_FALLBACK_WEIGHT_RSS_BYTES, HostResources, detect_memory_pressure,
-  read_proc_pid_vmrss_bytes,
-};
+use crate::resources::{DEFAULT_FALLBACK_WEIGHT_RSS_BYTES, read_proc_pid_vmrss_bytes};
 use crate::routing::{
   ROUTABLE_LANG_COUNT, RouteSpec, SubrootResolution, resolve_subroot_detailed_cached, route_path,
 };
@@ -261,10 +258,16 @@ pub(crate) struct InactiveSkipAcc {
   pub tools: BTreeSet<ToolId>,
 }
 
+#[derive(Default)]
+struct CheckActiveState {
+  generation: u64,
+  slots: Vec<(u64, ToolId, Option<u32>)>,
+}
+
 struct CheckBudgetGate {
   budget_bytes: Option<u64>,
   next_id: AtomicU64,
-  active: Mutex<Vec<(u64, ToolId, Option<u32>)>>,
+  active: Mutex<CheckActiveState>,
   cv: Condvar,
 }
 
@@ -275,18 +278,24 @@ struct CheckActiveGuard<'a> {
 
 impl CheckActiveGuard<'_> {
   fn set_pid(&self, pid: Option<u32>) {
-    let mut g = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(entry) = g.iter_mut().find(|x| x.0 == self.id) {
+    let mut st = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = st.slots.iter_mut().find(|x| x.0 == self.id) {
+      let was_none = entry.2.is_none();
       entry.2 = pid;
+      st.generation = st.generation.wrapping_add(1);
+      if was_none && pid.is_some() {
+        self.gate.cv.notify_all();
+      }
     }
   }
 }
 
 impl Drop for CheckActiveGuard<'_> {
   fn drop(&mut self) {
-    let mut g = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(pos) = g.iter().position(|x| x.0 == self.id) {
-      g.swap_remove(pos);
+    let mut st = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = st.slots.iter().position(|x| x.0 == self.id) {
+      st.slots.swap_remove(pos);
+      st.generation = st.generation.wrapping_add(1);
     }
     self.gate.cv.notify_all();
   }
@@ -297,7 +306,7 @@ impl CheckBudgetGate {
     Self {
       budget_bytes: budget_bytes.filter(|&b| b > 0),
       next_id: AtomicU64::new(1),
-      active: Mutex::new(Vec::new()),
+      active: Mutex::new(CheckActiveState::default()),
       cv: Condvar::new(),
     }
   }
@@ -305,26 +314,41 @@ impl CheckBudgetGate {
   fn acquire_slot(&self, tool: ToolId) -> CheckActiveGuard<'_> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let Some(budget) = self.budget_bytes else {
-      self.active.lock().unwrap_or_else(PoisonError::into_inner).push((id, tool, None));
+      let mut st = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+      st.slots.push((id, tool, None));
+      st.generation = st.generation.wrapping_add(1);
       return CheckActiveGuard { gate: self, id };
     };
+    let incoming = u64::from(tool.weight()).saturating_mul(DEFAULT_FALLBACK_WEIGHT_RSS_BYTES);
     loop {
-      let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-      if g.is_empty() {
-        g.push((id, tool, None));
-        return CheckActiveGuard { gate: self, id };
-      }
-      let pooled_rss = g.iter().fold(0_u64, |acc, (_, t, pid)| {
-        let rss = (*pid)
+      let (snap_gen, snap_slots) = {
+        let mut st = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.slots.is_empty() {
+          st.slots.push((id, tool, None));
+          st.generation = st.generation.wrapping_add(1);
+          return CheckActiveGuard { gate: self, id };
+        }
+        let snap: Vec<(ToolId, Option<u32>)> = st.slots.iter().map(|&(_, t, pid)| (t, pid)).collect();
+        (st.generation, snap)
+      };
+
+      let used_rss = snap_slots.iter().fold(0_u64, |acc, &(t, pid)| {
+        let rss = pid
           .and_then(read_proc_pid_vmrss_bytes)
           .unwrap_or_else(|| u64::from(t.weight()).saturating_mul(DEFAULT_FALLBACK_WEIGHT_RSS_BYTES));
         acc.saturating_add(rss)
       });
-      if detect_memory_pressure(&HostResources::default(), pooled_rss, Some(budget)).is_none() {
-        g.push((id, tool, None));
+
+      let mut st = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+      if st.generation != snap_gen {
+        continue;
+      }
+      if st.slots.is_empty() || used_rss.saturating_add(incoming) <= budget {
+        st.slots.push((id, tool, None));
+        st.generation = st.generation.wrapping_add(1);
         return CheckActiveGuard { gate: self, id };
       }
-      let _ = self.cv.wait_timeout(g, std::time::Duration::from_millis(50));
+      let _ = self.cv.wait_timeout(st, std::time::Duration::from_millis(50));
     }
   }
 }
@@ -898,5 +922,30 @@ mod tests {
     }
     let _ = fs::remove_dir_all(&ws);
     Ok(())
+  }
+
+  #[test]
+  fn check_budget_gate_tracks_generation_and_wakes_on_release() {
+    let gate = CheckBudgetGate::new(Some(1));
+    let g1 = gate.acquire_slot(ToolId::Ruff);
+    let gen_after_insert = gate.active.lock().unwrap_or_else(PoisonError::into_inner).generation;
+    assert_eq!(gen_after_insert, 1);
+
+    g1.set_pid(Some(std::process::id()));
+    let gen_after_pid = gate.active.lock().unwrap_or_else(PoisonError::into_inner).generation;
+    assert_eq!(gen_after_pid, 2);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+      scope.spawn(|| {
+        let _g2 = gate.acquire_slot(ToolId::Ruff);
+        let _ = done_tx.send(());
+      });
+      assert!(done_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
+      drop(g1);
+      assert!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+    });
+    let gen_final = gate.active.lock().unwrap_or_else(PoisonError::into_inner).generation;
+    assert_eq!(gen_final, 5);
   }
 }

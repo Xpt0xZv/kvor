@@ -1068,9 +1068,13 @@ fn verify_stats_dir_unix(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     return Err(io_err("stats directory is not owned by the current user or home directory owner"));
   }
   if mode & 0o044 != 0 && !WARNED_READABLE.swap(true, Ordering::Relaxed) {
+    let label = if std::env::var_os("KVOR_STATS_DIR").is_some_and(|v| !v.is_empty()) {
+      "KVOR_STATS_DIR"
+    } else {
+      "kvor stats directory"
+    };
     eprintln!(
-      "kvor: warning: stats directory {} is group/world-readable (mode {:04o}); consider chmod 700",
-      crate::trust::strip_control_and_bidi(&path.display().to_string()),
+      "kvor: warning: {label} is group/world-readable (mode {:04o}); consider chmod 700",
       mode & 0o777
     );
   }

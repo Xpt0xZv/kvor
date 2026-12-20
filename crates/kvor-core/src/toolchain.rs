@@ -67,6 +67,22 @@ impl ToolId {
     }
   }
   #[must_use]
+  pub const fn version_args(self) -> &'static [&'static str] {
+    match self {
+      Self::Gopls => &["version"],
+      Self::Tvek
+      | Self::Svol
+      | Self::Ruff
+      | Self::Ty
+      | Self::RustAnalyzer
+      | Self::Biome
+      | Self::Taplo
+      | Self::TypeScriptLanguageServer
+      | Self::SvelteServer
+      | Self::AstroLs => &["--version"],
+    }
+  }
+  #[must_use]
   pub const fn weight(self) -> u8 {
     match self {
       Self::Tvek | Self::Svol | Self::Ruff | Self::Ty | Self::Biome | Self::Taplo => 1,
@@ -558,7 +574,7 @@ fn probe_tool_version(tool: ToolId, exe: &Path) -> VersionProbe {
   }
   let mut cmd = Command::new(exe);
   cmd
-    .arg("--version")
+    .args(tool.version_args())
     .current_dir(std::env::temp_dir())
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -601,7 +617,7 @@ fn probe_tool_version(tool: ToolId, exe: &Path) -> VersionProbe {
   let stderr_bytes = err_rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
   if status.success() {
     first_clean_line(&stdout_bytes)
-      .map_or_else(|| VersionProbe::ExecFailed("empty --version output".into()), VersionProbe::Ok)
+      .map_or_else(|| VersionProbe::ExecFailed("empty version output".into()), VersionProbe::Ok)
   } else {
     let msg = first_clean_line(&stderr_bytes).unwrap_or_else(|| {
       status.code().map_or_else(
@@ -1054,5 +1070,41 @@ mod tests {
         Some(expected_active)
       );
     }
+  }
+
+  #[test]
+  fn tool_id_version_args_and_probe_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(ToolId::Gopls.version_args(), &["version"]);
+    for tool in ToolId::ALL {
+      if tool == ToolId::Gopls {
+        assert_eq!(tool.version_args(), &["version"]);
+      } else {
+        assert_eq!(tool.version_args(), &["--version"], "tool={tool:?}");
+      }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temp = std::env::temp_dir().join(format!("kv-tc-vargs-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&temp)?;
+    #[cfg(unix)]
+    let stub = {
+      use std::os::unix::fs::PermissionsExt;
+      let p = temp.join("echo_args");
+      fs::write(&p, "#!/bin/sh\necho \"$*\"\n")?;
+      fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+      p
+    };
+    #[cfg(windows)]
+    let stub = {
+      let p = temp.join("echo_args.cmd");
+      fs::write(&p, "@echo off\r\necho %*\r\n")?;
+      p
+    };
+
+    assert_eq!(probe_tool_version(ToolId::Gopls, &stub), VersionProbe::Ok("version".into()));
+    assert_eq!(probe_tool_version(ToolId::Ruff, &stub), VersionProbe::Ok("--version".into()));
+
+    let _ = fs::remove_dir_all(&temp);
+    Ok(())
   }
 }

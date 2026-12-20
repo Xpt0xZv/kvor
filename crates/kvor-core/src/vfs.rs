@@ -2326,8 +2326,8 @@ impl WorkspaceSession {
     max_refs: usize,
     include_snippets: bool,
   ) -> InspectSymbolReport {
-    let (mut uri_cache, mut buf_cache) = (HashMap::new(), HashMap::new());
-    buf_cache.insert(vp.file_uri().to_owned(), Some(buf.clone()));
+    let (mut uri_cache, mut buf_cache) = (HashMap::new(), LineColBufCache::default());
+    buf_cache.insert(vp.file_uri().to_owned(), Some(Arc::new(buf.clone())));
 
     let def_dedup = self.dedup_raw_locs(ws, def_locs, Some(16), &mut uri_cache);
     let dedup_refs = self.dedup_raw_locs(ws, ref_locs, None, &mut uri_cache);
@@ -2415,7 +2415,7 @@ impl WorkspaceSession {
       }
     }
 
-    trace_base(buf_cache.values().flatten().fold(0_u64, |a, b| a.saturating_add(estimate_tokens_bytes(b.as_str().as_bytes()))));
+    trace_base(buf_cache.iter_buffers().fold(0_u64, |a, b| a.saturating_add(estimate_tokens_bytes(b.as_str().as_bytes()))));
 
     let mut snippets = SnippetReader::new(self, &buf_cache);
     if include_snippets {
@@ -4006,29 +4006,27 @@ impl WorkspaceSession {
       .clone()
   }
 
-  fn resolve_line_col_cached(&self, vp: &ValidatedWorkspacePath, pos: LspPosition, enc: PositionEncoding, buf_cache: &mut HashMap<String, Option<TextBuffer>>) -> (u32, u32) {
+  fn resolve_line_col_cached(&self, vp: &ValidatedWorkspacePath, pos: LspPosition, enc: PositionEncoding, buf_cache: &mut LineColBufCache) -> (u32, u32) {
     const MAX_LINE_COL_LOAD_BYTES: u64 = 256 * 1024;
-    if let Some(b_opt) = buf_cache.get(vp.file_uri()) {
-      return b_opt.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
+    if let Some(b_opt) = buf_cache.get_mut_touch(vp.file_uri()) {
+      return b_opt.as_deref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
         let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
         (l, c)
       });
     }
     let loaded = if let Some(b) = lk(&self.inner.overlay).get_truth(vp.file_uri()) {
       trace_hit(true);
-      Some(b)
+      Some(Arc::new(b))
     } else if fs::symlink_metadata(vp.canonical()).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_LINE_COL_LOAD_BYTES) {
-      read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false))
+      read_utf8(vp.canonical()).ok().map(|s| Arc::new(TextBuffer::from_string(s))).inspect(|_| trace_hit(false))
     } else {
       None
     };
-    let coords = loaded.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
+    let coords = loaded.as_deref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
       let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
       (l, c)
     });
-    if buf_cache.len() < MAX_LINE_COL_BUF_CACHE {
-      buf_cache.insert(vp.file_uri().to_owned(), loaded);
-    }
+    buf_cache.insert(vp.file_uri().to_owned(), loaded);
     coords
   }
 
@@ -4045,16 +4043,59 @@ impl WorkspaceSession {
   }
 }
 
+#[derive(Default)]
+struct LineColBufCache {
+  entries: HashMap<String, (u64, Option<Arc<TextBuffer>>)>,
+  tick: u64,
+}
+
+impl LineColBufCache {
+  fn get_mut_touch(&mut self, uri: &str) -> Option<&Option<Arc<TextBuffer>>> {
+    let next_tick = self.tick.saturating_add(1);
+    let entry = self.entries.get_mut(uri)?;
+    self.tick = next_tick;
+    entry.0 = next_tick;
+    Some(&entry.1)
+  }
+
+  fn peek(&self, uri: &str) -> Option<&TextBuffer> {
+    self.entries.get(uri).and_then(|(_, buf)| buf.as_deref())
+  }
+
+  fn insert(&mut self, uri: String, buf: Option<Arc<TextBuffer>>) {
+    let next_tick = self.tick.saturating_add(1);
+    self.tick = next_tick;
+    if let Some(entry) = self.entries.get_mut(&uri) {
+      *entry = (next_tick, buf);
+      return;
+    }
+    if self.entries.len() >= MAX_LINE_COL_BUF_CACHE
+      && let Some(evict_key) = self
+        .entries
+        .iter()
+        .min_by_key(|(_, (last_used, _))| *last_used)
+        .map(|(k, _)| k.clone())
+    {
+      self.entries.remove(&evict_key);
+    }
+    self.entries.insert(uri, (next_tick, buf));
+  }
+
+  fn iter_buffers(&self) -> impl Iterator<Item = &TextBuffer> {
+    self.entries.values().filter_map(|(_, b)| b.as_deref())
+  }
+}
+
 struct SnippetReader<'a> {
   sess: &'a WorkspaceSession,
-  buf_cache: &'a HashMap<String, Option<TextBuffer>>,
+  buf_cache: &'a LineColBufCache,
   cold_opens: usize,
   line_cache: HashMap<(String, u32), Option<String>>,
   binary_uris: HashMap<String, bool>,
 }
 
 impl<'a> SnippetReader<'a> {
-  fn new(sess: &'a WorkspaceSession, buf_cache: &'a HashMap<String, Option<TextBuffer>>) -> Self {
+  fn new(sess: &'a WorkspaceSession, buf_cache: &'a LineColBufCache) -> Self {
     Self { sess, buf_cache, cold_opens: 0, line_cache: HashMap::new(), binary_uris: HashMap::new() }
   }
 
@@ -4077,7 +4118,7 @@ impl<'a> SnippetReader<'a> {
       if self.line_cache.contains_key(&key) {
         continue;
       }
-      if let Some(buf) = self.buf_cache.get(vp.file_uri()).and_then(Option::as_ref) {
+      if let Some(buf) = self.buf_cache.peek(vp.file_uri()) {
         let snip = if self.buf_is_binary(vp.file_uri(), buf) { None } else { slice_buf_snippet(buf, line_1b) };
         self.line_cache.insert(key, snip);
       } else if let Some(buf) = lk(&self.sess.inner.overlay).get_truth(vp.file_uri()) {
@@ -4107,7 +4148,7 @@ impl<'a> SnippetReader<'a> {
     if let Some(hit) = self.line_cache.get(&key) {
       return hit.clone();
     }
-    let val = if let Some(buf) = self.buf_cache.get(vp.file_uri()).and_then(Option::as_ref) {
+    let val = if let Some(buf) = self.buf_cache.peek(vp.file_uri()) {
       if self.buf_is_binary(vp.file_uri(), buf) { None } else { slice_buf_snippet(buf, line_1b) }
     } else if let Some(buf) = lk(&self.sess.inner.overlay).get_truth(vp.file_uri()) {
       if self.buf_is_binary(vp.file_uri(), &buf) { None } else { slice_buf_snippet(&buf, line_1b) }
@@ -6449,5 +6490,22 @@ mod tests {
     let src = "line 1\nexact_needle_here\nline 3\nline 4\nline 5\n";
     let hint = closest_match_hint(src, "exact_needle_here");
     assert!(hint.is_some_and(|(ln, s)| ln == 2 && s.contains("exact_needle_here") && s.contains("line 3")));
+  }
+
+  #[test]
+  fn line_col_buf_cache_evicts_lru_so_newer_files_stay_hot() {
+    let mut cache = LineColBufCache::default();
+    for i in 0..MAX_LINE_COL_BUF_CACHE {
+      cache.insert(format!("file:///f{i}.rs"), Some(Arc::new(TextBuffer::from_string(format!("line {i}\n")))));
+    }
+    assert_eq!(cache.entries.len(), MAX_LINE_COL_BUF_CACHE);
+    // Touch f0 so f1 becomes the least recently used entry.
+    assert!(cache.get_mut_touch("file:///f0.rs").is_some());
+    // Inserting #17 must evict f1 while keeping f0 and #17 hot.
+    cache.insert("file:///f16.rs".to_owned(), Some(Arc::new(TextBuffer::from_string("line 16\n".to_owned()))));
+    assert_eq!(cache.entries.len(), MAX_LINE_COL_BUF_CACHE);
+    assert!(cache.peek("file:///f0.rs").is_some(), "MRU entry must remain");
+    assert!(cache.peek("file:///f1.rs").is_none(), "LRU entry must be evicted");
+    assert!(cache.peek("file:///f16.rs").is_some(), "newly inserted file #17 must stay hot");
   }
 }
