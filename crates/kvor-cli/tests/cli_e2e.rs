@@ -300,7 +300,7 @@ fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn s
   let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instructions")?;
   assert!(instr.contains("Read-only mode"));
   let tools = replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).ok_or("tools")?;
-  assert_eq!(tools.len(), 5);
+  assert_eq!(tools.len(), 6);
 
   let parse_tc = |r: &JsonValue| -> Result<(bool, JsonValue), Box<dyn std::error::Error>> {
     let res = r.get("result").ok_or("res")?;

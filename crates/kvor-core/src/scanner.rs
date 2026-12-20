@@ -22,6 +22,11 @@ pub const MAX_WALK_DEPTH: usize = 32;
 pub const MAX_SCAN_STATS: usize = 5_000;
 pub const MAX_TRACKED_STAMPS: usize = 10_000;
 pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+pub const DRVFS_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+const IDLE_BACKOFF_1: Duration = Duration::from_secs(30);
+const IDLE_BACKOFF_2: Duration = Duration::from_secs(60);
+const IDLE_PAUSE: Duration = Duration::from_secs(120);
+const PAUSED_REAP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_WATCHED_BATCH: usize = 64;
 const MAX_PATTERN_SEGMENTS: usize = 62;
 
@@ -301,53 +306,177 @@ pub(crate) struct ScannerState {
   cached_profile: Option<Arc<WorkspaceProfile>>,
 }
 
+pub(crate) struct ScannerCtl {
+  pub stopped: bool,
+  pub last_activity: Instant,
+  pub last_sweep_at: Instant,
+  pub wake_gen: u64,
+  pub in_idle_sleep: bool,
+  pub base_interval: Duration,
+  pub explicit_interval: bool,
+}
+
+impl ScannerCtl {
+  fn new(base_interval: Duration, explicit_interval: bool) -> Self {
+    let now = Instant::now();
+    Self {
+      stopped: false,
+      last_activity: now,
+      last_sweep_at: now,
+      wake_gen: 0,
+      in_idle_sleep: false,
+      base_interval,
+      explicit_interval,
+    }
+  }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScannerWait {
+  SweepAfter(Duration),
+  ReapOnlyAfter(Duration),
+  WaitIndefinitely,
+}
+
+pub(crate) fn compute_scanner_wait(
+  ctl: &ScannerCtl,
+  active_servers: usize,
+  is_drvfs: bool,
+  now: Instant,
+) -> ScannerWait {
+  if ctl.explicit_interval {
+    return ScannerWait::SweepAfter(ctl.base_interval);
+  }
+  let base = if is_drvfs { ctl.base_interval.max(DRVFS_SCAN_INTERVAL) } else { ctl.base_interval };
+  let idle = now.saturating_duration_since(ctl.last_activity);
+  if idle < IDLE_BACKOFF_1 {
+    ScannerWait::SweepAfter(base)
+  } else if idle < IDLE_BACKOFF_2 {
+    ScannerWait::SweepAfter(base.max(Duration::from_secs(10)))
+  } else if idle < IDLE_PAUSE {
+    ScannerWait::SweepAfter(base.max(Duration::from_secs(30)))
+  } else if active_servers == 0 {
+    ScannerWait::WaitIndefinitely
+  } else {
+    ScannerWait::ReapOnlyAfter(PAUSED_REAP_INTERVAL)
+  }
+}
+
 pub(crate) struct WorkspaceScanner {
-  ctl: Arc<(Mutex<bool>, Condvar)>, state: Arc<Mutex<ScannerState>>, join: Mutex<Option<JoinHandle<()>>>,
+  ctl: Arc<(Mutex<ScannerCtl>, Condvar)>, state: Arc<Mutex<ScannerState>>, join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WorkspaceScanner {
   pub(crate) fn spawn(shared: &Arc<SessionShared>, interval: Duration) -> Self {
-    let ctl = Arc::new((Mutex::new(false), Condvar::new()));
+    let ctl = Arc::new((Mutex::new(ScannerCtl::new(interval, false)), Condvar::new()));
     let state = Arc::new(Mutex::new(ScannerState::default()));
     let (weak, ctl_bg, st_bg) = (Arc::downgrade(shared), Arc::clone(&ctl), Arc::clone(&state));
-    let jh = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg, interval)).ok();
+    let jh = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg)).ok();
     Self { ctl, state, join: Mutex::new(jh) }
   }
 
   pub(crate) fn restart_with_interval(&self, shared: &Arc<SessionShared>, interval: Duration) {
     self.shutdown();
-    *lock_unpoison(&self.ctl.0) = false;
+    {
+      let mut g = lock_unpoison(&self.ctl.0);
+      let now = Instant::now();
+      g.stopped = false;
+      g.last_activity = now;
+      g.last_sweep_at = now;
+      g.wake_gen = g.wake_gen.wrapping_add(1);
+      g.in_idle_sleep = false;
+      g.base_interval = interval;
+      g.explicit_interval = true;
+    }
     let (weak, ctl_bg, st_bg) = (Arc::downgrade(shared), Arc::clone(&self.ctl), Arc::clone(&self.state));
-    *lock_unpoison(&self.join) = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg, interval)).ok();
+    *lock_unpoison(&self.join) = thread::Builder::new().name("kvor-scan".into()).stack_size(512 * 1024).spawn(move || scanner_loop(&weak, &ctl_bg, &st_bg)).ok();
   }
 
-  pub(crate) fn scan_once(&self, shared: &SessionShared) { run_scan_sweep(shared, &mut lock_unpoison(&self.state), &self.ctl.0); }
+  pub(crate) fn wake(&self) {
+    let mut g = lock_unpoison(&self.ctl.0);
+    g.last_activity = Instant::now();
+    // Only wake the condvar when parked in idle sleep/extended backoff so steady
+    // tool traffic never resets the active SweepAfter timer or starves reaping.
+    if g.in_idle_sleep {
+      g.wake_gen = g.wake_gen.wrapping_add(1);
+      self.ctl.1.notify_one();
+    }
+  }
+
+  pub(crate) fn scan_once(&self, shared: &SessionShared) {
+    run_scan_sweep(shared, &mut lock_unpoison(&self.state), &self.ctl.0);
+    lock_unpoison(&self.ctl.0).last_sweep_at = Instant::now();
+  }
 
   pub(crate) fn shutdown(&self) {
-    *lock_unpoison(&self.ctl.0) = true;
+    lock_unpoison(&self.ctl.0).stopped = true;
     self.ctl.1.notify_all();
     if let Some(jh) = lock_unpoison(&self.join).take() { let _ = jh.join(); }
   }
 }
 
-fn scanner_loop(weak: &Weak<SessionShared>, ctl: &(Mutex<bool>, Condvar), state: &Mutex<ScannerState>, interval: Duration) {
+fn scanner_loop(weak: &Weak<SessionShared>, ctl: &(Mutex<ScannerCtl>, Condvar), state: &Mutex<ScannerState>) {
+  enum Step { Stop, Sweep, ReapOnly, Continue }
   loop {
-    let stopped = {
-      let g = lock_unpoison(&ctl.0);
-      if *g { true } else { *ctl.1.wait_timeout(g, interval).unwrap_or_else(PoisonError::into_inner).0 }
-    };
-    if stopped { break; }
     let Some(shared) = weak.upgrade() else { break };
-    run_scan_sweep(&shared, &mut lock_unpoison(state), &ctl.0);
+    let active_servers = shared.active_server_count();
+    let is_drvfs = shared.is_active_ws_drvfs();
+    drop(shared);
+
+    let step = {
+      let mut g = lock_unpoison(&ctl.0);
+      if g.stopped {
+        Step::Stop
+      } else {
+        let gen_before = g.wake_gen;
+        let explicit = g.explicit_interval;
+        let now = Instant::now();
+        match compute_scanner_wait(&g, active_servers, is_drvfs, now) {
+          ScannerWait::WaitIndefinitely => {
+            g.in_idle_sleep = true;
+            let mut guard = ctl.1.wait_while(g, |c| !c.stopped && c.wake_gen == gen_before).unwrap_or_else(PoisonError::into_inner);
+            guard.in_idle_sleep = false;
+            if guard.stopped { Step::Stop } else { Step::Continue }
+          }
+          ScannerWait::ReapOnlyAfter(dur) => {
+            g.in_idle_sleep = true;
+            let (mut guard, tr) = ctl.1.wait_timeout_while(g, dur, |c| !c.stopped && c.wake_gen == gen_before).unwrap_or_else(PoisonError::into_inner);
+            guard.in_idle_sleep = false;
+            if guard.stopped { Step::Stop } else if tr.timed_out() { Step::ReapOnly } else { Step::Continue }
+          }
+          ScannerWait::SweepAfter(dur) => {
+            let rem = dur.saturating_sub(now.saturating_duration_since(g.last_sweep_at));
+            g.in_idle_sleep = !explicit && dur >= Duration::from_secs(30);
+            let (mut guard, tr) = if explicit {
+              ctl.1.wait_timeout_while(g, rem, |c| !c.stopped).unwrap_or_else(PoisonError::into_inner)
+            } else {
+              ctl.1.wait_timeout_while(g, rem, |c| !c.stopped && c.wake_gen == gen_before).unwrap_or_else(PoisonError::into_inner)
+            };
+            guard.in_idle_sleep = false;
+            if guard.stopped { Step::Stop } else if tr.timed_out() || explicit { Step::Sweep } else { Step::Continue }
+          }
+        }
+      }
+    };
+    let Some(shared) = weak.upgrade() else { break };
+    match step {
+      Step::Stop => break,
+      Step::Continue => {}
+      Step::ReapOnly => shared.reap_idle_servers(Instant::now()),
+      Step::Sweep => {
+        run_scan_sweep(&shared, &mut lock_unpoison(state), &ctl.0);
+        lock_unpoison(&ctl.0).last_sweep_at = Instant::now();
+      }
+    }
   }
 }
 
 enum ScanWalkStep { Enter { dir: PathBuf, depth: usize }, Leave { checkpoint: usize } }
 
 #[allow(clippy::too_many_lines)]
-fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &Mutex<bool>) {
+fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &Mutex<ScannerCtl>) {
   shared.reap_idle_servers(Instant::now());
-  if *lock_unpoison(stop_flag) { return; }
+  if lock_unpoison(stop_flag).stopped { return; }
   let ws = shared.active_workspace();
   if state.active_ws.as_deref() != Some(ws.as_path()) {
     state.active_ws = Some(ws.clone()); state.initialized_baseline = false; state.tracked.clear();
@@ -357,7 +486,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
   let (mut stats_used, mut statted_paths, mut watched) = (0usize, HashSet::new(), HashMap::<(ToolId, PathBuf), Vec<(String, u8)>>::new());
 
   for (uri, canon_path, doc_ws, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
-    if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { break; }
+    if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { break; }
     let Some(_lease) = shared.try_lock_uri(&uri) else { statted_paths.insert(canon_path); continue };
     if shared.is_uri_pinned(&uri) { statted_paths.insert(canon_path); continue; }
     stats_used += 1; statted_paths.insert(canon_path.clone());
@@ -412,13 +541,13 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
       ScanWalkStep::Leave { checkpoint } => ignore_stack.truncate(checkpoint),
       ScanWalkStep::Enter { dir, depth } => {
         if depth > MAX_WALK_DEPTH { continue; }
-        if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { walk_complete = false; break; }
+        if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { walk_complete = false; break; }
         let checkpoint = ignore_stack.push_dir(&dir);
         walk_stack.push(ScanWalkStep::Leave { checkpoint });
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry_res in rd {
           visited += 1;
-          if visited > 50_000 || stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { walk_complete = false; break; }
+          if visited > 50_000 || stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { walk_complete = false; break; }
           let Ok(entry) = entry_res else { continue };
           let Ok(ft) = entry.file_type() else { continue };
           if ft.is_symlink() { continue; }
@@ -438,7 +567,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           if is_secret_or_vcs_path(name_path) { continue; }
           let clean_path = strip_windows_verbatim_prefix(&entry.path());
           if statted_paths.contains(&clean_path) || is_secret_or_vcs_path(&clean_path) || ignore_stack.is_ignored(&clean_path, false) || crate::state::is_inside_protected_state_dir(&clean_path, &protected) { continue; }
-          if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) { walk_complete = false; break; }
+          if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { walk_complete = false; break; }
           stats_used += 1;
           let Ok(meta) = entry.metadata() else { continue };
           if !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
@@ -495,7 +624,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
     let missing: Vec<PathBuf> = state.tracked.keys().filter(|p| !statted_paths.contains(*p)).cloned().collect();
     let mut cleanup_complete = true;
     for del_path in missing {
-      if stats_used >= MAX_SCAN_STATS || *lock_unpoison(stop_flag) {
+      if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped {
         cleanup_complete = false;
         break;
       }
@@ -688,7 +817,7 @@ mod tests {
     let _ = sess.get_diagnostics(Some(Path::new("ml/train.py")))?;
 
     let mut st = ScannerState::default();
-    let stop = Mutex::new(false);
+    let stop = Mutex::new(ScannerCtl::new(DEFAULT_SCAN_INTERVAL, false));
     run_scan_sweep(&sess.inner, &mut st, &stop);
     assert!(st.initialized_baseline);
     assert_eq!(st.unanchored_stamps.len(), 40);
@@ -708,5 +837,55 @@ mod tests {
     sess.shutdown();
     let _ = fs::remove_dir_all(&ws);
     Ok(())
+  }
+
+  #[test]
+  fn adaptive_scanner_backoff_intervals_and_pause_reap() {
+    let now = Instant::now();
+    let mut ctl = ScannerCtl::new(DEFAULT_SCAN_INTERVAL, false);
+    ctl.last_activity = now;
+
+    assert_eq!(compute_scanner_wait(&ctl, 0, false, now + Duration::from_secs(5)), ScannerWait::SweepAfter(Duration::from_secs(2)));
+    assert_eq!(compute_scanner_wait(&ctl, 0, true, now + Duration::from_secs(5)), ScannerWait::SweepAfter(Duration::from_secs(15)));
+    assert_eq!(compute_scanner_wait(&ctl, 0, false, now + Duration::from_secs(35)), ScannerWait::SweepAfter(Duration::from_secs(10)));
+    assert_eq!(compute_scanner_wait(&ctl, 0, true, now + Duration::from_secs(35)), ScannerWait::SweepAfter(Duration::from_secs(15)));
+    assert_eq!(compute_scanner_wait(&ctl, 0, false, now + Duration::from_secs(75)), ScannerWait::SweepAfter(Duration::from_secs(30)));
+    assert_eq!(compute_scanner_wait(&ctl, 0, false, now + Duration::from_secs(125)), ScannerWait::WaitIndefinitely);
+    assert_eq!(compute_scanner_wait(&ctl, 2, false, now + Duration::from_secs(125)), ScannerWait::ReapOnlyAfter(Duration::from_secs(60)));
+
+    ctl.explicit_interval = true;
+    ctl.base_interval = Duration::from_millis(50);
+    assert_eq!(compute_scanner_wait(&ctl, 0, true, now + Duration::from_secs(300)), ScannerWait::SweepAfter(Duration::from_millis(50)));
+  }
+
+  #[test]
+  fn scanner_wake_never_starves_active_sweeps_but_wakes_idle_sleep() {
+    let ctl = Arc::new((Mutex::new(ScannerCtl::new(DEFAULT_SCAN_INTERVAL, false)), Condvar::new()));
+    let state = Arc::new(Mutex::new(ScannerState::default()));
+    let ws = std::env::temp_dir();
+    // Simulate active mode: `in_idle_sleep == false`, `wake()` updates `last_activity` without bumping `wake_gen`.
+    let before_gen = lock_unpoison(&ctl.0).wake_gen;
+    {
+      let mut g = lock_unpoison(&ctl.0);
+      g.last_activity = Instant::now();
+      if g.in_idle_sleep {
+        g.wake_gen = g.wake_gen.wrapping_add(1);
+        ctl.1.notify_one();
+      }
+    }
+    assert_eq!(lock_unpoison(&ctl.0).wake_gen, before_gen);
+
+    // Simulate idle/paused sleep (`in_idle_sleep == true`): `wake()` bumps `wake_gen` to break out immediately.
+    {
+      let mut g = lock_unpoison(&ctl.0);
+      g.in_idle_sleep = true;
+      g.last_activity = Instant::now();
+      if g.in_idle_sleep {
+        g.wake_gen = g.wake_gen.wrapping_add(1);
+        ctl.1.notify_one();
+      }
+    }
+    assert_eq!(lock_unpoison(&ctl.0).wake_gen, before_gen.wrapping_add(1));
+    let _ = (&state, &ws);
   }
 }

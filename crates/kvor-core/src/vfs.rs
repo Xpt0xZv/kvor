@@ -13,19 +13,25 @@ use crate::path::{
   prep_candidate_with_protected, validate_raw_path_with_roots,
 };
 use crate::profile::{ToolActivation, ToolFilter, ToolScope, WorkspaceProfile, scan_workspace_profile};
+use crate::resources::{
+  DEFAULT_FALLBACK_WEIGHT_RSS_BYTES, EvictionRegime, HostResources, default_max_lsp_procs,
+  detect_memory_pressure, is_drvfs_path, read_host_resources, read_proc_pid_vmrss_bytes,
+};
 use crate::routing::{RouteSpec, SubrootResolution, resolve_subroot_detailed_cached, route_path};
 use crate::scanner::{DEFAULT_SCAN_INTERVAL, WorkspaceScanner};
 use crate::telemetry::{StatsStore, TelemetryRecorder, WorkspaceId, bind_trace, cur_trace, estimate_tokens_bytes, trace_base, trace_hit, trace_route, trace_ws};
 use crate::toolchain::{ToolId, resolve_tool, resolve_tools_batch};
-use crate::trust::{TrustPolicy, TrustRoot, default_kvor_dir};
+use crate::trust::{TrustPolicy, TrustRoot, default_kvor_dir, has_control_or_bidi, strip_control_and_bidi};
 use kvor_lsp::{
   BatchDoc, ByteSpan, COLD_START_GRACE, CircuitBreaker, DocVersion, LspDocumentSymbol, LspError,
-  LspIncomingCall, LspLocation, LspPosition, LspServerHandle, LspTextEdit, OneBasedLine,
-  PositionEncoding, RawLspDiagnostic, SymbolAnchor, TextBuffer, norm_uri, symbol_kind_name,
+  LspIncomingCall, LspLocation, LspOutgoingCall, LspPosition, LspRange, LspServerHandle,
+  LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic, SymbolAnchor,
+  TextBuffer, norm_uri, symbol_kind_name,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -33,7 +39,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 pub const MAX_OVERLAY_BYTES: usize = 64 * 1024 * 1024;
-pub const LEASE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_FULL_CONTENT_LINES: usize = 120;
 pub const MAX_HUNK_EDITS: usize = 128;
 pub const DEFAULT_MAX_LSP_PROCS: usize = 4;
@@ -46,6 +52,17 @@ pub const MAX_MULTI_EDIT_FILES: usize = 8;
 pub const DEFAULT_OUTLINE_SYMBOLS: usize = 100;
 pub const MAX_OUTLINE_SYMBOLS: usize = 200;
 pub const MAX_CALLERS: usize = 15;
+pub const MAX_CALLEES: usize = 15;
+pub const MAX_FIND_SYMBOL_RESULTS: usize = 50;
+pub const DEFAULT_FIND_SYMBOL_RESULTS: usize = 20;
+pub const MAX_FIND_SYMBOL_QUERY_BYTES: usize = 128;
+pub const MAX_SNIPPET_BYTES: usize = 160;
+pub const MAX_SNIPPET_READ_BYTES: u64 = 1024 * 1024;
+pub const MAX_SNIPPET_LINE_BYTES: usize = 4 * 1024;
+pub const MAX_COLD_SNIPPET_OPENS: usize = 32;
+pub const MAX_EDIT_HINT_BYTES: usize = 240;
+const MAX_HINT_SCAN_LINES: usize = 10_000;
+const MAX_DRVFS_CACHE: usize = 64;
 const MAX_WARM_CHUNK_FILES: usize = 64;
 const MAX_WARM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLAY_OPEN_FILES: usize = 64;
@@ -113,8 +130,15 @@ pub struct WorkspaceSummary {
   pub untrusted_active_tools: Vec<&'static str>,
   pub inactive_languages: Vec<&'static str>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)] pub struct SymbolLocation { pub file: String, pub line: u32, pub column: u32 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolLocation {
+  pub file: String,
+  pub line: u32,
+  pub column: u32,
+  pub snippet: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ValidateEditReport {
   pub workspace: PathBuf,
   pub file: String, pub clean: bool, pub committed: bool, pub degraded: bool, pub introduced_error_count: usize,
@@ -128,6 +152,8 @@ pub struct ValidateEditReport {
   /// Active code-stack labels in this workspace.
   pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
+  pub safe_fixes_applied: bool,
+  pub safe_fix_edits_applied: usize,
 }
 impl ValidateEditReport {
   /// `true` when every routed server was trust-gated, so the edit was never validated (and never written).
@@ -148,6 +174,7 @@ pub struct FileEditRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MultiValidateEditReport {
   pub workspace: PathBuf,
   pub files: Vec<String>,
@@ -163,6 +190,8 @@ pub struct MultiValidateEditReport {
   pub inactive_stacks: Vec<&'static str>,
   pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
+  pub safe_fixes_applied: bool,
+  pub safe_fix_edits_applied: usize,
 }
 impl MultiValidateEditReport {
   /// `true` when every routed server was trust-gated, so the edits were never validated (and never written).
@@ -207,9 +236,61 @@ pub struct CallerLocation {
   pub line: u32,
   pub col: u32,
   pub is_test: bool,
+  pub snippet: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindSymbolItem {
+  pub name: String,
+  pub kind: &'static str,
+  pub file: String,
+  pub line: u32,
+  pub col: u32,
+  pub container: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindSymbolReport {
+  pub workspace: PathBuf,
+  pub query: String,
+  pub symbols: Vec<FindSymbolItem>,
+  pub total_symbols: usize,
+  pub truncated: bool,
+  pub workspace_symbol_supported: bool,
+  pub skipped_untrusted: Vec<&'static str>,
+  pub server_status: Vec<ServerStatus>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct InspectSymbolOptions<'a> {
+  pub include_references: bool,
+  pub max_references: usize,
+  pub cursor: Option<&'a str>,
+  pub include_callers: bool,
+  pub include_implementations: bool,
+  pub include_type_definition: bool,
+  pub include_callees: bool,
+  pub include_snippets: bool,
+}
+
+impl Default for InspectSymbolOptions<'_> {
+  fn default() -> Self {
+    Self {
+      include_references: true,
+      max_references: 15,
+      cursor: None,
+      include_callers: false,
+      include_implementations: false,
+      include_type_definition: false,
+      include_callees: false,
+      include_snippets: false,
+    }
+  }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct InspectSymbolReport {
   pub workspace: PathBuf,
   pub file: String, pub matched_line: u32, pub hover: Option<String>, pub definitions: Vec<SymbolLocation>,
@@ -217,6 +298,13 @@ pub struct InspectSymbolReport {
   pub callers: Vec<CallerLocation>,
   pub callers_supported: bool,
   pub callers_truncated: bool,
+  pub implementations: Vec<SymbolLocation>,
+  pub implementations_supported: bool,
+  pub type_definitions: Vec<SymbolLocation>,
+  pub type_definition_supported: bool,
+  pub callees: Vec<CallerLocation>,
+  pub callees_supported: bool,
+  pub callees_truncated: bool,
   /// Trust-gated servers skipped for this file.
   pub skipped_untrusted: Vec<&'static str>,
   pub inactive_stacks: Vec<&'static str>,
@@ -269,6 +357,7 @@ type SessionGroup = (RouteKey, Vec<(Target, Vec<RouteKey>)>);
 type OutcomeSlot = Option<Result<(Vec<NormalizedDiagnostic>, ServerState), KvorError>>;
 pub(crate) type FanoutOutcome = (ToolId, Result<(Vec<NormalizedDiagnostic>, ServerState), KvorError>);
 pub(crate) type UnpinnedOverlayItem = (String, PathBuf, PathBuf, &'static str, Vec<RouteKey>, FileStamp);
+type CallHierPair = (Option<Vec<LspIncomingCall>>, Option<Vec<LspOutgoingCall>>);
 
 struct PreparedMultiBatch<'a> {
   ws: PathBuf,
@@ -390,6 +479,9 @@ pub(crate) struct SessionShared {
   pub read_only: AtomicBool,
   pub tool_filter: Mutex<ToolFilter>,
   pub profiles: Mutex<HashMap<PathBuf, Arc<WorkspaceProfile>>>,
+  pub memory_budget_bytes: AtomicU64,
+  pub drvfs_cache: Mutex<HashMap<PathBuf, bool>>,
+  pub active_ws_drvfs: AtomicBool,
 }
 
 pub struct WorkspaceSession { pub(crate) inner: Arc<SessionShared>, scanner: WorkspaceScanner }
@@ -563,16 +655,34 @@ pub(crate) fn sync_or_open(h: &LspServerHandle, uri: &str, lang: &str, ver: DocV
   h.ensure_open(uri, lang, ver, text)
 }
 
-pub(crate) fn lease_key(uri: &str) -> String {
+pub(crate) fn lease_key_ci(uri: &str, case_insensitive: bool) -> String {
   let norm = norm_uri(uri);
-  if cfg!(windows) { norm.to_ascii_lowercase() } else { norm }
+  if case_insensitive { norm.to_ascii_lowercase() } else { norm }
 }
 
 impl SessionShared {
   pub(crate) fn active_workspace(&self) -> PathBuf { lk(&self.active_ws).clone() }
 
+  pub(crate) fn is_drvfs(&self, ws: &Path) -> bool {
+    if let Some(&hit) = lk(&self.drvfs_cache).get(ws) {
+      return hit;
+    }
+    let val = is_drvfs_path(ws);
+    let mut cache = lk(&self.drvfs_cache);
+    if cache.len() >= MAX_DRVFS_CACHE {
+      cache.clear();
+    }
+    cache.insert(ws.to_path_buf(), val);
+    val
+  }
+
+  pub(crate) fn is_active_ws_drvfs(&self) -> bool {
+    self.active_ws_drvfs.load(Ordering::Relaxed)
+  }
+
   fn lease_slot(&self, uri: &str) -> LeaseSlot {
-    let key = lease_key(uri);
+    let ci = cfg!(windows) || self.is_active_ws_drvfs();
+    let key = lease_key_ci(uri, ci);
     let mut m = lk(&self.leases);
     if m.len() > 4096 { m.retain(|_, s| Arc::strong_count(s) > 1 || *lk(&s.0)); }
     Arc::clone(m.entry(key).or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))))
@@ -726,23 +836,60 @@ impl SessionShared {
     computed
   }
 
+  fn prepare_eviction_snapshot(&self, to_drop: &mut Vec<PoolEntry>) -> (EvictionRegime, HashMap<RouteKey, u64>) {
+    let snapshot: Vec<(RouteKey, Option<u32>)> = {
+      let mut m = lk(&self.servers);
+      let closed: Vec<_> = m.iter().filter(|(_, e)| e.handle.is_closed()).map(|(k, _)| k.clone()).collect();
+      for ck in closed { if let Some(rm) = m.remove(&ck) { to_drop.push(rm); } }
+      m.iter().map(|(k, e)| (k.clone(), e.handle.child_pid())).collect()
+    };
+    if snapshot.is_empty() {
+      return (EvictionRegime::SlotPressure, HashMap::new());
+    }
+    let mut rss_map = HashMap::with_capacity(snapshot.len());
+    let mut pooled_rss = 0_u64;
+    for (rk, pid_opt) in snapshot {
+      let rss = pid_opt
+        .and_then(read_proc_pid_vmrss_bytes)
+        .unwrap_or_else(|| u64::from(rk.0.weight()).saturating_mul(DEFAULT_FALLBACK_WEIGHT_RSS_BYTES));
+      pooled_rss = pooled_rss.saturating_add(rss);
+      rss_map.insert(rk, rss);
+    }
+    let explicit_budget = match self.memory_budget_bytes.load(Ordering::Relaxed) {
+      0 => None,
+      b => Some(b),
+    };
+    let host_res = if explicit_budget.is_some() { HostResources::default() } else { read_host_resources() };
+    let regime = match detect_memory_pressure(&host_res, pooled_rss, explicit_budget) {
+      Some((current_bytes, budget_bytes)) => EvictionRegime::MemoryPressure { current_bytes, budget_bytes },
+      None => EvictionRegime::SlotPressure,
+    };
+    (regime, rss_map)
+  }
+
   /// `pending` lists keys of not-yet-started groups in the same call; they are evicted only as a last resort.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn acquire_lsp_with_pending(&self, ws: &Path, subroot: &Path, tool: ToolId, ext: &str, active_keys: &[RouteKey], pending: &[RouteKey], skip_replay: Option<&str>) -> Result<Arc<LspServerHandle>, KvorError> {
     if !self.trust_policy().allows(tool, subroot) { return Err(KvorError::Untrusted { tool: tool.bin_name() }); }
     let key = (tool, subroot.to_path_buf());
     let max_procs = self.max_lsp_procs.load(Ordering::Relaxed).clamp(MIN_MAX_LSP_PROCS, MAX_MAX_LSP_PROCS);
-    let mut to_drop = Vec::new();
     {
       let mut m = lk(&self.servers);
-      let closed: Vec<_> = m.iter().filter(|(_, e)| e.handle.is_closed()).map(|(k, _)| k.clone()).collect();
-      for ck in closed { if let Some(rm) = m.remove(&ck) { to_drop.push(rm); } }
-      if let Some(ex) = m.get_mut(&key) {
+      if let Some(ex) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) {
+        ex.last_used = Instant::now();
+        return Ok(Arc::clone(&ex.handle));
+      }
+    }
+    let mut to_drop = Vec::new();
+    let (regime, rss_map) = self.prepare_eviction_snapshot(&mut to_drop);
+    {
+      let mut m = lk(&self.servers);
+      if let Some(ex) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) {
         ex.last_used = Instant::now();
         let h = Arc::clone(&ex.handle);
         drop(m); drop(to_drop); return Ok(h);
       }
-      evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, &mut to_drop);
+      evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, regime, &rss_map, &mut to_drop);
     }
     drop(to_drop);
 
@@ -758,7 +905,7 @@ impl SessionShared {
     let (chosen, need_replay) = {
       let mut m = lk(&self.servers);
       if let Some(w) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) { w.last_used = Instant::now(); (Arc::clone(&w.handle), false) } else {
-        evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, &mut race_drop);
+        evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, regime, &rss_map, &mut race_drop);
         m.insert(key.clone(), PoolEntry { handle: Arc::clone(&spawned), workspace_root: ws.to_path_buf(), last_used: Instant::now() });
         (Arc::clone(&spawned), true)
       }
@@ -778,27 +925,69 @@ impl SessionShared {
   }
 }
 
-/// Evicts until `map.len() <= target_max`, maximising `(idle_ms + 1) * weight` among unpinned entries.
+fn entry_rss_bytes(k: &RouteKey, rss_map: &HashMap<RouteKey, u64>) -> u64 {
+  rss_map
+    .get(k)
+    .copied()
+    .unwrap_or_else(|| u64::from(k.0.weight()).saturating_mul(DEFAULT_FALLBACK_WEIGHT_RSS_BYTES))
+}
+
+/// Two-regime LRU eviction:
+/// - `SlotPressure`: evicts lowest-weight idle servers first (`(Reverse(weight), idle)`), preserving warm heavy servers.
+/// - `MemoryPressure`: evicts heaviest idle servers first (`(rss * (idle_ms + 1), weight, idle)`) until `sum_rss <= budget * 85 / 100`
+///   and `map.len() <= target_max`, or no evictable entries remain.
 ///
 /// Two passes keep a directory call from thrashing: first prefer entries outside `active_keys` that are also not
 /// among the call's `pending` (not-yet-started) groups; only when none remain fall back to any unpinned entry
 /// outside `active_keys`, so the pool cap still holds whenever an evictable entry exists.
-fn evict_lru_locked(map: &mut HashMap<RouteKey, PoolEntry>, target_max: usize, active_keys: &[RouteKey], pending: &[RouteKey], to_drop: &mut Vec<PoolEntry>) {
+fn evict_lru_locked(
+  map: &mut HashMap<RouteKey, PoolEntry>,
+  target_max: usize,
+  active_keys: &[RouteKey],
+  pending: &[RouteKey],
+  regime: EvictionRegime,
+  rss_map: &HashMap<RouteKey, u64>,
+  to_drop: &mut Vec<PoolEntry>,
+) {
   let now = Instant::now();
-  let eviction_score = |k: &RouteKey, e: &PoolEntry| {
-    let idle = now.saturating_duration_since(e.last_used);
-    (idle.as_millis().saturating_add(1).saturating_mul(u128::from(k.0.weight())), idle, k.0.weight())
+  let (hysteresis_target, mut sum_rss) = match regime {
+    EvictionRegime::SlotPressure => (u64::MAX, 0_u64),
+    EvictionRegime::MemoryPressure { budget_bytes, .. } => {
+      let sum = map.keys().map(|k| entry_rss_bytes(k, rss_map)).fold(0_u64, u64::saturating_add);
+      (budget_bytes.saturating_mul(85) / 100, sum)
+    }
   };
-  while map.len() > target_max {
+  let needs_eviction = |m: &HashMap<RouteKey, PoolEntry>, cur_rss: u64| -> bool {
+    m.len() > target_max
+      || matches!(regime, EvictionRegime::MemoryPressure { .. }) && cur_rss > hysteresis_target
+  };
+  while needs_eviction(map, sum_rss) {
     let evictable = |k: &RouteKey, e: &PoolEntry| !active_keys.contains(k) && Arc::strong_count(&e.handle) == 1;
-    let pick = |skip_pending: bool| {
-      map.iter()
-        .filter(|(k, e)| evictable(k, e) && !(skip_pending && pending.contains(k)))
-        .max_by_key(|(k, e)| eviction_score(k, e))
-        .map(|(k, _)| k.clone())
+    let pick = |skip_pending: bool| -> Option<RouteKey> {
+      let cands = map
+        .iter()
+        .filter(|(k, e)| evictable(k, e) && !(skip_pending && pending.contains(k)));
+      match regime {
+        EvictionRegime::SlotPressure => cands
+          .max_by_key(|(k, e)| (std::cmp::Reverse(k.0.weight()), now.saturating_duration_since(e.last_used)))
+          .map(|(k, _)| k.clone()),
+        EvictionRegime::MemoryPressure { .. } => cands
+          .max_by_key(|(k, e)| {
+            let idle = now.saturating_duration_since(e.last_used);
+            let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+            let rss = entry_rss_bytes(k, rss_map);
+            (u128::from(rss).saturating_mul(u128::from(idle_ms).saturating_add(1)), k.0.weight(), idle)
+          })
+          .map(|(k, _)| k.clone()),
+      }
     };
     let Some(victim) = pick(true).or_else(|| pick(false)) else { break };
-    if let Some(rm) = map.remove(&victim) { to_drop.push(rm); }
+    if let Some(rm) = map.remove(&victim) {
+      if matches!(regime, EvictionRegime::MemoryPressure { .. }) {
+        sum_rss = sum_rss.saturating_sub(entry_rss_bytes(&victim, rss_map));
+      }
+      to_drop.push(rm);
+    }
   }
 }
 
@@ -827,19 +1016,35 @@ impl WorkspaceSession {
       return Err(KvorError::Path(PathError::DeniedSecretPath(ws)));
     }
     let trust = TrustPolicy::load(trust_store_dir.as_deref(), None);
+    let ws_drvfs = is_drvfs_path(&ws);
+    let mut drvfs_init = HashMap::new();
+    drvfs_init.insert(ws.clone(), ws_drvfs);
     let inner = Arc::new(SessionShared {
       allowed, active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()),
       spawner, leases: Mutex::new(HashMap::new()), overlay: Mutex::new(OverlayInner::default()), overlay_cap,
-      max_lsp_procs: AtomicUsize::new(DEFAULT_MAX_LSP_PROCS), idle_ttl_override: Mutex::new(None),
+      max_lsp_procs: AtomicUsize::new(default_max_lsp_procs()), idle_ttl_override: Mutex::new(None),
       telemetry: TelemetryRecorder::new(stats_store),
       trust: Mutex::new(Arc::new(trust)), trust_store_dir: Mutex::new(trust_store_dir),
       protected_state_dirs: Mutex::new(Arc::from(protected)),
       read_only: AtomicBool::new(false),
       tool_filter: Mutex::new(ToolFilter::default()),
       profiles: Mutex::new(HashMap::new()),
+      memory_budget_bytes: AtomicU64::new(0),
+      drvfs_cache: Mutex::new(drvfs_init),
+      active_ws_drvfs: AtomicBool::new(ws_drvfs),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
     Ok(Self { inner, scanner })
+  }
+
+  #[must_use]
+  pub fn with_memory_budget_bytes(self, budget_bytes: u64) -> Self {
+    self.inner.memory_budget_bytes.store(budget_bytes, Ordering::Relaxed);
+    self
+  }
+
+  pub fn notify_activity(&self) {
+    self.scanner.wake();
   }
 
   #[must_use]
@@ -929,21 +1134,20 @@ impl WorkspaceSession {
     Ok(ValidatedWorkspacePath::resolve_allow_missing_with_protected(&self.inner.allowed, ws, c, &protected)?)
   }
 
-  pub(crate) fn active_routes_for_tools(&self, ws: &Path, canon_file: &Path, tools: &[ToolId], profile: &WorkspaceProfile) -> RouteSelection {
-    let (mut tool_cache, mut subroot_cache) = (HashMap::new(), HashMap::new());
-    self.active_routes_for_tools_cached(ws, canon_file, tools, profile, &self.inner.trust_policy(), &mut tool_cache, &mut subroot_cache)
-  }
-
-  pub(crate) fn resolve_single_file_routes(
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn resolve_single_file_routes_cached(
     &self,
     ws: &Path,
     canon_file: &Path,
     tools: &[ToolId],
     ext: &str,
     profile: &WorkspaceProfile,
+    trust: &TrustPolicy,
+    tool_cache: &mut HashMap<ToolId, bool>,
+    subroot_cache: &mut HashMap<(PathBuf, ToolId), SubrootResolution>,
     statuses: &mut BTreeMap<ToolId, ServerState>,
   ) -> Result<SingleFileRoutes, KvorError> {
-    let selection = self.active_routes_for_tools(ws, canon_file, tools, profile);
+    let selection = self.active_routes_for_tools_cached(ws, canon_file, tools, profile, trust, tool_cache, subroot_cache);
     for &tool in &selection.skipped {
       record_server_status(statuses, tool, ServerState::UntrustedSkipped);
     }
@@ -974,6 +1178,22 @@ impl WorkspaceSession {
       inactive_stacks: inactive_set.into_iter().collect(),
       active_stacks: profile.active_stack_labels(),
     })
+  }
+
+  pub(crate) fn resolve_single_file_routes(
+    &self,
+    ws: &Path,
+    canon_file: &Path,
+    tools: &[ToolId],
+    ext: &str,
+    profile: &WorkspaceProfile,
+    statuses: &mut BTreeMap<ToolId, ServerState>,
+  ) -> Result<SingleFileRoutes, KvorError> {
+    let (mut tool_cache, mut subroot_cache) = (HashMap::new(), HashMap::new());
+    self.resolve_single_file_routes_cached(
+      ws, canon_file, tools, ext, profile, &self.inner.trust_policy(),
+      &mut tool_cache, &mut subroot_cache, statuses,
+    )
   }
 
   /// Selects runnable routes for one file. Inactive tools and unanchored required-stack files are
@@ -1123,6 +1343,7 @@ impl WorkspaceSession {
   /// # Errors
   /// Returns [`KvorError`] if `candidate` escapes `AllowedRoots` or is not a directory.
   pub fn set_workspace(&self, candidate: &Path) -> Result<WorkspaceSummary, KvorError> {
+    self.notify_activity();
     validate_raw_path_with_roots(candidate, Some(&self.inner.allowed))?;
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
@@ -1131,6 +1352,8 @@ impl WorkspaceSession {
     self.inner.check_not_protected(&next)?;
     trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.inner.active_ws), next.clone());
+    let next_drvfs = self.inner.is_drvfs(&next);
+    self.inner.active_ws_drvfs.store(next_drvfs, Ordering::Relaxed);
     if prev != next {
       let old: Vec<_> = {
         let mut s = lk(&self.inner.servers);
@@ -1229,6 +1452,7 @@ impl WorkspaceSession {
   /// Returns [`KvorError`] on confinement, invalid `paths` bounds, missing tool, binary file, or LSP failure.
   #[allow(clippy::too_many_lines)]
   pub fn get_diagnostics_with(&self, paths: Option<&[PathBuf]>, single_path: Option<&Path>, opts: CallOptions<'_>) -> Result<(CheckReport, bool), KvorError> {
+    self.notify_activity();
     if paths.is_some() && single_path.is_some() {
       return Err(KvorError::EditConflict("pass either `path` or `paths`, not both".into()));
     }
@@ -1431,6 +1655,7 @@ impl WorkspaceSession {
     max_symbols: usize,
     opts: CallOptions<'_>,
   ) -> Result<FileOutlineReport, KvorError> {
+    self.notify_activity();
     let cap = max_symbols.clamp(1, MAX_OUTLINE_SYMBOLS);
     let ws = self.resolve_call_workspace(opts.workspace, &[file])?;
     trace_ws(&ws);
@@ -1527,6 +1752,214 @@ impl WorkspaceSession {
     Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.semantic[0].bin_name(), extension: ext }))
   }
 
+  /// Searches workspace symbols via active, trusted semantic LSPs (`workspace/symbol`).
+  ///
+  /// # Errors
+  /// Returns [`KvorError`] on invalid `query`, workspace confinement failure, or total LSP failure.
+  #[allow(clippy::too_many_lines)]
+  pub fn find_symbol_with(
+    &self,
+    query: &str,
+    kind_filter: Option<&str>,
+    max_results: usize,
+    opts: CallOptions<'_>,
+  ) -> Result<FindSymbolReport, KvorError> {
+    self.notify_activity();
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+      || query.len() > MAX_FIND_SYMBOL_QUERY_BYTES
+      || has_control_or_bidi(query)
+    {
+      return Err(KvorError::EditConflict("query must be 1..=128 non-control non-bidi bytes".into()));
+    }
+    let clean_query = strip_control_and_bidi(query);
+    let cap = max_results.clamp(1, MAX_FIND_SYMBOL_RESULTS);
+    let ws = self.resolve_call_workspace(opts.workspace, &[])?;
+    trace_ws(&ws);
+    let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
+    let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
+    let profile = self.inner.workspace_profile(&ws);
+    let trust = self.inner.trust_policy();
+    let protected = lk(&self.inner.protected_state_dirs).clone();
+
+    let warm_in_ws: Vec<RouteKey> = {
+      let m = lk(&self.inner.servers);
+      m.iter()
+        .filter(|((t, sr), e)| {
+          !e.handle.is_closed()
+            && t.supports_workspace_symbols()
+            && profile.active_tools.get(t).is_some_and(|a| a.is_plan_active())
+            && (e.workspace_root == ws || sr.starts_with(&ws))
+            && trust.allows(*t, sr)
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+    };
+
+    let markerless_tools = if profile.markerless_fallback {
+      Some(probe_workspace_languages(&self.inner.allowed, &ws, &protected).1)
+    } else {
+      None
+    };
+
+    let mut routes: Vec<RouteKey> = Vec::new();
+    let mut seen_tools: HashSet<ToolId> = HashSet::new();
+    for rk in warm_in_ws {
+      seen_tools.insert(rk.0);
+      routes.push(rk);
+    }
+
+    let mut skipped_tools = BTreeSet::new();
+    for tool in ToolId::ALL {
+      if !tool.supports_workspace_symbols() || seen_tools.contains(&tool) {
+        continue;
+      }
+      if !profile.active_tools.get(&tool).is_some_and(|a| a.is_plan_active()) {
+        continue;
+      }
+      if let Some(ref detected) = markerless_tools
+        && !detected.is_empty()
+        && !detected.contains(&tool)
+      {
+        continue;
+      }
+      if markerless_tools.as_ref().is_some_and(BTreeSet::is_empty) {
+        continue;
+      }
+      if !trust.allows(tool, &ws) {
+        record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped);
+        skipped_tools.insert(tool);
+        continue;
+      }
+      if self.inner.spawner.is_some() || resolve_tool(tool).is_some() {
+        routes.push((tool, ws.clone()));
+      }
+    }
+
+    let skipped_untrusted = skipped_bin_names(&skipped_tools);
+    if routes.is_empty() {
+      trace_route("-", "-", true);
+      return Ok(FindSymbolReport {
+        workspace: ws,
+        query: clean_query,
+        symbols: Vec::new(),
+        total_symbols: 0,
+        truncated: false,
+        workspace_symbol_supported: false,
+        skipped_untrusted,
+        server_status: collect_server_status(statuses),
+      });
+    }
+
+    let outcomes = self.run_across_routes(&ws, &routes, "", None, |tool, _, h| {
+      let caps = h.ensure_initialized()?;
+      wait.wait_for(tool, h);
+      let raw = h.workspace_symbols(query)?;
+      let st = if h.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+      Ok((caps.position_encoding, raw, st))
+    });
+
+    let mut ok_count = 0usize;
+    let mut supported = false;
+    let mut first_err: Option<KvorError> = None;
+    let mut raw_hits: Vec<(PositionEncoding, LspWorkspaceSymbol)> = Vec::new();
+    for (tool, res) in outcomes {
+      match res {
+        Ok((enc, sym_opt, st)) => {
+          ok_count += 1;
+          record_server_status(&mut statuses, tool, st);
+          if let Some(syms) = sym_opt {
+            supported = true;
+            for sym in syms {
+              raw_hits.push((enc, sym));
+            }
+          }
+        }
+        Err(err) => {
+          record_server_status(&mut statuses, tool, ServerState::Degraded);
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
+        }
+      }
+    }
+    if ok_count == 0 {
+      return Err(first_err.unwrap_or(KvorError::Lsp(LspError::Protocol("workspace/symbol failed"))));
+    }
+
+    trace_route(if routes.len() > 1 { "multi" } else { routes[0].0.bin_name() }, "-", true);
+    let q_lower = trimmed.to_ascii_lowercase();
+    let mut uri_cache = HashMap::new();
+    let mut overlay_cache: HashMap<String, Option<TextBuffer>> = HashMap::new();
+    let mut seen: HashSet<(String, u32, u32, String, &'static str)> = HashSet::new();
+    let mut ranked: Vec<(u8, FindSymbolItem)> = Vec::new();
+
+    for (enc, sym) in raw_hits {
+      let kind_str = symbol_kind_name(sym.kind);
+      if let Some(kf) = kind_filter
+        && kind_str != kf
+      {
+        continue;
+      }
+      let Some(vp) = self.resolve_uri_cached(&ws, &sym.uri, &mut uri_cache) else {
+        continue;
+      };
+      let name = strip_control_and_bidi(&sym.name);
+      if name.is_empty() {
+        continue;
+      }
+      let container = sym.container.map(|c| strip_control_and_bidi(&c)).filter(|c| !c.is_empty());
+      let pos = sym.range.start;
+      let buf_opt = overlay_cache
+        .entry(vp.file_uri().to_owned())
+        .or_insert_with(|| lk(&self.inner.overlay).get_truth(vp.file_uri()));
+      let (line, col) = buf_opt.as_ref().map_or(
+        (pos.line.saturating_add(1), pos.character.saturating_add(1)),
+        |b| {
+          let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
+          (l, c)
+        },
+      );
+      let file = vp.rel_slash().to_owned();
+      if !seen.insert((file.clone(), line, col, name.clone(), kind_str)) {
+        continue;
+      }
+      let name_lower = name.to_ascii_lowercase();
+      let rank = if name == trimmed {
+        0
+      } else if name_lower.starts_with(&q_lower) {
+        1
+      } else if name_lower.contains(&q_lower) {
+        2
+      } else {
+        3
+      };
+      ranked.push((rank, FindSymbolItem { name, kind: kind_str, file, line, col, container }));
+    }
+
+    ranked.sort_by(|(ra, a), (rb, b)| {
+      ra.cmp(rb)
+        .then_with(|| a.file.cmp(&b.file))
+        .then_with(|| a.line.cmp(&b.line))
+        .then_with(|| a.col.cmp(&b.col))
+        .then_with(|| a.name.cmp(&b.name))
+    });
+    let total_symbols = ranked.len();
+    let truncated = total_symbols > cap;
+    let symbols: Vec<FindSymbolItem> = ranked.into_iter().take(cap).map(|(_, it)| it).collect();
+
+    Ok(FindSymbolReport {
+      workspace: ws,
+      query: clean_query,
+      symbols,
+      total_symbols,
+      truncated,
+      workspace_symbol_supported: supported,
+      skipped_untrusted,
+      server_status: collect_server_status(statuses),
+    })
+  }
+
   /// # Errors
   /// Returns [`KvorError`] on confinement, symbol anchor miss, invalid cursor, or LSP failure.
   #[allow(clippy::too_many_arguments)]
@@ -1536,9 +1969,31 @@ impl WorkspaceSession {
 
   /// # Errors
   /// Returns [`KvorError`] on confinement, symbol anchor miss, invalid cursor, or LSP failure.
-  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+  #[allow(clippy::too_many_arguments)]
   pub fn inspect_symbol_with(&self, file: &Path, line: OneBasedLine, symbol: Option<&str>, occ: usize, col_1b: Option<u32>, inc_refs: bool, max_refs: usize, cursor: Option<&str>, include_callers: bool, opts: CallOptions<'_>) -> Result<InspectSymbolReport, KvorError> {
-    let off = match cursor { None | Some("") => 0, Some(s) => s.parse::<usize>().map_err(|_| KvorError::EditConflict("invalid cursor".into()))? };
+    self.inspect_symbol_options(
+      file,
+      line,
+      symbol,
+      occ,
+      col_1b,
+      InspectSymbolOptions {
+        include_references: inc_refs,
+        max_references: max_refs,
+        cursor,
+        include_callers,
+        ..InspectSymbolOptions::default()
+      },
+      opts,
+    )
+  }
+
+  /// # Errors
+  /// Returns [`KvorError`] on confinement, symbol anchor miss, invalid cursor, or LSP failure.
+  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+  pub fn inspect_symbol_options(&self, file: &Path, line: OneBasedLine, symbol: Option<&str>, occ: usize, col_1b: Option<u32>, inspect_opts: InspectSymbolOptions<'_>, opts: CallOptions<'_>) -> Result<InspectSymbolReport, KvorError> {
+    self.notify_activity();
+    let off = match inspect_opts.cursor { None | Some("") => 0, Some(s) => s.parse::<usize>().map_err(|_| KvorError::EditConflict("invalid cursor".into()))? };
     let ws = self.resolve_call_workspace(opts.workspace, &[file])?;
     trace_ws(&ws);
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
@@ -1553,8 +2008,11 @@ impl WorkspaceSession {
         return Ok(InspectSymbolReport {
           workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
           prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
-          callers: Vec::new(), callers_supported: false, callers_truncated: false, skipped_untrusted,
-          inactive_stacks: Vec::new(), active_stacks: Vec::new(),
+          callers: Vec::new(), callers_supported: false, callers_truncated: false,
+          implementations: Vec::new(), implementations_supported: false,
+          type_definitions: Vec::new(), type_definition_supported: false,
+          callees: Vec::new(), callees_supported: false, callees_truncated: false,
+          skipped_untrusted, inactive_stacks: Vec::new(), active_stacks: Vec::new(),
           server_status: collect_server_status(statuses),
         });
       }
@@ -1563,8 +2021,11 @@ impl WorkspaceSession {
         return Ok(InspectSymbolReport {
           workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
           prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
-          callers: Vec::new(), callers_supported: false, callers_truncated: false, skipped_untrusted: Vec::new(),
-          inactive_stacks, active_stacks,
+          callers: Vec::new(), callers_supported: false, callers_truncated: false,
+          implementations: Vec::new(), implementations_supported: false,
+          type_definitions: Vec::new(), type_definition_supported: false,
+          callees: Vec::new(), callees_supported: false, callees_truncated: false,
+          skipped_untrusted: Vec::new(), inactive_stacks, active_stacks,
           server_status: collect_server_status(statuses),
         });
       }
@@ -1589,22 +2050,55 @@ impl WorkspaceSession {
         Ok(a) => a,
         Err(e) => { trace_route(tool.bin_name(), spec.lang, true); return Err(KvorError::SymbolNotFound(e)); }
       };
-      let (uri, pos) = (vp.file_uri(), anc.lsp_pos);
-      let (hv, df, rf, ic) = thread::scope(|s| {
-        let hv_j = s.spawn(|| h.hover(uri, pos));
-        let df_j = s.spawn(|| h.goto_definition(uri, pos));
-        let rf_j = s.spawn(|| if inc_refs { h.references(uri, pos) } else { Ok(Vec::new()) });
-        let ic_j = s.spawn(|| if include_callers { h.incoming_calls(uri, pos) } else { Ok(None) });
+      let (uri, pos, h_ref) = (vp.file_uri(), anc.lsp_pos, &*h);
+      let (hv, df, rf, im, td, ch) = thread::scope(|s| {
+        let hv_j = s.spawn(move || h_ref.hover(uri, pos));
+        let df_j = s.spawn(move || h_ref.goto_definition(uri, pos));
+        let rf_j = s.spawn(move || if inspect_opts.include_references { h_ref.references(uri, pos) } else { Ok(Vec::new()) });
+        let im_j = s.spawn(move || if inspect_opts.include_implementations { h_ref.goto_implementation(uri, pos) } else { Ok(None) });
+        let td_j = s.spawn(move || if inspect_opts.include_type_definition { h_ref.goto_type_definition(uri, pos) } else { Ok(None) });
+        let ch_j = s.spawn(move || -> Result<CallHierPair, LspError> {
+          match (inspect_opts.include_callers, inspect_opts.include_callees) {
+            (false, false) => Ok((None, None)),
+            (true, false) => Ok((h_ref.incoming_calls(uri, pos)?, None)),
+            (false, true) => Ok((None, h_ref.outgoing_calls(uri, pos)?)),
+            (true, true) => {
+              let Some(item_opt) = h_ref.prepare_call_hierarchy(uri, pos)? else {
+                return Ok((None, None));
+              };
+              let Some(item) = item_opt else {
+                return Ok((Some(Vec::new()), Some(Vec::new())));
+              };
+              let (ic_r, oc_r) = thread::scope(|inner| {
+                let item_copy = item.clone();
+                let ic_i = inner.spawn(move || h_ref.incoming_calls_for_item(item_copy));
+                let oc_i = inner.spawn(move || h_ref.outgoing_calls_for_item(item));
+                (
+                  ic_i.join().unwrap_or(Err(LspError::Protocol("panic"))),
+                  oc_i.join().unwrap_or(Err(LspError::Protocol("panic"))),
+                )
+              });
+              Ok((ic_r?, oc_r?))
+            }
+          }
+        });
         (
           hv_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
           df_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
           rf_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
-          ic_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
+          im_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
+          td_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
+          ch_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
         )
       });
-      let (hover, def_locs, ref_locs, incoming_calls) = match (hv, df, rf, ic) {
-        (Ok(hv), Ok(dl), Ok(rl), Ok(ic)) => (hv, dl, rl, ic),
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+      let (hover, def_locs, ref_locs, impl_locs, tdef_locs, (incoming_calls, outgoing_calls)) = match (hv, df, rf, im, td, ch) {
+        (Ok(hv), Ok(dl), Ok(rl), Ok(im), Ok(td), Ok(ch)) => (hv, dl, rl, im, td, ch),
+        (Err(e), _, _, _, _, _)
+        | (_, Err(e), _, _, _, _)
+        | (_, _, Err(e), _, _, _)
+        | (_, _, _, Err(e), _, _)
+        | (_, _, _, _, Err(e), _)
+        | (_, _, _, _, _, Err(e)) => {
           record_server_status(&mut statuses, *tool, ServerState::Degraded);
           last_err = Some(e.into());
           continue;
@@ -1615,24 +2109,69 @@ impl WorkspaceSession {
       if hover.is_none()
         && def_locs.is_empty()
         && ref_locs.is_empty()
+        && impl_locs.as_ref().is_none_or(Vec::is_empty)
+        && tdef_locs.as_ref().is_none_or(Vec::is_empty)
         && incoming_calls.as_ref().is_none_or(Vec::is_empty)
+        && outgoing_calls.as_ref().is_none_or(Vec::is_empty)
         && idx + 1 < cands.len()
       {
-        empty_fb = Some((*tool, caps.position_encoding, anc.matched_line.get(), incoming_calls.is_some()));
+        empty_fb = Some((
+          *tool,
+          caps.position_encoding,
+          anc.matched_line.get(),
+          impl_locs.is_some(),
+          tdef_locs.is_some(),
+          incoming_calls.is_some(),
+          outgoing_calls.is_some(),
+        ));
         continue;
       }
       trace_route(tool.bin_name(), spec.lang, true);
-      let report = self.build_inspect_report(&ws, &vp, &buf, caps.position_encoding, anc.matched_line.get(), hover, &def_locs, &ref_locs, incoming_calls.as_deref(), off, max_refs);
+      let report = self.build_inspect_report(
+        &ws,
+        &vp,
+        &buf,
+        caps.position_encoding,
+        anc.matched_line.get(),
+        hover,
+        &def_locs,
+        &ref_locs,
+        impl_locs.as_deref(),
+        tdef_locs.as_deref(),
+        incoming_calls.as_deref(),
+        outgoing_calls.as_deref(),
+        off,
+        inspect_opts.max_references,
+        inspect_opts.include_snippets,
+      );
       return Ok(InspectSymbolReport {
         skipped_untrusted,
         server_status: collect_server_status(statuses),
         ..report
       });
     }
-    if let Some((tool, enc, ml, callers_sup)) = empty_fb {
+    if let Some((tool, enc, ml, impl_sup, tdef_sup, callers_sup, callees_sup)) = empty_fb {
       trace_route(tool.bin_name(), spec.lang, true);
-      let empty_calls: &[LspIncomingCall] = &[];
-      let report = self.build_inspect_report(&ws, &vp, &buf, enc, ml, None, &[], &[], callers_sup.then_some(empty_calls), off, max_refs);
+      let empty_locs: &[LspLocation] = &[];
+      let empty_in: &[LspIncomingCall] = &[];
+      let empty_out: &[LspOutgoingCall] = &[];
+      let report = self.build_inspect_report(
+        &ws,
+        &vp,
+        &buf,
+        enc,
+        ml,
+        None,
+        &[],
+        &[],
+        impl_sup.then_some(empty_locs),
+        tdef_sup.then_some(empty_locs),
+        callers_sup.then_some(empty_in),
+        callees_sup.then_some(empty_out),
+        off,
+        inspect_opts.max_references,
+        inspect_opts.include_snippets,
+      );
       return Ok(InspectSymbolReport {
         skipped_untrusted,
         server_status: collect_server_status(statuses),
@@ -1642,7 +2181,7 @@ impl WorkspaceSession {
     Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.semantic[0].bin_name(), extension: ext }))
   }
 
-  #[allow(clippy::too_many_arguments)]
+  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
   fn build_inspect_report(
     &self,
     ws: &Path,
@@ -1653,50 +2192,145 @@ impl WorkspaceSession {
     hover: Option<String>,
     def_locs: &[LspLocation],
     ref_locs: &[LspLocation],
+    impl_locs: Option<&[LspLocation]>,
+    tdef_locs: Option<&[LspLocation]>,
     incoming_calls: Option<&[LspIncomingCall]>,
+    outgoing_calls: Option<&[LspOutgoingCall]>,
     off: usize,
     max_refs: usize,
+    include_snippets: bool,
   ) -> InspectSymbolReport {
     let (mut uri_cache, mut buf_cache) = (HashMap::new(), HashMap::new());
     buf_cache.insert(vp.file_uri().to_owned(), Some(buf.clone()));
-    let definitions = self.materialize_locs(&self.dedup_raw_locs(ws, def_locs, Some(16), &mut uri_cache), enc, &mut buf_cache);
+
+    let def_dedup = self.dedup_raw_locs(ws, def_locs, Some(16), &mut uri_cache);
     let dedup_refs = self.dedup_raw_locs(ws, ref_locs, None, &mut uri_cache);
     let total = dedup_refs.len();
     let end = off.saturating_add(max_refs.clamp(1, 50)).min(total);
-    let page = self.materialize_locs(if off < total { &dedup_refs[off..end] } else { &[] }, enc, &mut buf_cache);
+    let ref_slice = if off < total { &dedup_refs[off..end] } else { &[] };
+    let impl_dedup = impl_locs.map(|ls| self.dedup_raw_locs(ws, ls, Some(16), &mut uri_cache)).unwrap_or_default();
+    let tdef_dedup = tdef_locs.map(|ls| self.dedup_raw_locs(ws, ls, Some(16), &mut uri_cache)).unwrap_or_default();
+
+    // Resolve line/col before creating SnippetReader (so buf_cache borrow ends cleanly).
+    let def_coords: Vec<(ValidatedWorkspacePath, u32, u32)> = def_dedup
+      .iter()
+      .map(|(v, p)| {
+        let (l, c) = self.resolve_line_col_cached(v, *p, enc, &mut buf_cache);
+        (v.clone(), l, c)
+      })
+      .collect();
+    let ref_coords: Vec<(ValidatedWorkspacePath, u32, u32)> = ref_slice
+      .iter()
+      .map(|(v, p)| {
+        let (l, c) = self.resolve_line_col_cached(v, *p, enc, &mut buf_cache);
+        (v.clone(), l, c)
+      })
+      .collect();
+    let impl_coords: Vec<(ValidatedWorkspacePath, u32, u32)> = impl_dedup
+      .iter()
+      .map(|(v, p)| {
+        let (l, c) = self.resolve_line_col_cached(v, *p, enc, &mut buf_cache);
+        (v.clone(), l, c)
+      })
+      .collect();
+    let tdef_coords: Vec<(ValidatedWorkspacePath, u32, u32)> = tdef_dedup
+      .iter()
+      .map(|(v, p)| {
+        let (l, c) = self.resolve_line_col_cached(v, *p, enc, &mut buf_cache);
+        (v.clone(), l, c)
+      })
+      .collect();
+
     let callers_supported = incoming_calls.is_some();
-    let (mut callers, mut callers_truncated) = (Vec::new(), false);
+    let mut caller_items: Vec<(ValidatedWorkspacePath, String, &'static str, u32, u32)> = Vec::new();
+    let mut callers_truncated = false;
     if let Some(raw_calls) = incoming_calls {
       let mut seen_callers: HashSet<(String, u32, u32, String)> = HashSet::new();
       for call in raw_calls {
         let Some(caller_vp) = self.resolve_uri_cached(ws, &call.uri, &mut uri_cache) else { continue };
+        let clean_name = strip_control_and_bidi(&call.name);
+        if clean_name.is_empty() {
+          continue;
+        }
         let pos = call.call_site.unwrap_or(call.selection_range).start;
         let (l, c) = self.resolve_line_col_cached(&caller_vp, pos, enc, &mut buf_cache);
         let rel = caller_vp.rel_slash().to_owned();
-        if seen_callers.insert((rel.clone(), l, c, call.name.clone())) {
-          if callers.len() >= MAX_CALLERS {
+        if seen_callers.insert((rel, l, c, clean_name.clone())) {
+          if caller_items.len() >= MAX_CALLERS {
             callers_truncated = true;
             break;
           }
-          callers.push(CallerLocation {
-            name: call.name.clone(),
-            kind: symbol_kind_name(call.kind),
-            file: rel.clone(),
-            line: l,
-            col: c,
-            is_test: is_test_path(&rel),
-          });
+          caller_items.push((caller_vp, clean_name, symbol_kind_name(call.kind), l, c));
         }
       }
     }
+
+    let out_supported = outgoing_calls.is_some();
+    let mut out_items: Vec<(ValidatedWorkspacePath, String, &'static str, u32, u32)> = Vec::new();
+    let mut out_truncated = false;
+    if let Some(raw_calls) = outgoing_calls {
+      let mut seen_out: HashSet<(String, u32, u32, String)> = HashSet::new();
+      for call in raw_calls {
+        let Some(callee_vp) = self.resolve_uri_cached(ws, &call.uri, &mut uri_cache) else { continue };
+        let clean_name = strip_control_and_bidi(&call.name);
+        if clean_name.is_empty() {
+          continue;
+        }
+        let pos = call.call_site.unwrap_or(call.selection_range).start;
+        let (l, c) = self.resolve_line_col_cached(&callee_vp, pos, enc, &mut buf_cache);
+        let rel = callee_vp.rel_slash().to_owned();
+        if seen_out.insert((rel, l, c, clean_name.clone())) {
+          if out_items.len() >= MAX_CALLEES {
+            out_truncated = true;
+            break;
+          }
+          out_items.push((callee_vp, clean_name, symbol_kind_name(call.kind), l, c));
+        }
+      }
+    }
+
     trace_base(buf_cache.values().flatten().fold(0_u64, |a, b| a.saturating_add(estimate_tokens_bytes(b.as_str().as_bytes()))));
+
+    let mut snippets = SnippetReader::new(self, &buf_cache);
+    let materialize = |coords: Vec<(ValidatedWorkspacePath, u32, u32)>, sr: &mut SnippetReader<'_>| -> Vec<SymbolLocation> {
+      let (mut seen, mut out) = (BTreeSet::new(), Vec::with_capacity(coords.len()));
+      for (v, l, c) in coords {
+        let rel = v.rel_slash().to_owned();
+        if seen.insert((rel.clone(), l, c)) {
+          let snippet = if include_snippets { sr.get(&v, l) } else { None };
+          out.push(SymbolLocation { file: rel, line: l, column: c, snippet });
+        }
+      }
+      out
+    };
+    let materialize_calls = |items: Vec<(ValidatedWorkspacePath, String, &'static str, u32, u32)>, sr: &mut SnippetReader<'_>| -> Vec<CallerLocation> {
+      items
+        .into_iter()
+        .map(|(v, name, kind, line, col)| {
+          let rel = v.rel_slash().to_owned();
+          let snippet = if include_snippets { sr.get(&v, line) } else { None };
+          CallerLocation { name, kind, file: rel.clone(), line, col, is_test: is_test_path(&rel), snippet }
+        })
+        .collect()
+    };
+
+    let definitions = materialize(def_coords, &mut snippets);
+    let page = materialize(ref_coords, &mut snippets);
+    let implementations = materialize(impl_coords, &mut snippets);
+    let type_definitions = materialize(tdef_coords, &mut snippets);
+    let in_calls = materialize_calls(caller_items, &mut snippets);
+    let out_calls = materialize_calls(out_items, &mut snippets);
+
     let (mut prod, mut test) = (Vec::new(), Vec::new());
     for l in page { if is_test_path(&l.file) { test.push(l); } else { prod.push(l); } }
     InspectSymbolReport {
       workspace: ws.to_path_buf(), file: vp.rel_slash().to_owned(), matched_line, hover, definitions,
       prod_references: prod, test_references: test, total_references: total,
       next_cursor: (end < total).then(|| end.to_string()),
-      callers, callers_supported, callers_truncated,
+      callers: in_calls, callers_supported, callers_truncated,
+      implementations, implementations_supported: impl_locs.is_some(),
+      type_definitions, type_definition_supported: tdef_locs.is_some(),
+      callees: out_calls, callees_supported: out_supported, callees_truncated: out_truncated,
       skipped_untrusted: Vec::new(), inactive_stacks: Vec::new(), active_stacks: Vec::new(),
       server_status: Vec::new(),
     }
@@ -1711,16 +2345,25 @@ impl WorkspaceSession {
   /// # Errors
   /// Returns [`KvorError`] on confinement, lease contention, edit conflict, read-only mode, or LSP failure.
   pub fn validate_edit_with(&self, file: &Path, edits: Option<&[HunkEdit]>, full_content: Option<&str>, write_if_clean: bool, cross_file: bool, opts: CallOptions<'_>) -> Result<ValidateEditReport, KvorError> {
-    self.validate_edit_inner_with(file, edits, full_content, write_if_clean, cross_file, None, opts)
+    self.validate_edit_with_fixes(file, edits, full_content, write_if_clean, cross_file, false, opts)
+  }
+
+  /// # Errors
+  /// Returns [`KvorError`] on confinement, lease contention, edit conflict, read-only mode, or LSP failure.
+  #[allow(clippy::too_many_arguments)]
+  pub fn validate_edit_with_fixes(&self, file: &Path, edits: Option<&[HunkEdit]>, full_content: Option<&str>, write_if_clean: bool, cross_file: bool, apply_safe_fixes: bool, opts: CallOptions<'_>) -> Result<ValidateEditReport, KvorError> {
+    self.validate_edit_inner_with(file, edits, full_content, write_if_clean, cross_file, apply_safe_fixes, None, opts)
   }
 
   #[cfg(test)]
   pub(crate) fn validate_edit_inner(&self, file: &Path, edits: Option<&[HunkEdit]>, fc: Option<&str>, write_if_clean: bool, cross_file: bool, hook: Option<&dyn Fn() -> Result<(), KvorError>>) -> Result<ValidateEditReport, KvorError> {
-    self.validate_edit_inner_with(file, edits, fc, write_if_clean, cross_file, hook, CallOptions::default())
+    self.validate_edit_inner_with(file, edits, fc, write_if_clean, cross_file, false, hook, CallOptions::default())
   }
 
   #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-  pub(crate) fn validate_edit_inner_with(&self, file: &Path, edits: Option<&[HunkEdit]>, fc: Option<&str>, write_if_clean: bool, cross_file: bool, hook: Option<&dyn Fn() -> Result<(), KvorError>>, opts: CallOptions<'_>) -> Result<ValidateEditReport, KvorError> {
+  pub(crate) fn validate_edit_inner_with(&self, file: &Path, edits: Option<&[HunkEdit]>, fc: Option<&str>, write_if_clean: bool, cross_file: bool, apply_safe_fixes: bool, hook: Option<&dyn Fn() -> Result<(), KvorError>>, opts: CallOptions<'_>) -> Result<ValidateEditReport, KvorError> {
+    self.notify_activity();
+    if apply_safe_fixes && !write_if_clean { return Err(KvorError::EditConflict("apply_safe_fixes requires write_if_clean: true".into())); }
     if write_if_clean && self.is_read_only() { return Err(KvorError::ReadOnly); }
     if edits.is_some_and(|e| !e.is_empty()) == fc.is_some() { return Err(KvorError::EditConflict("pass `edits` or `full_content`".into())); }
     let ws = self.resolve_call_workspace(opts.workspace, &[file])?;
@@ -1745,6 +2388,7 @@ impl WorkspaceSession {
           resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted,
           inactive_stacks: Vec::new(), active_stacks: Vec::new(),
           server_status: collect_server_status(statuses),
+          safe_fixes_applied: false, safe_fix_edits_applied: 0,
         });
       }
       SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
@@ -1754,6 +2398,7 @@ impl WorkspaceSession {
           resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted: Vec::new(),
           inactive_stacks, active_stacks,
           server_status: collect_server_status(statuses),
+          safe_fixes_applied: false, safe_fix_edits_applied: 0,
         });
       }
     };
@@ -1912,21 +2557,46 @@ impl WorkspaceSession {
     // ADR 0003 §3.5: clean needs >= 1 validator and zero introduced errors. A degraded run (an allowed server
     // failed) is additionally never reported clean, so `committed` keeps requiring `!degraded` as well.
     let (clean, mut committed) = (!validated_by.is_empty() && !degraded && introduced_error_count == 0, false);
+    let (mut safe_fixes_applied, mut safe_fix_edits_applied) = (false, 0usize);
+    let mut final_buf = pbuf;
     if write_if_clean && clean {
-      atomic_write_file(vp.canonical(), pbuf.as_str().as_bytes())?;
+      let mut commit_ver = if can_parallel { sv } else { lk(&self.inner.overlay).next_ver(&lease.uri) };
+      if apply_safe_fixes {
+        let (fx_buf, last_sent_ver, applied, fx_edits) = self.apply_safe_fixes_inside_single_lease(
+          &ws, &vp, &spec, &ext, &routes, &mut lease, base_opt.as_ref(), &base_diags,
+          &final_buf, commit_ver, cross_file, &extras,
+        );
+        final_buf = fx_buf;
+        safe_fixes_applied = applied;
+        safe_fix_edits_applied = fx_edits;
+        if let Some(e) = lk(&self.inner.overlay).docs.get_mut(&lease.uri)
+          && e.version.get() < last_sent_ver.get()
+        {
+          e.version = last_sent_ver;
+        }
+        commit_ver = if can_parallel {
+          last_sent_ver
+        } else {
+          let next = lk(&self.inner.overlay).next_ver(&lease.uri);
+          if next.get() <= last_sent_ver.get() { last_sent_ver.next() } else { next }
+        };
+        if let RollbackMode::Restore { ver, .. } = &mut lease.rb {
+          *ver = commit_ver.next();
+        }
+      }
+      atomic_write_file(vp.canonical(), final_buf.as_str().as_bytes())?;
       let st = stat_stamp(vp.canonical())?;
-      let commit_ver = if can_parallel { sv } else { lk(&self.inner.overlay).next_ver(&lease.uri) };
       if can_parallel {
         for h in &lease.handles { let _ = h.did_save(&lease.uri); }
       } else {
         for (t, sr) in &routes {
-          if let Some(w) = self.inner.peek_warm_server(*t, sr) { let _ = w.sync_document(&lease.uri, spec.lang, commit_ver, pbuf.as_str()); let _ = w.did_save(&lease.uri); }
+          if let Some(w) = self.inner.peek_warm_server(*t, sr) { let _ = w.sync_document(&lease.uri, spec.lang, commit_ver, final_buf.as_str()); let _ = w.did_save(&lease.uri); }
         }
       }
       let was_pinned = lease.pinned;
       lease.pinned = false; lease.committed = true; committed = true;
       self.mut_ov(|ov| {
-        ov.upsert(vp.file_uri().to_owned(), vp.canonical().to_path_buf(), ws.clone(), spec.lang, routes, pbuf, st, commit_ver, false);
+        ov.upsert(vp.file_uri().to_owned(), vp.canonical().to_path_buf(), ws.clone(), spec.lang, routes, final_buf, st, commit_ver, false);
         if was_pinned { ov.unpin(&lease.uri, None); }
       });
     }
@@ -1936,7 +2606,144 @@ impl WorkspaceSession {
       resolved_count, pre_existing_count, introduced_diagnostics: intro, validated_by, skipped_untrusted,
       inactive_stacks: Vec::new(), active_stacks: Vec::new(),
       server_status: collect_server_status(statuses),
+      safe_fixes_applied, safe_fix_edits_applied,
     })
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn apply_safe_fixes_inside_single_lease(
+    &self,
+    ws: &Path,
+    vp: &ValidatedWorkspacePath,
+    spec: &RouteSpec,
+    ext: &str,
+    routes: &[RouteKey],
+    lease: &mut SpeculativeLease<'_>,
+    base_opt: Option<&TextBuffer>,
+    base_diags: &[NormalizedDiagnostic],
+    spec_buf: &TextBuffer,
+    spec_ver: DocVersion,
+    cross_file: bool,
+    extras: &HashMap<String, TextBuffer>,
+  ) -> (TextBuffer, DocVersion, bool, usize) {
+    let (cand_opt, max_sent_ver) = self.compute_safe_fix_candidate(
+      ws, vp, spec, ext, routes, Some(&mut lease.handles), spec_buf, spec_ver,
+    );
+    let Some((cand_buf, n_ed)) = cand_opt else {
+      return (spec_buf.clone(), max_sent_ver, false, 0);
+    };
+    let verify_ver = max_sent_ver.next();
+    let rb_ver = verify_ver.next();
+    let recheck_extra = Mutex::new(extras.clone());
+    let mut recheck_raw = Vec::new();
+    let mut recheck_ok = true;
+    for (t, sr) in routes {
+      let single = [(*t, sr.clone())];
+      let h_res = if let Some(existing) = lease.handles.iter().find(|h| !h.is_closed() && self.inner.peek_warm_server(*t, sr).is_some_and(|w| Arc::ptr_eq(h, &w))) {
+        Ok(Arc::clone(existing))
+      } else {
+        self.inner.acquire_lsp(ws, sr, *t, ext, &single, None).inspect(|h| {
+          if !lease.handles.iter().any(|x| Arc::ptr_eq(x, h)) {
+            lease.handles.push(Arc::clone(h));
+          }
+        })
+      };
+      let Ok(h) = h_res else { recheck_ok = false; break };
+      if let Ok(ds) = self.harvest_spec_for_server(ws, vp, spec.lang, verify_ver, &cand_buf, *t, sr, &h, cross_file, &recheck_extra) {
+        recheck_raw.extend(ds);
+      } else {
+        recheck_ok = false;
+        break;
+      }
+    }
+    if recheck_ok {
+      let recheck_diags = merge_and_dedup_diagnostics(recheck_raw);
+      let recheck_extras = recheck_extra.into_inner().unwrap_or_else(PoisonError::into_inner);
+      let (re_intro, _, _) = classify_diagnostic_delta(vp.rel_slash(), base_opt, base_diags, &cand_buf, &recheck_diags, &recheck_extras);
+      let intro_errs = re_intro.iter().filter(|d| d.severity == DiagSeverity::Error).count();
+      if intro_errs == 0 {
+        return (cand_buf, verify_ver, true, n_ed);
+      }
+    }
+    for h in &lease.handles {
+      let _ = h.sync_document(vp.file_uri(), spec.lang, rb_ver, spec_buf.as_str());
+    }
+    (spec_buf.clone(), rb_ver, false, 0)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn compute_safe_fix_candidate(
+    &self,
+    ws: &Path,
+    vp: &ValidatedWorkspacePath,
+    spec: &RouteSpec,
+    ext: &str,
+    routes: &[RouteKey],
+    mut lease_handles: Option<&mut Vec<Arc<LspServerHandle>>>,
+    start_buf: &TextBuffer,
+    start_ver: DocVersion,
+  ) -> (Option<(TextBuffer, usize)>, DocVersion) {
+    let fixer_cands = reorder_routes(routes, spec.fixer);
+    let mut ver_cursor = start_ver;
+    for fk in &fixer_cands {
+      let single = [fk.clone()];
+      let h = if let Some(w) = self.inner.peek_warm_server(fk.0, &fk.1) {
+        w
+      } else if let Ok(h) = self.inner.acquire_lsp(ws, &fk.1, fk.0, ext, &single, None) {
+        h
+      } else {
+        continue;
+      };
+      if let Some(handles) = lease_handles.as_deref_mut()
+        && !handles.iter().any(|x| Arc::ptr_eq(x, &h))
+      {
+        handles.push(Arc::clone(&h));
+      }
+      ver_cursor = ver_cursor.next();
+      let Ok(caps) = h.sync_document(vp.file_uri(), spec.lang, ver_cursor, start_buf.as_str()) else {
+        continue;
+      };
+      let enc = caps.position_encoding;
+      let mut cur_buf = start_buf.clone();
+      let mut n_ed = 0usize;
+      let full_rng = LspRange {
+        start: LspPosition { line: 0, character: 0 },
+        end: cur_buf.byte_offset_to_lsp(cur_buf.as_str().len(), enc),
+      };
+      if let Ok(ca) = h.code_action_edits(vp.file_uri(), full_rng)
+        && !ca.is_empty()
+        && let Ok(next) = apply_lsp_text_edits(&cur_buf, enc, &ca)
+        && next != cur_buf.as_str()
+      {
+        n_ed = n_ed.saturating_add(ca.len());
+        cur_buf = TextBuffer::from_string(next);
+        ver_cursor = ver_cursor.next();
+        if h.sync_document(vp.file_uri(), spec.lang, ver_cursor, cur_buf.as_str()).is_err() {
+          ver_cursor = ver_cursor.next();
+          let _ = h.sync_document(vp.file_uri(), spec.lang, ver_cursor, start_buf.as_str());
+          return (None, ver_cursor);
+        }
+      }
+      if let Ok(fm) = h.formatting_edits(vp.file_uri())
+        && !fm.is_empty()
+        && let Ok(next) = apply_lsp_text_edits(&cur_buf, enc, &fm)
+        && next != cur_buf.as_str()
+      {
+        n_ed = n_ed.saturating_add(fm.len());
+        cur_buf = TextBuffer::from_string(next);
+        ver_cursor = ver_cursor.next();
+        if h.sync_document(vp.file_uri(), spec.lang, ver_cursor, cur_buf.as_str()).is_err() {
+          ver_cursor = ver_cursor.next();
+          let _ = h.sync_document(vp.file_uri(), spec.lang, ver_cursor, start_buf.as_str());
+          return (None, ver_cursor);
+        }
+      }
+      if cur_buf.as_str() != start_buf.as_str() {
+        return (Some((cur_buf, n_ed)), ver_cursor);
+      }
+      return (None, ver_cursor);
+    }
+    (None, ver_cursor)
   }
 
   /// Validates `1..=8` files together under deterministic per-URI locks and optionally commits them atomically.
@@ -1951,37 +2758,55 @@ impl WorkspaceSession {
     cross_file: bool,
     opts: CallOptions<'_>,
   ) -> Result<MultiValidateEditReport, KvorError> {
+    self.validate_edits_with_fixes(changes, write_if_clean, cross_file, false, opts)
+  }
+
+  /// Validates `1..=8` files together under deterministic per-URI locks, optionally applying safe fixes and committing atomically.
+  ///
+  /// # Errors
+  /// Returns [`KvorError`] on confinement, duplicate paths, invalid bounds, read-only mode, lease contention,
+  /// TOCTOU disk changes, [`KvorError::PartialCommit`], or total LSP failure.
+  pub fn validate_edits_with_fixes(
+    &self,
+    changes: &[FileEditRequest],
+    write_if_clean: bool,
+    cross_file: bool,
+    apply_safe_fixes: bool,
+    opts: CallOptions<'_>,
+  ) -> Result<MultiValidateEditReport, KvorError> {
     #[cfg(test)]
-    return self.validate_edits_inner_with(changes, write_if_clean, cross_file, None, None, opts);
+    return self.validate_edits_inner_with(changes, write_if_clean, cross_file, apply_safe_fixes, None, None, opts);
     #[cfg(not(test))]
-    return self.validate_edits_inner_with(changes, write_if_clean, cross_file, None, opts);
+    return self.validate_edits_inner_with(changes, write_if_clean, cross_file, apply_safe_fixes, None, opts);
   }
 
   #[cfg(test)]
-  #[allow(clippy::type_complexity)]
+  #[allow(clippy::type_complexity, clippy::too_many_arguments)]
   pub(crate) fn validate_edits_inner_with(
     &self,
     changes: &[FileEditRequest],
     write_if_clean: bool,
     cross_file: bool,
+    apply_safe_fixes: bool,
     hook: Option<&dyn Fn() -> Result<(), KvorError>>,
     rename_hook: Option<&dyn Fn(usize, &Path) -> io::Result<()>>,
     opts: CallOptions<'_>,
   ) -> Result<MultiValidateEditReport, KvorError> {
-    self.validate_edits_core(changes, write_if_clean, cross_file, hook, rename_hook, opts)
+    self.validate_edits_core(changes, write_if_clean, cross_file, apply_safe_fixes, hook, rename_hook, opts)
   }
 
   #[cfg(not(test))]
-  #[allow(clippy::type_complexity)]
+  #[allow(clippy::type_complexity, clippy::too_many_arguments)]
   pub(crate) fn validate_edits_inner_with(
     &self,
     changes: &[FileEditRequest],
     write_if_clean: bool,
     cross_file: bool,
+    apply_safe_fixes: bool,
     hook: Option<&dyn Fn() -> Result<(), KvorError>>,
     opts: CallOptions<'_>,
   ) -> Result<MultiValidateEditReport, KvorError> {
-    self.validate_edits_core(changes, write_if_clean, cross_file, hook, None, opts)
+    self.validate_edits_core(changes, write_if_clean, cross_file, apply_safe_fixes, hook, None, opts)
   }
 
   #[allow(clippy::too_many_lines, clippy::too_many_arguments, clippy::type_complexity)]
@@ -1990,10 +2815,15 @@ impl WorkspaceSession {
     changes: &[FileEditRequest],
     write_if_clean: bool,
     cross_file: bool,
+    apply_safe_fixes: bool,
     hook: Option<&dyn Fn() -> Result<(), KvorError>>,
     rename_hook: Option<&dyn Fn(usize, &Path) -> io::Result<()>>,
     opts: CallOptions<'_>,
   ) -> Result<MultiValidateEditReport, KvorError> {
+    self.notify_activity();
+    if apply_safe_fixes && !write_if_clean {
+      return Err(KvorError::EditConflict("apply_safe_fixes requires write_if_clean: true".into()));
+    }
     if write_if_clean && self.is_read_only() {
       return Err(KvorError::ReadOnly);
     }
@@ -2020,6 +2850,8 @@ impl WorkspaceSession {
         inactive_stacks,
         active_stacks,
         server_status: collect_server_status(statuses),
+        safe_fixes_applied: false,
+        safe_fix_edits_applied: 0,
       });
     }
 
@@ -2057,6 +2889,8 @@ impl WorkspaceSession {
         inactive_stacks: Vec::new(),
         active_stacks: Vec::new(),
         server_status: collect_server_status(statuses),
+        safe_fixes_applied: false,
+        safe_fix_edits_applied: 0,
       });
     }
 
@@ -2080,7 +2914,7 @@ impl WorkspaceSession {
       _guards: guards,
     };
 
-    let items = self.materialize_multi_items(&ws, &prepared, &mut lease)?;
+    let mut items = self.materialize_multi_items(&ws, &prepared, &mut lease)?;
     let extra_buffers = Mutex::new(HashMap::new());
     let can_parallel = unique_routes.len() <= self.max_lsp_procs();
     let mut validated_tools: Vec<ToolId> = Vec::with_capacity(unique_routes.len());
@@ -2122,7 +2956,15 @@ impl WorkspaceSession {
       && server_status.iter().all(|s| matches!(s.state, ServerState::Ready | ServerState::UntrustedSkipped));
 
     let mut committed = false;
+    let (mut safe_fixes_applied, mut safe_fix_edits_applied) = (false, 0usize);
     if can_commit {
+      if apply_safe_fixes {
+        let (applied, edits_n) = self.apply_safe_fixes_inside_multi_lease(
+          &ws, &mut items, &unique_routes, &mut lease, &base_diags, &extras, cross_file, &wait,
+        );
+        safe_fixes_applied = applied;
+        safe_fix_edits_applied = edits_n;
+      }
       self.commit_staged_multi_files(&ws, &items, &mut lease, can_parallel, rename_hook)?;
       committed = true;
     }
@@ -2150,7 +2992,158 @@ impl WorkspaceSession {
       inactive_stacks: Vec::new(),
       active_stacks: Vec::new(),
       server_status,
+      safe_fixes_applied,
+      safe_fix_edits_applied,
     })
+  }
+
+  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+  fn apply_safe_fixes_inside_multi_lease(
+    &self,
+    ws: &Path,
+    items: &mut [MultiMaterializedItem],
+    unique_routes: &[(RouteKey, Vec<usize>)],
+    lease: &mut MultiSpeculativeLease<'_>,
+    base_diags: &[NormalizedDiagnostic],
+    extras: &HashMap<String, TextBuffer>,
+    cross_file: bool,
+    wait: &SharedWaitDeadline,
+  ) -> (bool, usize) {
+    let mut cand_bufs: Vec<(Option<TextBuffer>, DocVersion)> = Vec::with_capacity(items.len());
+    let mut total_edits = 0usize;
+    let mut any_changed = false;
+    for (idx, it) in items.iter().enumerate() {
+      let start_ver = it.spec_ver;
+      let (cand_opt, max_sent_ver) = self.compute_safe_fix_candidate(
+        ws, &it.vp, &it.spec, &it.ext, &it.routes, Some(&mut lease.entries[idx].handles), &it.spec_buf, start_ver,
+      );
+      if let Some((cbuf, ned)) = cand_opt {
+        total_edits = total_edits.saturating_add(ned);
+        any_changed = true;
+        cand_bufs.push((Some(cbuf), max_sent_ver));
+      } else {
+        cand_bufs.push((None, max_sent_ver));
+      }
+    }
+    if !any_changed {
+      for (idx, it) in items.iter_mut().enumerate() {
+        let max_sent = cand_bufs[idx].1;
+        if it.spec_ver.get() < max_sent.get() {
+          it.spec_ver = max_sent;
+          it.rb_ver = max_sent.next();
+          if let RollbackMode::Restore { ver, .. } = &mut lease.entries[idx].rb
+            && ver.get() <= max_sent.get()
+          {
+            *ver = max_sent.next();
+          }
+          if let Some(e) = lk(&self.inner.overlay).docs.get_mut(it.vp.file_uri())
+            && e.version.get() < max_sent.get()
+          {
+            e.version = max_sent;
+          }
+        }
+      }
+      return (false, 0);
+    }
+
+    let mut verify_items: Vec<MultiMaterializedItem> = items
+      .iter()
+      .enumerate()
+      .map(|(idx, it)| {
+        let (cand_opt, max_sent) = &cand_bufs[idx];
+        let spec_buf = cand_opt.as_ref().unwrap_or(&it.spec_buf).clone();
+        let spec_ver = max_sent.next();
+        if let RollbackMode::Restore { ver, .. } = &mut lease.entries[idx].rb {
+          *ver = spec_ver.next();
+        }
+        MultiMaterializedItem {
+          vp: it.vp.clone(),
+          exists: it.exists,
+          spec: it.spec,
+          ext: it.ext.clone(),
+          routes: it.routes.clone(),
+          orig_stamp: it.orig_stamp,
+          base_buf: it.base_buf.clone(),
+          base_ver: it.base_ver,
+          spec_ver,
+          rb_ver: spec_ver.next(),
+          spec_buf,
+          updated: it.updated,
+          has_full_content: it.has_full_content,
+        }
+      })
+      .collect();
+
+    let recheck_extra = Mutex::new(extras.clone());
+    let mut recheck_raw = Vec::new();
+    let mut recheck_ok = true;
+    for (rk, grp) in unique_routes {
+      let ext = grp.first().map_or("", |&i| verify_items[i].ext.as_str());
+      let single = [rk.clone()];
+      let Ok(h) = self.inner.acquire_lsp(ws, &rk.1, rk.0, ext, &single, None) else {
+        recheck_ok = false;
+        break;
+      };
+      for &idx in grp {
+        if !lease.entries[idx].handles.iter().any(|x| Arc::ptr_eq(x, &h)) {
+          lease.entries[idx].handles.push(Arc::clone(&h));
+        }
+      }
+      let svers: Vec<(usize, DocVersion)> = grp.iter().map(|&i| (i, verify_items[i].spec_ver)).collect();
+      if let Ok(ds) = self.harvest_multi_spec_for_server(
+        ws, &verify_items, &svers, rk.0, &rk.1, &h, cross_file, false, &recheck_extra, wait,
+      ) {
+        recheck_raw.extend(ds);
+      } else {
+        recheck_ok = false;
+        break;
+      }
+    }
+
+    if recheck_ok {
+      let recheck_diags = merge_and_dedup_diagnostics(recheck_raw);
+      let recheck_extras = recheck_extra.into_inner().unwrap_or_else(PoisonError::into_inner);
+      let mut base_targets = HashMap::with_capacity(verify_items.len());
+      let mut spec_targets = HashMap::with_capacity(verify_items.len());
+      for it in &verify_items {
+        if let Some(ref b) = it.base_buf {
+          base_targets.insert(it.vp.rel_slash(), b);
+        }
+        spec_targets.insert(it.vp.rel_slash(), &it.spec_buf);
+      }
+      let (re_intro, _, _) = classify_diagnostic_delta_multi(&base_targets, &spec_targets, base_diags, &recheck_diags, &recheck_extras);
+      if re_intro.iter().filter(|d| d.severity == DiagSeverity::Error).count() == 0 {
+        for (dst, src) in items.iter_mut().zip(verify_items.drain(..)) {
+          dst.spec_buf = src.spec_buf;
+          dst.spec_ver = src.spec_ver;
+          dst.rb_ver = src.rb_ver;
+          if let Some(e) = lk(&self.inner.overlay).docs.get_mut(dst.vp.file_uri())
+            && e.version.get() < dst.spec_ver.get()
+          {
+            e.version = dst.spec_ver;
+          }
+        }
+        return (true, total_edits);
+      }
+    }
+
+    for (idx, it) in items.iter_mut().enumerate() {
+      let rb = verify_items[idx].spec_ver.next();
+      it.spec_ver = rb;
+      it.rb_ver = rb.next();
+      if let Some(e) = lk(&self.inner.overlay).docs.get_mut(it.vp.file_uri())
+        && e.version.get() < rb.get()
+      {
+        e.version = rb;
+      }
+      if let RollbackMode::Restore { ver, .. } = &mut lease.entries[idx].rb {
+        *ver = rb.next();
+      }
+      for h in &lease.entries[idx].handles {
+        let _ = h.sync_document(it.vp.file_uri(), it.spec.lang, rb, it.spec_buf.as_str());
+      }
+    }
+    (false, 0)
   }
 
   fn prepare_multi_edit_items<'a>(
@@ -2186,9 +3179,10 @@ impl WorkspaceSession {
     let mut seen_uris: HashSet<String> = HashSet::with_capacity(changes.len());
     let mut out = Vec::with_capacity(changes.len());
 
+    let ci = cfg!(windows) || self.inner.is_drvfs(&ws);
     for req in changes {
       let (vp, exists) = self.res_allow_missing(&ws, &req.file)?;
-      let lock_key = lease_key(vp.file_uri());
+      let lock_key = lease_key_ci(vp.file_uri(), ci);
       if !seen_uris.insert(lock_key.clone()) {
         return Err(KvorError::EditConflict(format!("duplicate path in `changes`: `{}`", vp.rel_slash())));
       }
@@ -2663,7 +3657,8 @@ impl WorkspaceSession {
       let commit_ver = if can_parallel {
         it.spec_ver
       } else {
-        lk(&self.inner.overlay).next_ver(it.vp.file_uri())
+        let next = lk(&self.inner.overlay).next_ver(it.vp.file_uri());
+        if next.get() <= it.spec_ver.get() { it.spec_ver.next() } else { next }
       };
       if can_parallel {
         for h in &lease.entries[idx].handles {
@@ -2835,9 +3830,16 @@ impl WorkspaceSession {
   }
 
   fn resolve_line_col_cached(&self, vp: &ValidatedWorkspacePath, pos: LspPosition, enc: PositionEncoding, buf_cache: &mut HashMap<String, Option<TextBuffer>>) -> (u32, u32) {
+    const MAX_LINE_COL_LOAD_BYTES: u64 = 256 * 1024;
     let b_opt = buf_cache.entry(vp.file_uri().to_owned()).or_insert_with(|| {
-      if let Some(b) = lk(&self.inner.overlay).get_truth(vp.file_uri()) { trace_hit(true); Some(b) }
-      else { read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false)) }
+      if let Some(b) = lk(&self.inner.overlay).get_truth(vp.file_uri()) {
+        trace_hit(true);
+        Some(b)
+      } else if fs::symlink_metadata(vp.canonical()).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_LINE_COL_LOAD_BYTES) {
+        read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false))
+      } else {
+        None
+      }
     });
     b_opt.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
       let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
@@ -2856,17 +3858,123 @@ impl WorkspaceSession {
     }
     out
   }
+}
 
-  fn materialize_locs(&self, items: &[(ValidatedWorkspacePath, LspPosition)], enc: PositionEncoding, buf_cache: &mut HashMap<String, Option<TextBuffer>>) -> Vec<SymbolLocation> {
-    let (mut seen, mut out) = (BTreeSet::new(), Vec::with_capacity(items.len()));
-    for (vp, start) in items {
-      let (l, c) = self.resolve_line_col_cached(vp, *start, enc, buf_cache);
-      if seen.insert((vp.rel_slash().to_owned(), l, c)) {
-        out.push(SymbolLocation { file: vp.rel_slash().to_owned(), line: l, column: c });
+struct SnippetReader<'a> {
+  sess: &'a WorkspaceSession,
+  buf_cache: &'a HashMap<String, Option<TextBuffer>>,
+  cold_opens: usize,
+  line_cache: HashMap<(String, u32), Option<String>>,
+}
+
+impl<'a> SnippetReader<'a> {
+  fn new(sess: &'a WorkspaceSession, buf_cache: &'a HashMap<String, Option<TextBuffer>>) -> Self {
+    Self { sess, buf_cache, cold_opens: 0, line_cache: HashMap::new() }
+  }
+
+  fn get(&mut self, vp: &ValidatedWorkspacePath, line_1b: u32) -> Option<String> {
+    if line_1b == 0 {
+      return None;
+    }
+    let key = (vp.file_uri().to_owned(), line_1b);
+    if let Some(hit) = self.line_cache.get(&key) {
+      return hit.clone();
+    }
+    let val = if let Some(buf) = self.buf_cache.get(vp.file_uri()).and_then(Option::as_ref) {
+      slice_buf_snippet(buf, line_1b)
+    } else if let Some(buf) = lk(&self.sess.inner.overlay).get_truth(vp.file_uri()) {
+      slice_buf_snippet(&buf, line_1b)
+    } else {
+      read_bounded_snippet_file(vp.canonical(), line_1b, &mut self.cold_opens)
+    };
+    self.line_cache.insert(key, val.clone());
+    val
+  }
+}
+
+fn slice_buf_snippet(buf: &TextBuffer, line_1b: u32) -> Option<String> {
+  let idx = usize::try_from(line_1b.checked_sub(1)?).ok()?;
+  let (s, e) = buf.line_bounds(idx)?;
+  Some(format_snippet(&buf.as_str()[s..e]))
+}
+
+fn format_snippet(raw: &str) -> String {
+  let clean = strip_control_and_bidi(raw.trim());
+  if clean.len() <= MAX_SNIPPET_BYTES {
+    return clean;
+  }
+  let mut cut = MAX_SNIPPET_BYTES.saturating_sub(3);
+  while cut > 0 && !clean.is_char_boundary(cut) {
+    cut -= 1;
+  }
+  let mut out = clean[..cut].to_owned();
+  out.push_str("...");
+  out
+}
+
+pub(crate) fn read_bounded_snippet_file(path: &Path, line_1b: u32, cold_opens: &mut usize) -> Option<String> {
+  if line_1b == 0 || *cold_opens >= MAX_COLD_SNIPPET_OPENS {
+    return None;
+  }
+  let meta = fs::symlink_metadata(path).ok()?;
+  if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+    return None;
+  }
+  *cold_opens += 1;
+  let file = File::open(path).ok()?;
+  let mut reader = BufReader::with_capacity(8 * 1024, file);
+  let mut cur_line = 1_u32;
+  let mut scanned = 0_u64;
+  let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+
+  loop {
+    let fresh = reader.buffer().is_empty();
+    let buf = match reader.fill_buf() {
+      Ok([]) => break,
+      Ok(b) => b,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+      Err(_) => return None,
+    };
+    if fresh && buf.contains(&0) {
+      return None;
+    }
+    let nl_pos = buf.iter().position(|&b| b == b'\n');
+    let chunk_len = nl_pos.map_or(buf.len(), |p| p + 1);
+    let chunk = &buf[..chunk_len];
+    scanned = scanned.saturating_add(chunk_len as u64);
+    if scanned > MAX_SNIPPET_READ_BYTES {
+      return None;
+    }
+    if cur_line == line_1b {
+      let text_part = nl_pos.map_or(chunk, |p| &chunk[..p]);
+      let take = text_part.len().min(MAX_SNIPPET_LINE_BYTES.saturating_sub(line_buf.len()));
+      line_buf.extend_from_slice(&text_part[..take]);
+    }
+    reader.consume(chunk_len);
+    if nl_pos.is_some() {
+      if cur_line == line_1b {
+        break;
+      }
+      cur_line = cur_line.saturating_add(1);
+      if cur_line > line_1b {
+        break;
       }
     }
-    out
   }
+  if cur_line != line_1b {
+    return None;
+  }
+  while line_buf.last() == Some(&b'\r') {
+    line_buf.pop();
+  }
+  let text = match std::str::from_utf8(&line_buf) {
+    Ok(s) => s,
+    Err(e) if e.error_len().is_none() && line_buf.len() == MAX_SNIPPET_LINE_BYTES => {
+      std::str::from_utf8(&line_buf[..e.valid_up_to()]).ok()?
+    }
+    Err(_) => return None,
+  };
+  Some(format_snippet(text))
 }
 impl Drop for WorkspaceSession { fn drop(&mut self) { self.shutdown(); } }
 
@@ -2926,6 +4034,7 @@ pub fn apply_lsp_text_edits(buf: &TextBuffer, enc: PositionEncoding, edits: &[Ls
   let pt = |p: LspPosition| (p.line, p.character);
   let mut sp: Vec<(ByteSpan, usize, &str)> = Vec::with_capacity(edits.len());
   for (i, e) in edits.iter().enumerate() {
+    if e.new_text.as_bytes().contains(&0) { return Err(KvorError::EditConflict("NUL byte".into())); }
     if pt(e.range.start) > pt(e.range.end) { return Err(KvorError::EditConflict("inverted range".into())); }
     let (s, end) = (buf.lsp_to_byte_offset(e.range.start, enc), buf.lsp_to_byte_offset(e.range.end, enc));
     if s > end || end > src.len() { return Err(KvorError::EditConflict("out-of-bounds range".into())); }
@@ -2943,7 +4052,8 @@ pub fn apply_lsp_text_edits(buf: &TextBuffer, enc: PositionEncoding, edits: &[Ls
 }
 
 /// # Errors
-/// Returns [`KvorError::EditConflict`] on empty `old_text`, > 128 hunks, missing match, ambiguity, or > 10 MiB.
+/// Returns [`KvorError::EditConflict`] or [`KvorError::EditConflictWithHint`] on empty `old_text`,
+/// > 128 hunks, missing match, ambiguity, or > 10 MiB.
 pub fn apply_hunk_edits(src: &str, edits: &[HunkEdit]) -> Result<String, KvorError> {
   if edits.is_empty() { return Err(KvorError::EditConflict("empty edits".into())); }
   if edits.len() > MAX_HUNK_EDITS { return Err(KvorError::EditConflict(format!("exceeds {MAX_HUNK_EDITS} edits"))); }
@@ -2955,9 +4065,14 @@ pub fn apply_hunk_edits(src: &str, edits: &[HunkEdit]) -> Result<String, KvorErr
     let mut it = cur.match_indices(&h.old_text).map(|(p, _)| p);
     let pos = if let Some(o) = h.occurrence {
       if o > cur.len() { return Err(KvorError::EditConflict(format!("hunk #{idx} occurrence {o} missing"))); }
-      it.nth(o).ok_or_else(|| KvorError::EditConflict(format!("hunk #{idx} occurrence {o} missing")))?
+      let Some(p) = it.nth(o) else {
+        return Err(hunk_miss_err(&cur, &h.old_text, format!("hunk #{idx} occurrence {o} missing")));
+      };
+      p
     } else {
-      let first = it.next().ok_or_else(|| KvorError::EditConflict(format!("hunk #{idx} not found")))?;
+      let Some(first) = it.next() else {
+        return Err(hunk_miss_err(&cur, &h.old_text, format!("hunk #{idx} not found")));
+      };
       if it.next().is_some() { return Err(KvorError::EditConflict(format!("hunk #{idx} ambiguous"))); }
       first
     };
@@ -2966,6 +4081,161 @@ pub fn apply_hunk_edits(src: &str, edits: &[HunkEdit]) -> Result<String, KvorErr
     cur.replace_range(pos..pos + h.old_text.len(), &h.new_text);
   }
   Ok(cur)
+}
+
+fn hunk_miss_err(src: &str, old_text: &str, message: String) -> KvorError {
+  if let Some((closest_line, snippet)) = closest_match_hint(src, old_text) {
+    KvorError::EditConflictWithHint { message, closest_line, snippet }
+  } else {
+    KvorError::EditConflict(message)
+  }
+}
+
+fn collapse_ws_lower(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len().min(256));
+  let mut prev_ws = true;
+  for ch in raw.chars() {
+    if ch.is_whitespace() {
+      if !prev_ws {
+        out.push(' ');
+        prev_ws = true;
+      }
+    } else {
+      for lc in ch.to_lowercase() {
+        out.push(lc);
+      }
+      prev_ws = false;
+    }
+  }
+  if out.ends_with(' ') {
+    out.pop();
+  }
+  out
+}
+
+const MAX_HINT_LINE_SCAN_BYTES: usize = 1024;
+const MAX_NEEDLE_TOKENS: usize = 16;
+const MAX_LINE_TOKENS: usize = 64;
+
+fn slice_utf8_at_most(s: &str, max_bytes: usize) -> &str {
+  if s.len() <= max_bytes {
+    return s;
+  }
+  let mut cut = max_bytes;
+  while cut > 0 && !s.is_char_boundary(cut) {
+    cut -= 1;
+  }
+  &s[..cut]
+}
+
+fn collect_needle_tokens(needle: &str) -> Vec<&str> {
+  let mut out = Vec::new();
+  for tok in needle.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+    if tok.len() >= 3 && !out.iter().any(|existing: &&str| existing.eq_ignore_ascii_case(tok)) {
+      out.push(tok);
+      if out.len() >= MAX_NEEDLE_TOKENS {
+        break;
+      }
+    }
+  }
+  out
+}
+
+fn closest_match_hint(src: &str, old_text: &str) -> Option<(u32, String)> {
+  let needle_raw = old_text.lines().map(str::trim).find(|l| !l.is_empty())?;
+  let needle = slice_utf8_at_most(needle_raw, 128);
+  if needle.is_empty() {
+    return None;
+  }
+  let needle_ws = collapse_ws_lower(needle);
+  let needle_tokens = collect_needle_tokens(needle);
+
+  let mut best_score = (0_u8, 0_usize);
+  let mut best_idx = 0usize;
+  let mut prev_line: Option<&str> = None;
+  let mut best_window: [Option<&str>; 3] = [None, None, None];
+  let mut best_after_needed: u8 = 0;
+
+  for (idx, raw_line) in src.lines().take(MAX_HINT_SCAN_LINES + 1).enumerate() {
+    if best_after_needed > 0 {
+      let slot = if best_idx == 0 {
+        3 - usize::from(best_after_needed)
+      } else {
+        2
+      };
+      best_window[slot] = Some(raw_line);
+      best_after_needed -= 1;
+    }
+    if idx >= MAX_HINT_SCAN_LINES {
+      break;
+    }
+    let trimmed_full = raw_line.trim();
+    if trimmed_full.is_empty() {
+      prev_line = Some(raw_line);
+      continue;
+    }
+    let bounded = slice_utf8_at_most(trimmed_full, MAX_HINT_LINE_SCAN_BYTES);
+    let score = if trimmed_full.len() <= MAX_HINT_LINE_SCAN_BYTES && bounded == needle {
+      (3_u8, needle.len())
+    } else {
+      let line_ws = collapse_ws_lower(bounded);
+      if !needle_ws.is_empty()
+        && (line_ws.contains(&needle_ws) || (line_ws.len() >= 4 && needle_ws.contains(&line_ws)))
+      {
+        (2_u8, needle_ws.len().min(line_ws.len()))
+      } else if !needle_tokens.is_empty() {
+        let mut matched_mask = 0_u32;
+        for tok in bounded
+          .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+          .filter(|t| t.len() >= 3)
+          .take(MAX_LINE_TOKENS)
+        {
+          if let Some(pos) = needle_tokens.iter().position(|nt| tok.eq_ignore_ascii_case(nt)) {
+            matched_mask |= 1_u32 << pos;
+          }
+        }
+        let shared = matched_mask.count_ones() as usize;
+        (u8::from(shared > 0), shared)
+      } else {
+        (0, 0)
+      }
+    };
+    if score > best_score {
+      best_score = score;
+      best_idx = idx;
+      if idx == 0 {
+        best_window = [Some(raw_line), None, None];
+        best_after_needed = 2;
+      } else {
+        best_window = [prev_line, Some(raw_line), None];
+        best_after_needed = 1;
+      }
+    }
+    prev_line = Some(raw_line);
+  }
+  if best_score.0 == 0 {
+    return None;
+  }
+  let start = best_idx.saturating_sub(1);
+  let mut snippet = String::new();
+  for (off, raw_line) in best_window.into_iter().flatten().enumerate() {
+    if !snippet.is_empty() {
+      snippet.push('\n');
+    }
+    let ln = start + off + 1;
+    let clean = strip_control_and_bidi(slice_utf8_at_most(raw_line, MAX_HINT_LINE_SCAN_BYTES));
+    let _ = write!(snippet, "{ln:>4} | {clean}");
+  }
+  if snippet.len() > MAX_EDIT_HINT_BYTES {
+    let mut c = MAX_EDIT_HINT_BYTES.saturating_sub(3);
+    while c > 0 && !snippet.is_char_boundary(c) {
+      c -= 1;
+    }
+    snippet.truncate(c);
+    snippet.push_str("...");
+  }
+  let closest_line = u32::try_from(best_idx + 1).unwrap_or(u32::MAX);
+  Some((closest_line, snippet))
 }
 
 fn stage_atomic_tmp_file(
@@ -3435,7 +4705,8 @@ mod tests {
     assert!(lk(&pool2.inner.servers).keys().any(|(t, _)| *t == ToolId::RustAnalyzer));
     thread::sleep(Duration::from_millis(10));
     let _ = pool2.get_diagnostics_with(None, Some(Path::new("Main.go")), no_wait)?;
-    assert!(!lk(&pool2.inner.servers).keys().any(|(t, _)| *t == ToolId::RustAnalyzer));
+    assert!(lk(&pool2.inner.servers).keys().any(|(t, _)| *t == ToolId::RustAnalyzer), "weight-2 RustAnalyzer must survive slot pressure over weight-1 Python servers");
+    assert!(!lk(&pool2.inner.servers).keys().any(|(t, _)| matches!(t, ToolId::Ruff | ToolId::Ty)));
 
     thread::sleep(Duration::from_millis(35));
     pool2.scan_once();
@@ -3559,10 +4830,10 @@ mod tests {
     let mut map: HashMap<RouteKey, PoolEntry> = [pending_old, idle_new, own].into_iter().collect();
     let mut dropped = Vec::new();
 
-    evict_lru_locked(&mut map, 2, std::slice::from_ref(&own_key), std::slice::from_ref(&pending_key), &mut dropped);
+    evict_lru_locked(&mut map, 2, std::slice::from_ref(&own_key), std::slice::from_ref(&pending_key), EvictionRegime::SlotPressure, &HashMap::new(), &mut dropped);
     assert!(map.contains_key(&pending_key) && map.contains_key(&own_key) && !map.contains_key(&idle_key), "a pending group's warm server must outlive a higher-score idle one");
 
-    evict_lru_locked(&mut map, 1, std::slice::from_ref(&own_key), std::slice::from_ref(&pending_key), &mut dropped);
+    evict_lru_locked(&mut map, 1, std::slice::from_ref(&own_key), std::slice::from_ref(&pending_key), EvictionRegime::SlotPressure, &HashMap::new(), &mut dropped);
     assert_eq!(map.len(), 1, "fallback pass must still enforce the pool cap");
     assert!(map.contains_key(&own_key));
     drop(dropped);
@@ -3896,6 +5167,7 @@ mod tests {
       &[good_a.clone(), FileEditRequest { file: PathBuf::from("new_c.py"), edits: None, full_content: Some("c = 1\n".into()) }],
       true,
       false,
+      false,
       Some(&|| {
         fs::write(ws1.join("a.py"), "def f(x, y): return x + y # ext\n").map_err(|e| KvorError::Io(PathBuf::new(), e))
       }),
@@ -3911,6 +5183,7 @@ mod tests {
     let part = sess.validate_edits_inner_with(
       &[good_a.clone(), FileEditRequest { file: PathBuf::from("new_d.py"), edits: None, full_content: Some("d = 1\n".into()) }],
       true,
+      false,
       false,
       None,
       Some(&|idx, _| if idx == 1 { Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected")) } else { Ok(()) }),
@@ -3934,6 +5207,7 @@ mod tests {
       let _ = sess.validate_edits_inner_with(
         &[good_a.clone(), FileEditRequest { file: PathBuf::from("new_p.py"), edits: None, full_content: Some("p = 1\n".into()) }],
         true,
+        false,
         false,
         Some(&|| panic!("boom")),
         None,
@@ -4550,6 +5824,312 @@ mod tests {
     assert_eq!(sum_go.detected_languages, vec!["go"]);
     assert!(sum_go.inactive_languages.contains(&"rust"));
     assert_eq!(sess.active_workspace_profile().detected_stack_labels(), vec!["go"]);
+
+    sess.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn two_regime_lru_slot_vs_memory_pressure_and_active_guard() -> Result<(), Box<dyn std::error::Error>> {
+    let entry = |tool: ToolId, dir: &str, idle_secs: u64| -> Result<(RouteKey, PoolEntry), KvorError> {
+      let subroot = std::env::temp_dir().join(dir);
+      let handle = Arc::new(quiet_mock_handle(tool, &subroot, "file:///m")?);
+      let last_used = Instant::now().checked_sub(Duration::from_secs(idle_secs)).unwrap_or_else(Instant::now);
+      Ok(((tool, subroot.clone()), PoolEntry { handle, workspace_root: subroot, last_used }))
+    };
+
+    // Regime A: SlotPressure evicts weight-1 (tvek, idle 5s) before weight-2 (rust-analyzer, idle 60s)
+    let (ra, tv, go) = (
+      entry(ToolId::RustAnalyzer, "ra-slot", 60)?,
+      entry(ToolId::Tvek, "tv-slot", 5)?,
+      entry(ToolId::Gopls, "go-slot", 1)?,
+    );
+    let (ra_key, tv_key, go_key) = (ra.0.clone(), tv.0.clone(), go.0.clone());
+    let mut map: HashMap<RouteKey, PoolEntry> = [ra, tv, go].into_iter().collect();
+    let mut dropped = Vec::new();
+    evict_lru_locked(&mut map, 2, std::slice::from_ref(&go_key), &[], EvictionRegime::SlotPressure, &HashMap::new(), &mut dropped);
+    assert!(map.contains_key(&ra_key) && map.contains_key(&go_key) && !map.contains_key(&tv_key));
+
+    // Regime B: MemoryPressure evicts heavy RSS * idle server first until sum_rss <= budget * 85 / 100
+    let (ra2, tv2, go2) = (
+      entry(ToolId::RustAnalyzer, "ra-mem", 10)?,
+      entry(ToolId::Tvek, "tv-mem", 60)?,
+      entry(ToolId::Gopls, "go-mem", 1)?,
+    );
+    let (ra2_k, tv2_k, go2_k) = (ra2.0.clone(), tv2.0.clone(), go2.0.clone());
+    let mut mem_map: HashMap<RouteKey, PoolEntry> = [ra2, tv2, go2].into_iter().collect();
+    let mib = 1024_u64 * 1024;
+    let rss_map: HashMap<RouteKey, u64> = [
+      (ra2_k.clone(), 800 * mib),
+      (tv2_k.clone(), 50 * mib),
+      (go2_k.clone(), 400 * mib),
+    ].into_iter().collect();
+    let go2_pinned = Arc::clone(&mem_map.get(&go2_k).ok_or("go2")?.handle);
+    let mut mem_dropped = Vec::new();
+    // budget = 1000 MiB -> hysteresis target = 850 MiB; total = 1250 MiB -> evicts ra2 (800 MiB) leaving 450 MiB <= 850 MiB;
+    // strong_count > 1 protects go2 even if budget were smaller.
+    evict_lru_locked(
+      &mut mem_map,
+      10,
+      &[],
+      &[],
+      EvictionRegime::MemoryPressure { current_bytes: 1250 * mib, budget_bytes: 1000 * mib },
+      &rss_map,
+      &mut mem_dropped,
+    );
+    assert!(!mem_map.contains_key(&ra2_k), "heavy RSS server must evict first under memory pressure");
+    assert!(mem_map.contains_key(&tv2_k) && mem_map.contains_key(&go2_k));
+    drop(go2_pinned);
+    drop(mem_dropped);
+    drop(dropped);
+    Ok(())
+  }
+
+  #[test]
+  fn edit_conflict_closest_match_hint_and_bounded_snippet_reader() -> Result<(), Box<dyn std::error::Error>> {
+    let src = "fn alpha() {}\nfn compute_total(items: &[u32]) -> u32 {\n    items.iter().sum()\n}\nfn omega() {}\n";
+    let miss = apply_hunk_edits(src, &[HunkEdit {
+      old_text: "fn compute_total(items: &[u64]) -> u64 {\n    items.iter().sum()\n}".into(),
+      new_text: "fn noop() {}".into(),
+      occurrence: None,
+    }]);
+    match miss {
+      Err(KvorError::EditConflictWithHint { closest_line, snippet, .. }) => {
+        assert_eq!(closest_line, 2);
+        assert!(snippet.contains("compute_total") && snippet.len() <= MAX_EDIT_HINT_BYTES);
+      }
+      other => return Err(format!("expected EditConflictWithHint, got {other:?}").into()),
+    }
+
+    // Bounded single-pass closest_match_hint on huge single-line minified text (caps line scan <= 1024B)
+    let mut huge_line = String::from("fn compute_total(items: &[u32]) ");
+    for _ in 0..50_000 {
+      huge_line.push_str("ident_tok ");
+    }
+    let hint_huge = closest_match_hint(&huge_line, "fn compute_total(items: &[u64])").ok_or("huge line hint")?;
+    assert_eq!(hint_huge.0, 1);
+    assert!(hint_huge.1.len() <= MAX_EDIT_HINT_BYTES);
+
+    // apply_lsp_text_edits rejects NUL bytes
+    let tb = TextBuffer::from_string("fn a() {}\n".into());
+    assert!(matches!(
+      apply_lsp_text_edits(
+        &tb,
+        PositionEncoding::Utf8,
+        &[LspTextEdit {
+          range: LspRange { start: LspPosition { line: 0, character: 0 }, end: LspPosition { line: 0, character: 0 } },
+          new_text: "bad\0".into(),
+        }],
+      ),
+      Err(KvorError::EditConflict(_))
+    ));
+
+    // Bounded cold snippet reader on a 9 MiB file (target at line 500) + symlink rejection + UTF-8 cap
+    let tmp = Tmp::new("snip")?;
+    let big = tmp.0.join("huge.rs");
+    let mut content = String::with_capacity(9 * 1024 * 1024);
+    for idx in 1..=550 {
+      if idx == 500 {
+        let _ = writeln!(content, "    pub fn target_line_{}() {{}}", "x".repeat(200));
+      } else {
+        content.push_str("// filler line\n");
+      }
+    }
+    while content.len() < 9 * 1024 * 1024 {
+      content.push_str("// tail padding\n");
+    }
+    fs::write(&big, &content)?;
+    let mut opens = 0usize;
+    let snip = read_bounded_snippet_file(&big, 500, &mut opens).ok_or("expected snippet at line 500")?;
+    assert_eq!(opens, 1);
+    assert!(snip.starts_with("pub fn target_line_") && snip.len() <= MAX_SNIPPET_BYTES && snip.ends_with("..."));
+
+    // Control & bidi chars stripped + multi-byte UTF-8 boundary safe
+    let dirty = tmp.0.join("dirty.rs");
+    fs::write(&dirty, format!("  let s = \"\x1b[31m\u{202E}{}\";\n", "🦀".repeat(60)))?;
+    let cleaned = read_bounded_snippet_file(&dirty, 1, &mut opens).ok_or("expected cleaned snippet")?;
+    assert!(cleaned.len() <= MAX_SNIPPET_BYTES && !cleaned.contains('\x1b') && !cleaned.contains('\u{202E}'));
+
+    // NUL byte rejected
+    let bin = tmp.0.join("bin.rs");
+    fs::write(&bin, b"fn ok() {}\n\0binary\n")?;
+    assert!(read_bounded_snippet_file(&bin, 1, &mut opens).is_none());
+
+    // Symlink rejected by cold snippet reader
+    let sym = tmp.0.join("sym.rs");
+    #[cfg(windows)] let sym_ok = std::os::windows::fs::symlink_file(&dirty, &sym).is_ok();
+    #[cfg(unix)] let sym_ok = std::os::unix::fs::symlink(&dirty, &sym).is_ok();
+    if sym_ok {
+      assert!(read_bounded_snippet_file(&sym, 1, &mut opens).is_none());
+    }
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn find_symbol_inspect_extensions_and_validate_edit_with_safe_fixes() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new("slice3")?;
+    let ws = tmp.0.join("ws");
+    let outside = tmp.0.join("outside.rs");
+    fs::create_dir_all(ws.join("src"))?;
+    fs::create_dir_all(ws.join(".git"))?;
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"s3\"\nversion = \"0.1.0\"\n")?;
+    fs::write(ws.join("src/lib.rs"), "pub fn Compute() { helper(); }\npub fn helper() {}\n")?;
+    fs::write(ws.join("src/other.rs"), "pub fn ComputePrefix() {}\npub fn my_Compute_fn() {}\n")?;
+    fs::write(ws.join(".env"), "SECRET=1\n")?;
+    fs::write(ws.join(".git/config"), "[core]\n")?;
+    fs::write(&outside, "pub fn SecretOutside() {}\n")?;
+
+    let spawns: Arc<Mutex<Vec<ToolId>>> = Arc::new(Mutex::new(Vec::new()));
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let fix_introduces_err = Arc::new(AtomicBool::new(false));
+    let (sp_log, prep_cnt, fix_err_flag) = (Arc::clone(&spawns), Arc::clone(&prep_calls), Arc::clone(&fix_introduces_err));
+
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, root| {
+      lk(&sp_log).push(tool);
+      let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+      let (mut sr, mut sw) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)));
+      let (wsc, pc, fe) = (subroot.to_path_buf(), Arc::clone(&prep_cnt), Arc::clone(&fix_err_flag));
+      let out_f = outside.clone();
+      thread::spawn(move || {
+        let (mut wb, mut rb, mut docs) = (Vec::new(), Vec::new(), HashMap::<String, String>::new());
+        let rng = |l: u32| obj([("start", obj([("line", l.into()), ("character", 0.into())])), ("end", obj([("line", l.into()), ("character", 3.into())]))]);
+        while let Ok(Some(m)) = read_content_length_frame(&mut sr, &mut rb) {
+          let meth = m.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+          if let Some(p) = m.get("params")
+            && let Some(td) = p.get("textDocument")
+            && let Some(u) = td.get("uri").and_then(JsonValue::as_str)
+            && let Some(t) = td.get("text").or_else(|| p.get("contentChanges").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text"))).and_then(JsonValue::as_str)
+          {
+            docs.insert(u.to_owned(), t.to_owned());
+          }
+          let Some(id) = m.get("id").cloned() else { continue };
+          let uri = m.get("params").and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(JsonValue::as_str).unwrap_or("").to_owned();
+          let txt = docs.get(&uri).cloned().unwrap_or_default();
+          let lib_u = path_to_file_uri(&wsc.join("src/lib.rs")).unwrap_or_default();
+          let other_u = path_to_file_uri(&wsc.join("src/other.rs")).unwrap_or_default();
+          let env_u = path_to_file_uri(&wsc.join(".env")).unwrap_or_default();
+          let git_u = path_to_file_uri(&wsc.join(".git/config")).unwrap_or_default();
+          let out_u = path_to_file_uri(&out_f).unwrap_or_default();
+
+          let res = match meth.as_str() {
+            "initialize" => parse_json(r#"{"capabilities":{"positionEncoding":"utf-8","diagnosticProvider":true,"workspaceSymbolProvider":true,"hoverProvider":true,"definitionProvider":true,"implementationProvider":true,"typeDefinitionProvider":true,"referencesProvider":true,"callHierarchyProvider":true,"codeActionProvider":true,"documentFormattingProvider":true}}"#).unwrap_or(JsonValue::Null),
+            "workspace/symbol" => JsonValue::Array(vec![
+              obj([("name", "my_Compute_fn".into()), ("kind", 12.into()), ("location", obj([("uri", other_u.clone().into()), ("range", rng(1))]))]),
+              obj([("name", "ComputePrefix".into()), ("kind", 12.into()), ("location", obj([("uri", other_u.clone().into()), ("range", rng(0))]))]),
+              obj([("name", "Compute".into()), ("kind", 12.into()), ("location", obj([("uri", lib_u.clone().into()), ("range", rng(0))]))]),
+              obj([("name", "ComputeSecret".into()), ("kind", 12.into()), ("location", obj([("uri", env_u.into()), ("range", rng(0))]))]),
+              obj([("name", "ComputeGit".into()), ("kind", 12.into()), ("location", obj([("uri", git_u.into()), ("range", rng(0))]))]),
+              obj([("name", "ComputeOutside".into()), ("kind", 12.into()), ("location", obj([("uri", out_u.into()), ("range", rng(0))]))]),
+            ]),
+            "textDocument/hover" => obj([("contents", "fn Compute()".into())]),
+            "textDocument/definition" => JsonValue::Array(vec![obj([("uri", lib_u.clone().into()), ("range", rng(0))])]),
+            "textDocument/implementation" => JsonValue::Array(vec![obj([("uri", other_u.clone().into()), ("range", rng(0))])]),
+            "textDocument/typeDefinition" => JsonValue::Array(vec![obj([("uri", other_u.clone().into()), ("range", rng(1))])]),
+            "textDocument/references" | "textDocument/formatting" => JsonValue::Array(Vec::new()),
+            "textDocument/prepareCallHierarchy" => {
+              pc.fetch_add(1, Ordering::SeqCst);
+              JsonValue::Array(vec![obj([("name", "Compute".into()), ("kind", 12.into()), ("uri", lib_u.clone().into()), ("range", rng(0)), ("selectionRange", rng(0))])])
+            }
+            "callHierarchy/incomingCalls" => JsonValue::Array(vec![
+              obj([("from", obj([("name", "caller_ok".into()), ("kind", 12.into()), ("uri", other_u.clone().into()), ("range", rng(0)), ("selectionRange", rng(0))])), ("fromRanges", JsonValue::Array(vec![rng(0)]))]),
+            ]),
+            "callHierarchy/outgoingCalls" => JsonValue::Array(vec![
+              obj([("to", obj([("name", "helper".into()), ("kind", 12.into()), ("uri", lib_u.into()), ("range", rng(1)), ("selectionRange", rng(1))])), ("fromRanges", JsonValue::Array(vec![rng(0)]))]),
+              obj([("to", obj([("name", "leak".into()), ("kind", 12.into()), ("uri", out_u.into()), ("range", rng(0)), ("selectionRange", rng(0))])), ("fromRanges", JsonValue::Array(vec![rng(0)]))]),
+            ]),
+            "textDocument/codeAction" => match txt.find("NEEDS_FIX") {
+              Some(_) => {
+                let replacement = if fe.load(Ordering::SeqCst) { "BROKEN_BY_FIX" } else { "FIXED_CLEAN" };
+                JsonValue::Array(vec![obj([("kind", "source.fixAll".into()), ("edit", obj([("changes", obj([(uri.as_str(), JsonValue::Array(vec![obj([("range", rng(0)), ("newText", format!("pub fn ok() {{ /* {replacement} */ }}\n").into())])]))]))]))])])
+              }
+              None => JsonValue::Array(Vec::new()),
+            },
+            "textDocument/diagnostic" => {
+              let mut items = Vec::new();
+              if txt.contains("BROKEN_BY_FIX") {
+                items.push(obj([("range", rng(0)), ("severity", 1.into()), ("code", "E999".into()), ("message", "fix broke code".into())]));
+              }
+              obj([("kind", "full".into()), ("items", JsonValue::Array(items))])
+            }
+            "shutdown" => { let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb); break; }
+            _ => JsonValue::Null,
+          };
+          let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+        }
+      });
+      Ok(LspServerHandle::from_io(LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/m"), Vec::new(), root, subroot.to_path_buf()), ChR(rx2, Cursor::new(Vec::new())), ChW(tx1))?)
+    });
+
+    // Untrusted workspace: find_symbol never spawns RustAnalyzer and reports skipped_untrusted
+    let untrusted = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&spawner), 1 << 20)?
+      .with_trust_policy(TrustPolicy::untrusted());
+    let fs_ut = untrusted.find_symbol_with("Compute", None, 20, CallOptions::default())?;
+    assert!(fs_ut.symbols.is_empty() && fs_ut.skipped_untrusted == vec!["rust-analyzer"] && lk(&spawns).is_empty());
+    untrusted.shutdown();
+
+    // Trusted workspace: find_symbol filters secret/outside URIs & ranks exact > prefix > substring
+    let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, spawner, 1 << 20)?
+      .with_trust_policy(TrustPolicy::for_cli_root(&ws)?);
+    let fs_rep = sess.find_symbol_with("Compute", Some("function"), 20, CallOptions::default())?;
+    assert!(fs_rep.workspace_symbol_supported);
+    let names: Vec<&str> = fs_rep.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["Compute", "ComputePrefix", "my_Compute_fn"]);
+
+    // inspect_symbol with implementations, type_definition, callees, callers, snippets -> prepareCallHierarchy called ONCE!
+    let irep = sess.inspect_symbol_options(
+      Path::new("src/lib.rs"),
+      OneBasedLine::new(1).ok_or("l1")?,
+      Some("Compute"),
+      0,
+      None,
+      InspectSymbolOptions {
+        include_references: false,
+        max_references: 10,
+        cursor: None,
+        include_callers: true,
+        include_implementations: true,
+        include_type_definition: true,
+        include_callees: true,
+        include_snippets: true,
+      },
+      CallOptions::default(),
+    )?;
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1, "shared prepareCallHierarchy must execute once");
+    assert!(irep.implementations_supported && irep.implementations.len() == 1);
+    assert!(irep.type_definition_supported && irep.type_definitions.len() == 1);
+    assert!(irep.callees_supported && irep.callees.len() == 1 && irep.callees[0].name == "helper");
+    assert!(irep.definitions[0].snippet.as_deref().is_some_and(|s| s.contains("Compute")));
+    assert!(irep.callees[0].snippet.as_deref().is_some_and(|s| s.contains("helper")));
+
+    // validate_edit(apply_safe_fixes: true) clean commit + fallback when safe fix introduces error
+    let ve_clean = sess.validate_edit_with_fixes(
+      Path::new("src/lib.rs"),
+      None,
+      Some("NEEDS_FIX\n"),
+      true,
+      false,
+      true,
+      CallOptions::default(),
+    )?;
+    assert!(ve_clean.clean && ve_clean.committed && ve_clean.safe_fixes_applied && ve_clean.safe_fix_edits_applied == 1);
+    assert!(fs::read_to_string(ws.join("src/lib.rs"))?.contains("FIXED_CLEAN"));
+
+    fix_introduces_err.store(true, Ordering::SeqCst);
+    let ve_fallback = sess.validate_edit_with_fixes(
+      Path::new("src/lib.rs"),
+      None,
+      Some("NEEDS_FIX\n"),
+      true,
+      false,
+      true,
+      CallOptions::default(),
+    )?;
+    assert!(ve_fallback.clean && ve_fallback.committed && !ve_fallback.safe_fixes_applied);
+    assert_eq!(fs::read_to_string(ws.join("src/lib.rs"))?, "NEEDS_FIX\n");
+
+    // Batch apply_safe_fixes rejects path escape before any file mutation
+    assert!(sess.apply_safe_fixes_batch_with(&[PathBuf::from("src/lib.rs"), PathBuf::from("../outside.rs")], true, CallOptions::default()).is_err());
 
     sess.shutdown();
     Ok(())

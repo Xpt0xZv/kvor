@@ -34,6 +34,8 @@ pub const PROGRESS_TOKEN_TTL: Duration = Duration::from_secs(120);
 pub const COLD_START_GRACE: Duration = Duration::from_millis(150);
 pub const MAX_SYMBOL_TREE_DEPTH: usize = 32;
 pub const MAX_RAW_DOCUMENT_SYMBOLS: usize = 4_096;
+pub const MAX_RAW_WORKSPACE_SYMBOLS: usize = 256;
+pub const MAX_RAW_LOCATIONS: usize = 32;
 pub const MAX_RAW_INCOMING_CALLS: usize = 256;
 pub const MAX_SYMBOL_NAME_BYTES: usize = 256;
 
@@ -75,7 +77,9 @@ fn spawn_t(n: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>,
 pub struct ServerCapabilities {
   pub position_encoding: PositionEncoding, pub diagnostic_provider: bool,
   pub workspace_diagnostic_provider: bool,
+  pub workspace_symbol_provider: bool,
   pub hover_provider: bool, pub definition_provider: bool, pub references_provider: bool,
+  pub implementation_provider: bool, pub type_definition_provider: bool,
   pub code_action_provider: bool, pub formatting_provider: bool,
   pub document_symbol_provider: bool, pub call_hierarchy_provider: bool,
 }
@@ -95,6 +99,24 @@ pub struct LspIncomingCall {
   pub uri: String,
   pub selection_range: LspRange,
   pub call_site: Option<LspRange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspOutgoingCall {
+  pub name: String,
+  pub kind: u8,
+  pub uri: String,
+  pub selection_range: LspRange,
+  pub call_site: Option<LspRange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LspWorkspaceSymbol {
+  pub name: String,
+  pub kind: u8,
+  pub uri: String,
+  pub range: LspRange,
+  pub container: Option<String>,
 }
 
 #[must_use]
@@ -143,7 +165,8 @@ pub struct LspTextEdit { pub range: LspRange, pub new_text: String }
 pub struct LspSpawnConfig {
   pub server_name: String, pub executable: PathBuf, pub args: Vec<String>,
   pub root_uri: String, pub workspace_dir: PathBuf, pub init_timeout: Duration,
-  pub rpc_timeout: Duration, pub circuit_breaker: Arc<Mutex<CircuitBreaker>>,
+  pub rpc_timeout: Duration, pub heavy_rpc_timeout: Duration,
+  pub circuit_breaker: Arc<Mutex<CircuitBreaker>>,
   /// Variables exported to the child after `scrub_command_env`.
   pub env_set: Vec<(String, String)>,
   /// Variables stripped from the child after `scrub_command_env` (case-insensitive on Windows).
@@ -157,9 +180,17 @@ impl LspSpawnConfig {
     Self {
       server_name: name.into(), executable: exe, args, root_uri: root_uri.into(), workspace_dir: ws,
       init_timeout: Duration::from_secs(20), rpc_timeout: Duration::from_secs(5),
+      heavy_rpc_timeout: Duration::from_secs(5),
       circuit_breaker: Arc::new(Mutex::new(CircuitBreaker::default())), env_set: Vec::new(), env_remove: Vec::new(),
       initialization_options: None,
     }
+  }
+
+  /// Sets the timeout used for heavy RPCs (`references`, `callHierarchy`, `workspace/symbol`, `workspace/diagnostic`).
+  #[must_use]
+  pub fn with_heavy_rpc_timeout(mut self, timeout: Duration) -> Self {
+    self.heavy_rpc_timeout = timeout;
+    self
   }
 
   /// Replaces the environment overrides with the given static `(set, remove)` tables.
@@ -273,7 +304,7 @@ impl Shared {
 
 pub struct LspServerHandle {
   cfg: LspSpawnConfig, next_id: AtomicU64, w_tx: Option<SyncSender<Option<JsonValue>>>, s_tx: SyncSender<(bool, SyncSender<()>)>,
-  sh: Arc<Shared>, stopped: AtomicBool, sup_join: Option<JoinHandle<()>>, joins: Vec<JoinHandle<()>>,
+  sh: Arc<Shared>, child_pid: Option<u32>, stopped: AtomicBool, sup_join: Option<JoinHandle<()>>, joins: Vec<JoinHandle<()>>,
 }
 
 impl LspServerHandle {
@@ -283,10 +314,11 @@ impl LspServerHandle {
     if let Err(r) = lk(&cfg.circuit_breaker).check(Instant::now()) { return Err(LspError::CircuitOpen(r.as_millis())); }
     if !valid_exe(&cfg.executable) { return Err(LspError::InvalidExecutable(cfg.executable)); }
     let mut ch = Self::build_command(&cfg).spawn().map_err(LspError::SpawnFailed)?;
+    let child_pid = Some(ch.id());
     let (Some(si), Some(so), Some(se)) = (ch.stdin.take(), ch.stdout.take(), ch.stderr.take()) else {
       let _ = ch.kill(); let _ = ch.wait(); return Err(LspError::Protocol("missing stdio"));
     };
-    Self::start(cfg, so, si, Some(se), Some(ch))
+    Self::start(cfg, so, si, Some(se), Some(ch), child_pid)
   }
 
   /// Builds the child `Command` (piped stdio, scrubbed secrets, then `env_set`/`env_remove`) without spawning it.
@@ -302,8 +334,11 @@ impl LspServerHandle {
   /// # Errors
   /// Returns [`LspError`] if actor threads fail to spawn.
   pub fn from_io<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W) -> Result<Self, LspError> {
-    Self::start(cfg, r, w, None, None)
+    Self::start(cfg, r, w, None, None, None)
   }
+
+  #[must_use]
+  pub const fn child_pid(&self) -> Option<u32> { self.child_pid }
 
   #[must_use]
   pub fn is_closed(&self) -> bool { self.stopped.load(Ordering::Relaxed) || matches!(&*lk(&self.sh.state.0), State::Closed(_)) }
@@ -374,7 +409,7 @@ impl LspServerHandle {
     }
   }
 
-  fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>) -> Result<Self, LspError> {
+  fn start<R: Read + Send + 'static, W: Write + Send + 'static>(cfg: LspSpawnConfig, r: R, w: W, se: Option<ChildStderr>, ch: Option<Child>, child_pid: Option<u32>) -> Result<Self, LspError> {
     let ((w_tx, w_rx), (s_tx, s_rx)) = (mpsc::sync_channel(256), mpsc::sync_channel(16));
     let sh = Arc::new(Shared {
       state: (Mutex::new(State::Cold), Condvar::new()), pending: Mutex::new(HashMap::new()),
@@ -394,7 +429,7 @@ impl LspServerHandle {
       Some(c) => Some(spawn_t("lsp-s", { let s = Arc::clone(&sh); move || s_loop(c, &s_rx, &s) })?),
       None => None,
     };
-    Ok(Self { cfg, next_id: AtomicU64::new(1), w_tx: Some(w_tx), s_tx, sh, stopped: AtomicBool::new(false), sup_join, joins })
+    Ok(Self { cfg, next_id: AtomicU64::new(1), w_tx: Some(w_tx), s_tx, sh, child_pid, stopped: AtomicBool::new(false), sup_join, joins })
   }
 
   /// # Errors
@@ -413,7 +448,7 @@ impl LspServerHandle {
         State::Cold => *st = State::Init,
       }
     }
-    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"references":{"dynamicRegistration":false},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"callHierarchy":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
+    let cc = parse_json(r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"diagnostics":{"refreshSupport":true},"symbol":{"dynamicRegistration":false}},"textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{"dynamicRegistration":false},"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"implementation":{"linkSupport":true},"typeDefinition":{"linkSupport":true},"references":{"dynamicRegistration":false},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"callHierarchy":{"dynamicRegistration":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["source.fixAll","source.organizeImports"]}}},"formatting":{"dynamicRegistration":false}}}"#).unwrap_or(JsonValue::Null);
     let mut init_params = vec![
       ("processId", std::process::id().into()),
       ("rootUri", self.cfg.root_uri.as_str().into()),
@@ -434,8 +469,12 @@ impl LspServerHandle {
       Ok(ServerCapabilities {
         position_encoding: enc, diagnostic_provider: cap_on(c, "diagnosticProvider"),
         workspace_diagnostic_provider: ws_diag,
+        workspace_symbol_provider: cap_on(c, "workspaceSymbolProvider"),
         hover_provider: cap_on(c, "hoverProvider"), definition_provider: cap_on(c, "definitionProvider"),
-        references_provider: cap_on(c, "referencesProvider"), code_action_provider: cap_on(c, "codeActionProvider"),
+        references_provider: cap_on(c, "referencesProvider"),
+        implementation_provider: cap_on(c, "implementationProvider"),
+        type_definition_provider: cap_on(c, "typeDefinitionProvider"),
+        code_action_provider: cap_on(c, "codeActionProvider"),
         formatting_provider: cap_on(c, "documentFormattingProvider"),
         document_symbol_provider: cap_on(c, "documentSymbolProvider"),
         call_hierarchy_provider: cap_on(c, "callHierarchyProvider"),
@@ -597,7 +636,7 @@ impl LspServerHandle {
       return Ok(None);
     }
     let params = obj([("previousResultIds", JsonValue::Array(Vec::new()))]);
-    match self.req("workspace/diagnostic", params, self.cfg.rpc_timeout) {
+    match self.req("workspace/diagnostic", params, self.cfg.heavy_rpc_timeout) {
       Ok(JsonValue::Null) | Err(LspError::RpcError(-32601, _)) => Ok(None),
       Ok(val) => {
         let items = val
@@ -622,13 +661,37 @@ impl LspServerHandle {
     }
   }
 
-  fn opt_req<T>(&self, en: fn(ServerCapabilities) -> bool, method: &'static str, params: JsonValue, def: T, parse: impl FnOnce(JsonValue) -> Result<T, LspError>) -> Result<T, LspError> {
+  /// Queries `workspace/symbol` (`<= 256` entries), returning `Ok(None)` when unsupported or `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn workspace_symbols(&self, query: &str) -> Result<Option<Vec<LspWorkspaceSymbol>>, LspError> {
+    let caps = self.ensure_initialized()?;
+    if !caps.workspace_symbol_provider {
+      return Ok(None);
+    }
+    match self.req("workspace/symbol", obj([("query", query.into())]), self.cfg.heavy_rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => Ok(None),
+      Ok(JsonValue::Null) => Ok(Some(Vec::new())),
+      Ok(val) => {
+        let arr = val.as_array().ok_or(LspError::Protocol("invalid workspace/symbol"))?;
+        Ok(Some(parse_workspace_symbols(arr)))
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  fn opt_req_with_timeout<T>(&self, en: fn(ServerCapabilities) -> bool, method: &'static str, params: JsonValue, timeout: Duration, def: T, parse: impl FnOnce(JsonValue) -> Result<T, LspError>) -> Result<T, LspError> {
     if !en(self.ensure_initialized()?) { return Ok(def); }
-    match self.req(method, params, self.cfg.rpc_timeout) {
+    match self.req(method, params, timeout) {
       Ok(JsonValue::Null) | Err(LspError::RpcError(-32601, _)) => Ok(def),
       Ok(val) => parse(val),
       Err(err) => Err(err),
     }
+  }
+
+  fn opt_req<T>(&self, en: fn(ServerCapabilities) -> bool, method: &'static str, params: JsonValue, def: T, parse: impl FnOnce(JsonValue) -> Result<T, LspError>) -> Result<T, LspError> {
+    self.opt_req_with_timeout(en, method, params, self.cfg.rpc_timeout, def, parse)
   }
 
   /// # Errors
@@ -650,11 +713,33 @@ impl LspServerHandle {
     })
   }
 
+  /// Queries `textDocument/implementation` (`<= 32` raw locations), returning `Ok(None)` when unsupported or `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn goto_implementation(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspLocation>>, LspError> {
+    self.opt_req_with_timeout(|c| c.implementation_provider, "textDocument/implementation", td_pos(uri, pos), self.cfg.rpc_timeout, None, |v| match v {
+      JsonValue::Array(a) => Ok(Some(a.iter().take(MAX_RAW_LOCATIONS).filter_map(parse_loc).collect())),
+      o => Ok(Some(parse_loc(&o).into_iter().collect())),
+    })
+  }
+
+  /// Queries `textDocument/typeDefinition` (`<= 32` raw locations), returning `Ok(None)` when unsupported or `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, or RPC failures.
+  pub fn goto_type_definition(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspLocation>>, LspError> {
+    self.opt_req_with_timeout(|c| c.type_definition_provider, "textDocument/typeDefinition", td_pos(uri, pos), self.cfg.rpc_timeout, None, |v| match v {
+      JsonValue::Array(a) => Ok(Some(a.iter().take(MAX_RAW_LOCATIONS).filter_map(parse_loc).collect())),
+      o => Ok(Some(parse_loc(&o).into_iter().collect())),
+    })
+  }
+
   /// # Errors
   /// Returns [`LspError`] on transport, timeout, or RPC failures.
   pub fn references(&self, uri: &str, pos: LspPosition) -> Result<Vec<LspLocation>, LspError> {
     let p = obj([("textDocument", obj([("uri", uri.into())])), ("position", pos_json(pos)), ("context", obj([("includeDeclaration", false.into())]))]);
-    self.opt_req(|c| c.references_provider, "textDocument/references", p, Vec::new(), |v| {
+    self.opt_req_with_timeout(|c| c.references_provider, "textDocument/references", p, self.cfg.heavy_rpc_timeout, Vec::new(), |v| {
       Ok(v.as_array().ok_or(LspError::Protocol("invalid references"))?.iter().take(5000).filter_map(parse_loc).collect())
     })
   }
@@ -681,33 +766,42 @@ impl LspServerHandle {
     }
   }
 
-  /// Queries `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`.
-  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or the server replies `-32601`.
+  /// Queries `textDocument/prepareCallHierarchy`.
+  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or `-32601`;
+  /// returns `Ok(Some(None))` when supported but no call hierarchy item exists at `pos`.
   ///
   /// # Errors
   /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
-  pub fn incoming_calls(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspIncomingCall>>, LspError> {
+  pub fn prepare_call_hierarchy(&self, uri: &str, pos: LspPosition) -> Result<Option<Option<JsonValue>>, LspError> {
     let caps = self.ensure_initialized()?;
     if !caps.call_hierarchy_provider {
       return Ok(None);
     }
     let prep_val = match self.req("textDocument/prepareCallHierarchy", td_pos(uri, pos), self.cfg.rpc_timeout) {
       Err(LspError::RpcError(-32601, _)) => return Ok(None),
-      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(JsonValue::Null) => return Ok(Some(None)),
       Ok(val) => val,
       Err(err) => return Err(err),
     };
-    let first_item = match prep_val {
+    match prep_val {
       JsonValue::Array(mut items) => {
         if items.is_empty() {
-          return Ok(Some(Vec::new()));
+          Ok(Some(None))
+        } else {
+          Ok(Some(Some(items.swap_remove(0))))
         }
-        items.swap_remove(0)
       }
-      item @ JsonValue::Object(_) => item,
-      _ => return Err(LspError::Protocol("invalid prepareCallHierarchy")),
-    };
-    let calls_val = match self.req("callHierarchy/incomingCalls", obj([("item", first_item)]), self.cfg.rpc_timeout) {
+      item @ JsonValue::Object(_) => Ok(Some(Some(item))),
+      _ => Err(LspError::Protocol("invalid prepareCallHierarchy")),
+    }
+  }
+
+  /// Queries `callHierarchy/incomingCalls` for a previously prepared `CallHierarchyItem`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn incoming_calls_for_item(&self, item: JsonValue) -> Result<Option<Vec<LspIncomingCall>>, LspError> {
+    let calls_val = match self.req("callHierarchy/incomingCalls", obj([("item", item)]), self.cfg.heavy_rpc_timeout) {
       Err(LspError::RpcError(-32601, _)) => return Ok(None),
       Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
       Ok(val) => val,
@@ -715,6 +809,51 @@ impl LspServerHandle {
     };
     let arr = calls_val.as_array().ok_or(LspError::Protocol("invalid incomingCalls"))?;
     Ok(Some(parse_incoming_calls(arr)))
+  }
+
+  /// Queries `callHierarchy/outgoingCalls` for a previously prepared `CallHierarchyItem`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn outgoing_calls_for_item(&self, item: JsonValue) -> Result<Option<Vec<LspOutgoingCall>>, LspError> {
+    let calls_val = match self.req("callHierarchy/outgoingCalls", obj([("item", item)]), self.cfg.heavy_rpc_timeout) {
+      Err(LspError::RpcError(-32601, _)) => return Ok(None),
+      Ok(JsonValue::Null) => return Ok(Some(Vec::new())),
+      Ok(val) => val,
+      Err(err) => return Err(err),
+    };
+    let arr = calls_val.as_array().ok_or(LspError::Protocol("invalid outgoingCalls"))?;
+    Ok(Some(parse_outgoing_calls(arr)))
+  }
+
+  /// Queries `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`.
+  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn incoming_calls(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspIncomingCall>>, LspError> {
+    let Some(item_opt) = self.prepare_call_hierarchy(uri, pos)? else {
+      return Ok(None);
+    };
+    let Some(item) = item_opt else {
+      return Ok(Some(Vec::new()));
+    };
+    self.incoming_calls_for_item(item)
+  }
+
+  /// Queries `textDocument/prepareCallHierarchy` + `callHierarchy/outgoingCalls`.
+  /// Returns `Ok(None)` iff `callHierarchyProvider` is false or the server replies `-32601`.
+  ///
+  /// # Errors
+  /// Returns [`LspError`] on transport, timeout, malformed payload, or non-`-32601` RPC failures.
+  pub fn outgoing_calls(&self, uri: &str, pos: LspPosition) -> Result<Option<Vec<LspOutgoingCall>>, LspError> {
+    let Some(item_opt) = self.prepare_call_hierarchy(uri, pos)? else {
+      return Ok(None);
+    };
+    let Some(item) = item_opt else {
+      return Ok(Some(Vec::new()));
+    };
+    self.outgoing_calls_for_item(item)
   }
 
   /// # Errors
@@ -837,7 +976,7 @@ impl LspServerHandle {
   }
 
   pub fn wait_drained(&self, max_wait: Duration) {
-    let ttl = self.cfg.rpc_timeout.max(Duration::from_millis(250));
+    let ttl = self.cfg.heavy_rpc_timeout.max(self.cfg.rpc_timeout).max(Duration::from_millis(250));
     let (dl, (lock, cvar)) = (Instant::now() + max_wait, &self.sh.draining);
     let mut g = lk(lock);
     loop {
@@ -851,7 +990,7 @@ impl LspServerHandle {
   }
 
   fn mark_draining(&self, ids: impl IntoIterator<Item = u64>) {
-    let (now, ttl) = (Instant::now(), self.cfg.rpc_timeout.max(Duration::from_millis(250)));
+    let (now, ttl) = (Instant::now(), self.cfg.heavy_rpc_timeout.max(self.cfg.rpc_timeout).max(Duration::from_millis(250)));
     let mut dr = lk(&self.sh.draining.0);
     dr.retain(|_, t| now.saturating_duration_since(*t) < ttl);
     for id in ids {
@@ -1309,23 +1448,60 @@ fn parse_document_symbols(arr: &[JsonValue], target_uri: &str) -> Vec<LspDocumen
   out
 }
 
-fn parse_incoming_calls(arr: &[JsonValue]) -> Vec<LspIncomingCall> {
+fn parse_call_entries(arr: &[JsonValue], item_key: &str) -> Vec<(String, u8, String, LspRange, Option<LspRange>)> {
   let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_INCOMING_CALLS));
   for item in arr.iter().take(MAX_RAW_INCOMING_CALLS) {
-    let Some(from) = item.get("from") else { continue };
-    let Some(raw_name) = from.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
-    let Some(uri) = from.get("uri").and_then(JsonValue::as_str) else { continue };
-    let Some(selection_range) = from.get("selectionRange").or_else(|| from.get("range")).and_then(parse_range) else {
+    let Some(target) = item.get(item_key) else { continue };
+    let Some(raw_name) = target.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
+    let Some(uri) = target.get("uri").and_then(JsonValue::as_str) else { continue };
+    let Some(selection_range) = target.get("selectionRange").or_else(|| target.get("range")).and_then(parse_range) else {
       continue;
     };
-    let kind = from.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    let kind = target.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
     let call_site = item.get("fromRanges").and_then(JsonValue::as_array).and_then(|rs| rs.iter().find_map(parse_range));
-    out.push(LspIncomingCall {
+    out.push((cap_sym_name(raw_name), kind, uri.to_owned(), selection_range, call_site));
+  }
+  out
+}
+
+fn parse_incoming_calls(arr: &[JsonValue]) -> Vec<LspIncomingCall> {
+  parse_call_entries(arr, "from")
+    .into_iter()
+    .map(|(name, kind, uri, selection_range, call_site)| LspIncomingCall { name, kind, uri, selection_range, call_site })
+    .collect()
+}
+
+fn parse_outgoing_calls(arr: &[JsonValue]) -> Vec<LspOutgoingCall> {
+  parse_call_entries(arr, "to")
+    .into_iter()
+    .map(|(name, kind, uri, selection_range, call_site)| LspOutgoingCall { name, kind, uri, selection_range, call_site })
+    .collect()
+}
+
+fn parse_workspace_symbols(arr: &[JsonValue]) -> Vec<LspWorkspaceSymbol> {
+  let zero_range = LspRange {
+    start: LspPosition { line: 0, character: 0 },
+    end: LspPosition { line: 0, character: 0 },
+  };
+  let mut out = Vec::with_capacity(arr.len().min(MAX_RAW_WORKSPACE_SYMBOLS));
+  for item in arr.iter().take(MAX_RAW_WORKSPACE_SYMBOLS) {
+    let Some(raw_name) = item.get("name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
+    let Some(loc) = item.get("location") else { continue };
+    let Some(uri) = loc.get("uri").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else { continue };
+    let range = loc.get("range").and_then(parse_range).unwrap_or(zero_range);
+    let kind = item.get("kind").and_then(JsonValue::as_u64).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    let container = item
+      .get("containerName")
+      .and_then(JsonValue::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(cap_sym_name);
+    out.push(LspWorkspaceSymbol {
       name: cap_sym_name(raw_name),
       kind,
       uri: uri.to_owned(),
-      selection_range,
-      call_site,
+      range,
+      container,
     });
   }
   out
@@ -1419,7 +1595,7 @@ mod tests {
       if with_opts {
         cfg = cfg.with_initialization_options(obj([("typescript", obj([("tsdk", "/w/node_modules/typescript/lib".into())]))]));
       }
-      let mut h = LspServerHandle::start(cfg, s2c, c2s.clone(), None, None)?;
+      let mut h = LspServerHandle::start(cfg, s2c, c2s.clone(), None, None, None)?;
       h.ensure_initialized()?;
       h.shutdown();
       c2s.close();
@@ -1479,7 +1655,7 @@ mod tests {
       let _ = read_content_length_frame(&mut sr, &mut rb);
       sc.close(); Ok(())
     });
-    let mut h = LspServerHandle::start(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone(), None, None)?;
+    let mut h = LspServerHandle::start(LspSpawnConfig::new("m", PathBuf::from("/m"), Vec::new(), "file:///w", PathBuf::from(".")), s2c, c2s.clone(), None, None, None)?;
     let buf = TextBuffer::new("bad\n");
     let (caps, d1) = h.check_document("file:///w/a.py", "python", DocVersion::INITIAL, &buf)?;
     assert_eq!((caps.position_encoding, d1.len()), (PositionEncoding::Utf8, 1));
@@ -1492,7 +1668,7 @@ mod tests {
     let (gate, sat_r) = (Arc::new((Mutex::new(false), Condvar::new())), MemPipe::default());
     let mut sat_cfg = LspSpawnConfig::new("s", PathBuf::from("/s"), Vec::new(), "file:///w", PathBuf::from("."));
     sat_cfg.rpc_timeout = Duration::from_millis(20);
-    let mut sh_h = LspServerHandle::start(sat_cfg, sat_r.clone(), GateW(Arc::clone(&gate)), None, None)?;
+    let mut sh_h = LspServerHandle::start(sat_cfg, sat_r.clone(), GateW(Arc::clone(&gate)), None, None, None)?;
     let big = JsonValue::Str("x".repeat(70_000));
     let mut full = false;
     for _ in 0..300 {
@@ -1880,6 +2056,107 @@ mod tests {
     h2.shutdown();
     p_c.close();
     let _ = peer_thread.join();
+    Ok(())
+  }
+
+  #[test]
+  fn workspace_symbols_impl_type_def_outgoing_calls_and_tiered_timeouts() -> Result<(), Box<dyn std::error::Error>> {
+    let (s2c, c2s) = (MemPipe::default(), MemPipe::default());
+    let (mut sr, mut sw, sc) = (BufReader::new(c2s.clone()), BufWriter::new(s2c.clone()), s2c.clone());
+    let srv = thread::spawn(move || -> Result<(), FrameError> {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut rd = || read_content_length_frame(&mut sr, &mut rb)?.ok_or(FrameError::UnexpectedEof);
+      let init = rd()?;
+      let caps_sent = init.get("params").and_then(|p| p.get("capabilities"));
+      assert!(caps_sent.and_then(|c| c.get("workspace")).and_then(|w| w.get("symbol")).is_some());
+      assert!(caps_sent.and_then(|c| c.get("textDocument")).and_then(|t| t.get("implementation")).is_some());
+      assert!(caps_sent.and_then(|c| c.get("textDocument")).and_then(|t| t.get("typeDefinition")).is_some());
+      write_content_length_frame(&mut sw, &parse_json(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"workspaceSymbolProvider":true,"implementationProvider":true,"typeDefinitionProvider":true,"callHierarchyProvider":true,"hoverProvider":true,"referencesProvider":true}}}"#)?, &mut wb)?;
+      let _ = rd()?; // initialized
+
+      let rng = |l: u32| obj([("start", obj([("line", l.into()), ("character", 0.into())])), ("end", obj([("line", l.into()), ("character", 3.into())]))]);
+      while let Ok(msg) = rd() {
+        let meth = msg.get("method").and_then(JsonValue::as_str).unwrap_or("");
+        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        match meth {
+          "workspace/symbol" => {
+            let mut items = Vec::with_capacity(270);
+            items.push(obj([("name", "Alpha".into()), ("kind", 12.into()), ("location", obj([("uri", "file:///w/a.rs".into())])), ("containerName", "mod_a".into())]));
+            for idx in 1..270_u32 {
+              items.push(obj([("name", format!("Sym{idx}").into()), ("kind", 23.into()), ("location", obj([("uri", "file:///w/b.rs".into()), ("range", rng(idx))]))]));
+            }
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(items)), &mut wb)?;
+          }
+          "textDocument/implementation" => {
+            let items: Vec<JsonValue> = (0..40_u32).map(|i| obj([("uri", "file:///w/impl.rs".into()), ("range", rng(i))])).collect();
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(items)), &mut wb)?;
+          }
+          "textDocument/typeDefinition" => {
+            let item = obj([("targetUri", "file:///w/types.rs".into()), ("targetRange", rng(5)), ("targetSelectionRange", rng(6))]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, item), &mut wb)?;
+          }
+          "textDocument/prepareCallHierarchy" => {
+            let item = obj([("name", "root_fn".into()), ("kind", 12.into()), ("uri", "file:///w/a.rs".into()), ("range", rng(1)), ("selectionRange", rng(1))]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![item])), &mut wb)?;
+          }
+          "callHierarchy/outgoingCalls" => {
+            let calls = vec![obj([
+              ("to", obj([("name", "callee_fn".into()), ("kind", 12.into()), ("uri", "file:///w/c.rs".into()), ("range", rng(8)), ("selectionRange", rng(9))])),
+              ("fromRanges", JsonValue::Array(vec![rng(2)])),
+            ])];
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(calls)), &mut wb)?;
+          }
+          "textDocument/hover" => {
+            thread::sleep(Duration::from_millis(90));
+            let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("contents", "late".into())])), &mut wb);
+          }
+          "textDocument/references" => {
+            thread::sleep(Duration::from_millis(90));
+            let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![obj([("uri", "file:///w/ref.rs".into()), ("range", rng(4))])])), &mut wb);
+          }
+          "shutdown" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+            break;
+          }
+          _ => write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?,
+        }
+      }
+      let _ = read_content_length_frame(&mut sr, &mut rb);
+      sc.close();
+      Ok(())
+    });
+
+    let mut cfg = LspSpawnConfig::new("rust-analyzer", PathBuf::from("/ra"), Vec::new(), "file:///w", PathBuf::from("."))
+      .with_heavy_rpc_timeout(Duration::from_millis(400));
+    cfg.rpc_timeout = Duration::from_millis(40);
+    let mut h = LspServerHandle::from_io(cfg, s2c, c2s.clone())?;
+    assert_eq!(h.child_pid(), None);
+    let caps = h.ensure_initialized()?;
+    assert!(caps.workspace_symbol_provider && caps.implementation_provider && caps.type_definition_provider);
+
+    let ws_syms = h.workspace_symbols("Sym")?.ok_or("ws_syms")?;
+    assert_eq!(ws_syms.len(), MAX_RAW_WORKSPACE_SYMBOLS);
+    assert_eq!((ws_syms[0].name.as_str(), ws_syms[0].container.as_deref()), ("Alpha", Some("mod_a")));
+
+    let impls = h.goto_implementation("file:///w/a.rs", LspPosition { line: 0, character: 0 })?.ok_or("impls")?;
+    assert_eq!(impls.len(), MAX_RAW_LOCATIONS);
+
+    let tdefs = h.goto_type_definition("file:///w/a.rs", LspPosition { line: 0, character: 0 })?.ok_or("tdefs")?;
+    assert_eq!(tdefs.len(), 1);
+    assert_eq!((tdefs[0].uri.as_str(), tdefs[0].range.start.line), ("file:///w/types.rs", 6));
+
+    let out_calls = h.outgoing_calls("file:///w/a.rs", LspPosition { line: 1, character: 0 })?.ok_or("out_calls")?;
+    assert_eq!(out_calls.len(), 1);
+    assert_eq!((out_calls[0].name.as_str(), out_calls[0].call_site.map(|r| r.start.line)), ("callee_fn", Some(2)));
+
+    // Fast tier (hover) times out at 40ms while server sleeps 90ms; heavy tier (references) succeeds under 400ms.
+    assert!(matches!(h.hover("file:///w/a.rs", LspPosition { line: 0, character: 0 }), Err(LspError::Timeout("textDocument/hover"))));
+    let refs = h.references("file:///w/a.rs", LspPosition { line: 0, character: 0 })?;
+    assert_eq!(refs.len(), 1);
+
+    h.shutdown();
+    c2s.close();
+    let _ = srv.join();
     Ok(())
   }
 }

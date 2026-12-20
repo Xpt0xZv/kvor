@@ -25,13 +25,14 @@ pub const MAX_BUCKETS_PER_WORKSPACE: usize = 128;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_READ_DIR_ENTRIES: usize = 4096;
 
-const TOOLS: [&str; 7] = [
+const TOOLS: [&str; 8] = [
   "set_workspace",
   "get_diagnostics",
   "apply_safe_fixes",
   "inspect_symbol",
   "validate_edit",
   "file_outline",
+  "find_symbol",
   "invalid_call",
 ];
 pub const LSPS: [&str; 13] = [
@@ -876,7 +877,7 @@ impl TelemetryRecorder {
       .get("params")
       .and_then(|params| params.get("name"))
       .and_then(JsonValue::as_str)
-      .and_then(|name| pick_closed(name, &TOOLS[..6]))
+      .and_then(|name| pick_closed(name, &TOOLS[..TOOLS.len() - 1]))
       .unwrap_or("invalid_call");
     let latency_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     let tokens_used = estimate_tokens(in_bytes).saturating_add(estimate_tokens(out_bytes));
@@ -1300,6 +1301,27 @@ mod tests {
       }
     }
     assert_eq!(langs.len(), crate::routing::ROUTABLE_LANG_COUNT);
+    for tool in &TOOLS[..TOOLS.len() - 1] {
+      assert_eq!(pick_closed(tool, &TOOLS[..TOOLS.len() - 1]), Some(*tool));
+    }
+  }
+
+  #[test]
+  fn record_mcp_buckets_find_symbol_not_invalid_call() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = std::env::temp_dir().join(format!("kv-fsym-tel-{}", new_session_id()));
+    let store = StatsStore::new(temp_dir.join("stats"))?;
+    let rec = TelemetryRecorder::new(Some(store.clone()));
+    let ws = WorkspaceId { leaf: "w7".into(), hash: format!("{:016x}", 7_u32) };
+    let ((), trace) = with_call_trace(ws, || trace_route("rust-analyzer", "rust", false));
+    let req = JsonValue::Object(vec![("params".into(), JsonValue::Object(vec![("name".into(), "find_symbol".into())]))]);
+    let reply = JsonValue::Object(vec![("ok".into(), true.into())]);
+    rec.record_mcp(&trace, false, Duration::from_millis(2), None, &req, &reply);
+    rec.shutdown();
+    let report = store.query(None)?;
+    let _ = fs::remove_dir_all(&temp_dir);
+    assert_eq!(report.by_mcp_tool.get("find_symbol").map(|r| r.0[0]), Some(1));
+    assert!(!report.by_mcp_tool.contains_key("invalid_call"));
+    Ok(())
   }
 
   #[test]

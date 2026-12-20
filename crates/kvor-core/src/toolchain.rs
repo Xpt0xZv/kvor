@@ -118,6 +118,20 @@ impl ToolId {
     }
   }
 
+  /// Servers that support semantic `workspace/symbol` queries.
+  #[must_use]
+  pub const fn supports_workspace_symbols(self) -> bool {
+    match self {
+      Self::RustAnalyzer
+      | Self::Gopls
+      | Self::Ty
+      | Self::TypeScriptLanguageServer
+      | Self::SvelteServer
+      | Self::AstroLs => true,
+      Self::Tvek | Self::Svol | Self::Ruff | Self::Biome | Self::Taplo => false,
+    }
+  }
+
   /// Environment hardening applied to every spawn of this server, regardless of trust: `(set, remove)`.
   #[must_use]
   pub const fn spawn_env(self) -> (&'static [(&'static str, &'static str)], &'static [&'static str]) {
@@ -186,17 +200,44 @@ impl ResolvedTool {
     self.tool.default_lsp_args().iter().map(|&a| a.to_owned()).collect()
   }
 
-  /// Spawn configuration for this tool rooted at `subroot`, with [`ToolId::spawn_env`] hardening applied.
+  /// Spawn configuration for this tool rooted at `subroot`, with [`ToolId::spawn_env`],
+  /// cooperative CPU/target-dir tuning, and tiered `heavy_rpc_timeout` applied.
   #[must_use]
   pub fn spawn_config(&self, root_uri: String, subroot: PathBuf) -> LspSpawnConfig {
-    let init_opts = (self.tool == ToolId::AstroLs).then(|| probe_astro_tsdk(&subroot)).flatten();
+    let cores = crate::resources::logical_cores();
+    let shared_target = std::env::var_os("KVOR_RA_SHARED_TARGET_DIR").is_some_and(|v| v == "1");
+    let init_opts = match self.tool {
+      ToolId::AstroLs => probe_astro_tsdk(&subroot),
+      ToolId::RustAnalyzer => Some(rust_analyzer_init_options(cores, shared_target)),
+      _ => None,
+    };
     let (env_set, env_remove) = self.tool.spawn_env();
     let mut cfg = LspSpawnConfig::new(self.tool.bin_name(), self.executable.clone(), self.lsp_args(), root_uri, subroot)
       .with_env_overrides(env_set, env_remove);
+    if self.tool == ToolId::Gopls && std::env::var_os("GOMAXPROCS").is_none() {
+      let procs = (cores / 2).clamp(1, 8).to_string();
+      cfg.env_set.push(("GOMAXPROCS".to_owned(), procs));
+    }
+    if self.tool.weight() >= 2 {
+      cfg = cfg.with_heavy_rpc_timeout(Duration::from_secs(15));
+    }
     if let Some(opts) = init_opts {
       cfg = cfg.with_initialization_options(opts);
     }
     cfg
+  }
+}
+
+#[must_use]
+fn rust_analyzer_init_options(cores: usize, shared_target_dir: bool) -> JsonValue {
+  let ra_threads = (cores / 2).clamp(1, 8);
+  if shared_target_dir {
+    obj([("numThreads", ra_threads.into())])
+  } else {
+    obj([
+      ("numThreads", ra_threads.into()),
+      ("cargo", obj([("targetDir", true.into())])),
+    ])
   }
 }
 
@@ -277,7 +318,9 @@ impl DoctorToolReport {
 #[must_use]
 pub fn resolve_tool(tool: ToolId) -> Option<ResolvedTool> {
   let kb = kvor_bin_dir();
-  let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|r| std::env::split_paths(&r).collect()).unwrap_or_default();
+  let raw_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|r| std::env::split_paths(&r).collect()).unwrap_or_default();
+  let allow_win = std::env::var_os("KVOR_WSL_WINDOWS_PATH").is_some_and(|v| v == "1");
+  let dirs = crate::resources::filter_wsl_path_dirs(raw_dirs, crate::resources::is_wsl(), allow_win);
   resolve_tool_in_dirs(tool, kb.as_deref(), &dirs)
 }
 
@@ -291,9 +334,10 @@ pub fn resolve_tool_in_dirs(tool: ToolId, kvor_bin: Option<&Path>, dirs: &[PathB
 
 fn canonical_search_dirs() -> (Option<PathBuf>, Vec<PathBuf>) {
   let kvor_bin = kvor_bin_dir().and_then(|d| canonicalize_clean_dir(&d));
-  let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-    .map(|r| std::env::split_paths(&r).filter_map(|d| canonicalize_clean_dir(&d)).collect())
-    .unwrap_or_default();
+  let allow_win = std::env::var_os("KVOR_WSL_WINDOWS_PATH").is_some_and(|v| v == "1");
+  let raw_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|r| std::env::split_paths(&r).collect()).unwrap_or_default();
+  let filtered = crate::resources::filter_wsl_path_dirs(raw_dirs, crate::resources::is_wsl(), allow_win);
+  let path_dirs: Vec<PathBuf> = filtered.into_iter().filter_map(|d| canonicalize_clean_dir(&d)).collect();
   (kvor_bin, path_dirs)
 }
 
@@ -960,6 +1004,27 @@ mod tests {
     }
     assert_eq!(ToolId::RustAnalyzer.role(), ToolRole::CodeStack(StackId::Rust));
     assert_eq!(ToolId::Taplo.role(), ToolRole::Companion(CompanionKind::Toml));
+
+    // Cooperative rust-analyzer / gopls config & tiered heavy_rpc_timeout
+    let ra_default = rust_analyzer_init_options(16, false);
+    assert_eq!(ra_default.get("numThreads").and_then(JsonValue::as_u64), Some(8));
+    assert_eq!(ra_default.get("cargo").and_then(|c| c.get("targetDir")).and_then(JsonValue::as_bool), Some(true));
+    let ra_shared = rust_analyzer_init_options(2, true);
+    assert_eq!(ra_shared.get("numThreads").and_then(JsonValue::as_u64), Some(1));
+    assert!(ra_shared.get("cargo").is_none());
+
+    let ra_cfg = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), source: ToolSource::SystemPath }
+      .spawn_config("file:///w".into(), std::env::temp_dir());
+    assert_eq!(ra_cfg.rpc_timeout, Duration::from_secs(5));
+    assert_eq!(ra_cfg.heavy_rpc_timeout, Duration::from_secs(15));
+    assert!(ra_cfg.initialization_options.is_some());
+
+    let ruff_cfg = ResolvedTool { tool: ToolId::Ruff, executable: PathBuf::from("/opt/ruff"), source: ToolSource::SystemPath }
+      .spawn_config("file:///w".into(), std::env::temp_dir());
+    assert_eq!(ruff_cfg.rpc_timeout, Duration::from_secs(5));
+    assert_eq!(ruff_cfg.heavy_rpc_timeout, Duration::from_secs(5));
+    assert!(ToolId::RustAnalyzer.supports_workspace_symbols() && ToolId::Gopls.supports_workspace_symbols() && ToolId::Ty.supports_workspace_symbols());
+    assert!(!ToolId::Ruff.supports_workspace_symbols() && !ToolId::Biome.supports_workspace_symbols() && !ToolId::Tvek.supports_workspace_symbols());
 
     let prof = WorkspaceProfile::from_scan(
       PathBuf::from("/tmp/rust_ws"),

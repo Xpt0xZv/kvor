@@ -1,8 +1,10 @@
 use kvor_core::{
-  CallOptions, CallerLocation, DEFAULT_OUTLINE_SYMBOLS, DiagSeverity, FileEditRequest, HunkEdit,
-  KvorError, MAX_DIAG_PATHS, MAX_HUNK_EDITS, MAX_MULTI_EDIT_FILES, MAX_OUTLINE_SYMBOLS,
-  MAX_WAIT_READY_MS, NormalizedDiagnostic, OutlineSymbol, ServerStatus, SymbolLocation,
-  WorkspaceSession, estimate_tokens, stack_inactive_hint, trace_base, untrusted_hint,
+  CallOptions, CallerLocation, DEFAULT_FIND_SYMBOL_RESULTS, DEFAULT_OUTLINE_SYMBOLS, DiagSeverity,
+  FileEditRequest, FindSymbolItem, HunkEdit, InspectSymbolOptions, KvorError, MAX_DIAG_PATHS,
+  MAX_FIND_SYMBOL_QUERY_BYTES, MAX_FIND_SYMBOL_RESULTS, MAX_HUNK_EDITS, MAX_MULTI_EDIT_FILES,
+  MAX_OUTLINE_SYMBOLS, MAX_SAFE_FIX_PATHS, MAX_WAIT_READY_MS, NormalizedDiagnostic, OutlineSymbol,
+  ServerStatus, SymbolLocation, WorkspaceSession, estimate_tokens, stack_inactive_hint,
+  trace_base, untrusted_hint,
 };
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
@@ -48,6 +50,7 @@ pub fn dispatch_tool_call_with_read_only(session: &WorkspaceSession, params: Opt
     "inspect_symbol" => inspect_sym(session, args),
     "validate_edit" => val_edit(session, args, read_only),
     "file_outline" => file_outline_call(session, args),
+    "find_symbol" => find_sym(session, args),
     _ => return Err(InvalidParams("unknown tool")),
   };
   match out {
@@ -179,9 +182,33 @@ fn get_diags(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> 
 }
 
 fn safe_fixes(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
-  keys(a, &["path", "workspace", "format", "wait_ready_ms"])?;
+  keys(a, &["path", "paths", "workspace", "format", "wait_ready_ms"])?;
+  let path_opt = opt_s(a, "path")?;
+  let paths_opt = match a.get("paths") {
+    None | Some(JsonValue::Null) => None,
+    Some(JsonValue::Array(arr)) => {
+      if arr.is_empty() || arr.len() > MAX_SAFE_FIX_PATHS {
+        return Err(InvalidParams("paths must have 1..=32 items").into());
+      }
+      let mut out = Vec::with_capacity(arr.len());
+      for item in arr {
+        out.push(PathBuf::from(item.as_str().ok_or(InvalidParams("paths items must be strings"))?));
+      }
+      Some(out)
+    }
+    Some(_) => return Err(InvalidParams("paths must be array").into()),
+  };
+  if path_opt.is_some() && paths_opt.is_some() {
+    return Err(InvalidParams("pass either `path` or `paths`, not both").into());
+  }
   let (ws_opt, wait_ms) = call_options(a)?;
-  let fx = s.apply_safe_fixes_with(Path::new(req_s(a, "path")?), opt_b(a, "format", true)?, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+  let fmt_flag = opt_b(a, "format", true)?;
+  if let Some(paths) = paths_opt {
+    let rep = s.apply_safe_fixes_batch_with(&paths, fmt_flag, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+    return Ok(format_batch_safe_fixes(&rep));
+  }
+  let path_str = path_opt.ok_or(InvalidParams("missing path or paths"))?;
+  let fx = s.apply_safe_fixes_with(Path::new(path_str), fmt_flag, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
   let errs = fx.remaining_diagnostics.iter().filter(|d| d.severity == DiagSeverity::Error).count();
   let mut extra = vec![("server_status".to_owned(), server_status_json(&fx.server_status))];
   extra.extend(untrusted_fields(&fx.workspace, &fx.skipped_untrusted));
@@ -198,8 +225,84 @@ fn safe_fixes(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr>
   ))
 }
 
+fn format_batch_safe_fixes(rep: &kvor_core::BatchSafeFixesReport) -> JsonValue {
+  let ws_str = rep.workspace.display().to_string();
+  let mut item_vals: Vec<JsonValue> = rep
+    .results
+    .iter()
+    .map(|it| {
+      let mut fs = vec![
+        ("path".to_owned(), it.path.as_str().into()),
+        ("changed".to_owned(), it.changed.into()),
+        ("edits_applied".to_owned(), it.edits_applied.into()),
+        ("remaining_error_count".to_owned(), it.remaining_error_count.into()),
+      ];
+      if let Some(ref err) = it.error {
+        let mut e = err.clone();
+        trunc_s(&mut e, 200);
+        fs.push(("error".to_owned(), e.into()));
+      }
+      JsonValue::Object(fs)
+    })
+    .collect();
+  loop {
+    let mut fields = vec![
+      ("workspace".to_owned(), ws_str.as_str().into()),
+      ("results".to_owned(), JsonValue::Array(item_vals.clone())),
+      ("changed_files".to_owned(), rep.changed_files.into()),
+      ("total_edits_applied".to_owned(), rep.total_edits_applied.into()),
+      ("remaining_error_count".to_owned(), rep.remaining_error_count.into()),
+      ("server_status".to_owned(), server_status_json(&rep.server_status)),
+    ];
+    fields.extend(untrusted_fields(&rep.workspace, &rep.skipped_untrusted));
+    if !rep.inactive_stacks.is_empty() {
+      fields.push(("inactive_stacks".to_owned(), str_array(&rep.inactive_stacks)));
+      fields.push(("active_stacks".to_owned(), str_array(&rep.active_stacks)));
+      if rep.skipped_untrusted.is_empty() {
+        fields.push(("hint".to_owned(), stack_inactive_hint(&rep.inactive_stacks, &rep.active_stacks).into()));
+      }
+    }
+    let cand = JsonValue::Object(fields);
+    if to_json_string(&cand).len() <= MAX_DIAG_PAYLOAD_BYTES || item_vals.is_empty() {
+      return cand;
+    }
+    item_vals.pop();
+  }
+}
+
+fn loc_json(l: &SymbolLocation) -> JsonValue {
+  let mut fs = vec![
+    ("file".to_owned(), l.file.as_str().into()),
+    ("line".to_owned(), l.line.into()),
+    ("column".to_owned(), l.column.into()),
+  ];
+  if let Some(ref snip) = l.snippet {
+    fs.push(("snippet".to_owned(), snip.as_str().into()));
+  }
+  JsonValue::Object(fs)
+}
+
+fn caller_json(c: &CallerLocation) -> JsonValue {
+  let mut fs = vec![
+    ("name".to_owned(), c.name.as_str().into()),
+    ("kind".to_owned(), c.kind.into()),
+    ("file".to_owned(), c.file.as_str().into()),
+    ("line".to_owned(), c.line.into()),
+    ("col".to_owned(), c.col.into()),
+    ("is_test".to_owned(), c.is_test.into()),
+  ];
+  if let Some(ref snip) = c.snippet {
+    fs.push(("snippet".to_owned(), snip.as_str().into()));
+  }
+  JsonValue::Object(fs)
+}
+
 fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
-  keys(a, &["file", "workspace", "line", "symbol", "occurrence", "col", "include_references", "max_references", "cursor", "include_callers", "wait_ready_ms"])?;
+  keys(a, &[
+    "file", "workspace", "line", "symbol", "occurrence", "col", "include_references",
+    "max_references", "cursor", "include_callers", "include_implementations",
+    "include_type_definition", "include_callees", "include_snippets", "wait_ready_ms",
+  ])?;
   let (ws_opt, wait_ms) = call_options(a)?;
   let file = req_s(a, "file")?;
   let line = OneBasedLine::new(a.get("line").and_then(JsonValue::as_u32).ok_or(InvalidParams("invalid line"))?).ok_or(InvalidParams("line >= 1"))?;
@@ -207,25 +310,48 @@ fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr
   let col = match opt_u(a, "col")? { None => None, Some(0) => return Err(InvalidParams("col >= 1").into()), Some(c) => Some(u32::try_from(c).unwrap_or(u32::MAX)) };
   let (inc, cur) = (opt_b(a, "include_references", true)?, opt_s(a, "cursor")?);
   let inc_callers = opt_b(a, "include_callers", false)?;
+  let inc_impl = opt_b(a, "include_implementations", false)?;
+  let inc_tdef = opt_b(a, "include_type_definition", false)?;
+  let with_callees = opt_b(a, "include_callees", false)?;
+  let inc_snippets = opt_b(a, "include_snippets", false)?;
   let max_r = match opt_u(a, "max_references")? { None => 15, Some(0) => return Err(InvalidParams("max_references >= 1").into()), Some(n) => usize::try_from(n.min(50)).unwrap_or(50) };
   if cur.is_some_and(|c| !c.is_empty() && c.parse::<usize>().is_err()) { return Err(InvalidParams("invalid cursor").into()); }
-  let r = s.inspect_symbol_with(Path::new(file), line, sym, occ, col, inc, max_r, cur, inc_callers, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
-  let lj = |l: &SymbolLocation| obj([("file", l.file.as_str().into()), ("line", l.line.into()), ("column", l.column.into())]);
+  let r = s.inspect_symbol_options(
+    Path::new(file),
+    line,
+    sym,
+    occ,
+    col,
+    InspectSymbolOptions {
+      include_references: inc,
+      max_references: max_r,
+      cursor: cur,
+      include_callers: inc_callers,
+      include_implementations: inc_impl,
+      include_type_definition: inc_tdef,
+      include_callees: with_callees,
+      include_snippets: inc_snippets,
+    },
+    CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms },
+  )?;
   let mut extra = vec![("server_status".to_owned(), server_status_json(&r.server_status))];
   if inc_callers {
-    let cj = |c: &CallerLocation| {
-      obj([
-        ("name", c.name.as_str().into()),
-        ("kind", c.kind.into()),
-        ("file", c.file.as_str().into()),
-        ("line", c.line.into()),
-        ("col", c.col.into()),
-        ("is_test", c.is_test.into()),
-      ])
-    };
-    extra.push(("callers".to_owned(), JsonValue::Array(r.callers.iter().map(cj).collect())));
+    extra.push(("callers".to_owned(), JsonValue::Array(r.callers.iter().map(caller_json).collect())));
     extra.push(("callers_supported".to_owned(), r.callers_supported.into()));
     extra.push(("callers_truncated".to_owned(), r.callers_truncated.into()));
+  }
+  if inc_impl {
+    extra.push(("implementations".to_owned(), JsonValue::Array(r.implementations.iter().map(loc_json).collect())));
+    extra.push(("implementations_supported".to_owned(), r.implementations_supported.into()));
+  }
+  if inc_tdef {
+    extra.push(("type_definitions".to_owned(), JsonValue::Array(r.type_definitions.iter().map(loc_json).collect())));
+    extra.push(("type_definition_supported".to_owned(), r.type_definition_supported.into()));
+  }
+  if with_callees {
+    extra.push(("callees".to_owned(), JsonValue::Array(r.callees.iter().map(caller_json).collect())));
+    extra.push(("callees_supported".to_owned(), r.callees_supported.into()));
+    extra.push(("callees_truncated".to_owned(), r.callees_truncated.into()));
   }
   extra.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
   if !r.inactive_stacks.is_empty() {
@@ -237,11 +363,74 @@ fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr
   }
   Ok(with_fields(obj([
     ("file", r.file.into()), ("matched_line", r.matched_line.into()), ("hover", r.hover.map_or(JsonValue::Null, JsonValue::from)),
-    ("definitions", JsonValue::Array(r.definitions.iter().map(lj).collect())),
-    ("prod_references", JsonValue::Array(r.prod_references.iter().map(lj).collect())),
-    ("test_references", JsonValue::Array(r.test_references.iter().map(lj).collect())),
+    ("definitions", JsonValue::Array(r.definitions.iter().map(loc_json).collect())),
+    ("prod_references", JsonValue::Array(r.prod_references.iter().map(loc_json).collect())),
+    ("test_references", JsonValue::Array(r.test_references.iter().map(loc_json).collect())),
     ("total_references", r.total_references.into()), ("next_cursor", r.next_cursor.map_or(JsonValue::Null, JsonValue::from)),
   ]), extra))
+}
+
+const VALID_SYMBOL_KINDS: &[&str] = &[
+  "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor",
+  "enum", "interface", "function", "variable", "constant", "string", "number", "boolean", "array",
+  "object", "key", "null", "enum_member", "struct", "event", "operator", "type_parameter",
+];
+
+fn find_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
+  keys(a, &["query", "workspace", "kind", "max_results", "wait_ready_ms"])?;
+  let (ws_opt, wait_ms) = call_options(a)?;
+  let query = req_s(a, "query")?;
+  if query.trim().is_empty()
+    || query.len() > MAX_FIND_SYMBOL_QUERY_BYTES
+    || kvor_core::has_control_or_bidi(query)
+  {
+    return Err(InvalidParams("query must be 1..=128 non-control non-bidi bytes").into());
+  }
+  let kind = opt_s(a, "kind")?;
+  if let Some(k) = kind
+    && !VALID_SYMBOL_KINDS.contains(&k)
+  {
+    return Err(InvalidParams("invalid symbol kind").into());
+  }
+  let max_results = match opt_u(a, "max_results")? {
+    None => DEFAULT_FIND_SYMBOL_RESULTS,
+    Some(0) => return Err(InvalidParams("max_results must be 1..=50").into()),
+    Some(n) if n > MAX_FIND_SYMBOL_RESULTS as u64 => return Err(InvalidParams("max_results must be 1..=50").into()),
+    Some(n) => usize::try_from(n).unwrap_or(MAX_FIND_SYMBOL_RESULTS),
+  };
+  let rep = s.find_symbol_with(query, kind, max_results, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+  let sym_json = |sym: &FindSymbolItem| {
+    let mut fs = vec![
+      ("name".to_owned(), sym.name.as_str().into()),
+      ("kind".to_owned(), sym.kind.into()),
+      ("file".to_owned(), sym.file.as_str().into()),
+      ("line".to_owned(), sym.line.into()),
+      ("col".to_owned(), sym.col.into()),
+    ];
+    if let Some(ref c) = sym.container {
+      fs.push(("container".to_owned(), c.as_str().into()));
+    }
+    JsonValue::Object(fs)
+  };
+  let mut shown: Vec<JsonValue> = rep.symbols.iter().map(sym_json).collect();
+  let mut truncated = rep.truncated;
+  loop {
+    let mut fields = vec![
+      ("query".to_owned(), rep.query.as_str().into()),
+      ("symbols".to_owned(), JsonValue::Array(shown.clone())),
+      ("total_symbols".to_owned(), rep.total_symbols.into()),
+      ("truncated".to_owned(), truncated.into()),
+      ("workspace_symbol_supported".to_owned(), rep.workspace_symbol_supported.into()),
+      ("server_status".to_owned(), server_status_json(&rep.server_status)),
+    ];
+    fields.extend(untrusted_fields(&rep.workspace, &rep.skipped_untrusted));
+    let cand = JsonValue::Object(fields);
+    if to_json_string(&cand).len() <= MAX_DIAG_PAYLOAD_BYTES || shown.is_empty() {
+      return Ok(cand);
+    }
+    shown.pop();
+    truncated = true;
+  }
 }
 
 fn file_outline_call(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
@@ -309,14 +498,19 @@ fn parse_edits_opt(v: Option<&JsonValue>) -> Result<Option<Vec<HunkEdit>>, Inval
 }
 
 fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<JsonValue, CallErr> {
-  keys(a, &["file", "changes", "workspace", "edits", "full_content", "write_if_clean", "cross_file", "wait_ready_ms"])?;
+  keys(a, &["file", "changes", "workspace", "edits", "full_content", "write_if_clean", "cross_file", "apply_safe_fixes", "wait_ready_ms"])?;
   let (ws_opt, wait_ms) = call_options(a)?;
   let wic = opt_b(a, "write_if_clean", false)?;
   let cf = opt_b(a, "cross_file", false)?;
+  let apply_fixes = opt_b(a, "apply_safe_fixes", false)?;
+  if apply_fixes && !wic {
+    return Err(InvalidParams("apply_safe_fixes requires write_if_clean: true").into());
+  }
   let present = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
 
   if present("changes") {
-    return val_edit_multi(s, a, read_only, wic, cf, ws_opt, wait_ms);
+    let mode = if wic { WriteMode::WriteIfClean { apply_safe_fixes: apply_fixes } } else { WriteMode::ValidateOnly };
+    return val_edit_multi(s, a, read_only, mode, cf, ws_opt, wait_ms);
   }
 
   let (file, fc) = (req_s(a, "file")?, opt_s(a, "full_content")?);
@@ -324,7 +518,7 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   if read_only && wic {
     return Err(CallErr::Domain(KvorError::ReadOnly));
   }
-  let r = s.validate_edit_with(Path::new(file), edits.as_deref(), fc, wic, cf, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+  let r = s.validate_edit_with_fixes(Path::new(file), edits.as_deref(), fc, wic, cf, apply_fixes, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
   let unvalidated_untrusted = r.is_unvalidated_untrusted();
   let stack_inactive = r.is_stack_inactive();
   let mut fields: Vec<(String, JsonValue)> = vec![
@@ -334,6 +528,10 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   ];
   if r.degraded {
     fields.push(("degraded".into(), true.into()));
+  }
+  if apply_fixes {
+    fields.push(("safe_fixes_applied".into(), r.safe_fixes_applied.into()));
+    fields.push(("safe_fix_edits_applied".into(), r.safe_fix_edits_applied.into()));
   }
   if stack_inactive {
     fields.push(("status".into(), "stack_inactive".into()));
@@ -357,16 +555,25 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   Ok(JsonValue::Object(fields))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum WriteMode {
+  ValidateOnly,
+  WriteIfClean { apply_safe_fixes: bool },
+}
+
 fn val_edit_multi(
   s: &WorkspaceSession,
   a: &JsonValue,
   read_only: bool,
-  wic: bool,
+  mode: WriteMode,
   cf: bool,
   ws_opt: Option<&Path>,
   wait_ms: Option<u64>,
 ) -> Result<JsonValue, CallErr> {
+  let (wic, apply_fixes) = match mode {
+    WriteMode::ValidateOnly => (false, false),
+    WriteMode::WriteIfClean { apply_safe_fixes } => (true, apply_safe_fixes),
+  };
   let has_single_args = ["file", "edits", "full_content"]
     .iter()
     .any(|k| a.get(k).is_some_and(|v| !v.is_null()));
@@ -397,7 +604,7 @@ fn val_edit_multi(
   if read_only && wic {
     return Err(CallErr::Domain(KvorError::ReadOnly));
   }
-  let r = s.validate_edits_with(&changes, wic, cf, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+  let r = s.validate_edits_with_fixes(&changes, wic, cf, apply_fixes, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
   let unvalidated_untrusted = r.is_unvalidated_untrusted();
   let stack_inactive = r.is_stack_inactive();
   let mut fields: Vec<(String, JsonValue)> = vec![
@@ -407,6 +614,10 @@ fn val_edit_multi(
   ];
   if r.degraded {
     fields.push(("degraded".into(), true.into()));
+  }
+  if apply_fixes {
+    fields.push(("safe_fixes_applied".into(), r.safe_fixes_applied.into()));
+    fields.push(("safe_fix_edits_applied".into(), r.safe_fix_edits_applied.into()));
   }
   if stack_inactive {
     fields.push(("status".into(), "stack_inactive".into()));
@@ -517,6 +728,9 @@ fn err_json(e: &KvorError) -> JsonValue {
   if let KvorError::SymbolNotFound(SymbolResolveError::SymbolNotFoundOnLine { searched_line, symbol, snippet }) = e {
     return obj([("error", "symbol_not_found".into()), ("message", e.to_string().into()), ("searched_line", (*searched_line).into()), ("symbol", symbol.as_str().into()), ("snippet", snippet.as_str().into())]);
   }
+  if let KvorError::EditConflictWithHint { message, closest_line, snippet } = e {
+    return obj([("error", "edit_conflict".into()), ("message", message.as_str().into()), ("closest_line", (*closest_line).into()), ("snippet", snippet.as_str().into())]);
+  }
   if let KvorError::PartialCommit { committed, rolled_back, failed, message } = e {
     let arr = |xs: &[String]| JsonValue::Array(xs.iter().map(|s| JsonValue::from(s.as_str())).collect());
     return obj([
@@ -530,7 +744,7 @@ fn err_json(e: &KvorError) -> JsonValue {
   let c = match e {
     KvorError::Path(_) => "path_error", KvorError::ToolNotInstalled { .. } => "tool_not_installed",
     KvorError::UnsupportedFileType(_) => "unsupported_file_type", KvorError::BinaryOrInvalidUtf8(_) => "binary_or_invalid_utf8",
-    KvorError::Busy(_) => "busy", KvorError::EditConflict(_) => "edit_conflict",
+    KvorError::Busy(_) => "busy", KvorError::EditConflict(_) | KvorError::EditConflictWithHint { .. } => "edit_conflict",
     KvorError::SymbolNotFound(_) => "symbol_not_found", KvorError::Lsp(_) => "lsp_error",
     KvorError::WalkLimitExceeded(_) => "walk_limit_exceeded", KvorError::Io(..) => "io_error",
     KvorError::Untrusted { .. } => "untrusted_workspace",
@@ -544,6 +758,7 @@ fn err_json(e: &KvorError) -> JsonValue {
 mod tests {
   use super::*;
   use kvor_lsp::ByteSpan;
+  use std::fs;
 
   #[test]
   fn streaming_diag_token_sum_matches_full_json_array() {
@@ -621,10 +836,10 @@ mod tests {
     // 1. Schemas & instructions contracts
     for ro in [false, true] {
       let instr = mcp_instructions(ro);
-      assert!(instr.len() <= 900 && instr.contains("file_outline") && instr.contains("include_callers") && instr.contains("changes"));
+      assert!(instr.len() <= 900 && instr.contains("file_outline") && instr.contains("include_callers") && instr.contains("changes") && instr.contains("find_symbol"));
       let list = tools_list_result_with_read_only(ro);
       let tools = list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-      assert_eq!(tools.len(), if ro { 5 } else { 6 });
+      assert_eq!(tools.len(), if ro { 6 } else { 7 });
       let fo = tools.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some("file_outline")).ok_or("file_outline")?;
       assert_eq!(fo.get("inputSchema").and_then(|s| s.get("properties")).and_then(|p| p.get("max_symbols")).and_then(|m| m.get("maximum")).and_then(JsonValue::as_u64), Some(200));
       let ve = tools.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some("validate_edit")).ok_or("validate_edit")?;
@@ -859,6 +1074,69 @@ mod tests {
     assert!(sw.get("untrusted_active_tools").is_some());
     assert!(sw.get("inactive_languages").is_some());
     assert!(sw.get("server_status").is_none());
+
+    sess.shutdown();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+  }
+
+  #[test]
+  fn slice3_mcp_find_symbol_edit_conflict_hint_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::McpDispatcher;
+    use kvor_core::{AllowedRoots, CustomSpawner, TrustPolicy};
+    use kvor_json::rpc_request;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!("kv-mcp-s3-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"m3\"\nversion = \"0.1.0\"\n")?;
+    fs::write(tmp.join("src/lib.rs"), "pub fn compute_sum(x: u32) -> u32 {\n    x + 1\n}\n")?;
+
+    let spawner: Arc<CustomSpawner> = Arc::new(|tool, subroot, _| {
+      Err(KvorError::Io(subroot.to_path_buf(), std::io::Error::other(format!("unexpected spawn {}", tool.bin_name()))))
+    });
+    let sess = Arc::new(
+      WorkspaceSession::with_spawner(AllowedRoots::new([&tmp])?, &tmp, spawner, 1 << 20)?
+        .with_trust_policy(TrustPolicy::untrusted()),
+    );
+    let disp = McpDispatcher::new(Arc::clone(&sess));
+    let tc = |name: &str, args: JsonValue| rpc_request(1, "tools/call", obj([("name", name.into()), ("arguments", args)]));
+
+    // Invalid params -> -32602
+    for (tool, args) in [
+      ("find_symbol", obj([("query", "   ".into())])),
+      ("find_symbol", obj([("query", "a\n".into())])),
+      ("find_symbol", obj([("query", "a\u{202E}".into())])),
+      ("find_symbol", obj([("query", "x".repeat(129).into())])),
+      ("find_symbol", obj([("query", "x".into()), ("kind", "bogus".into())])),
+      ("find_symbol", obj([("query", "x".into()), ("max_results", 0.into())])),
+      ("find_symbol", obj([("query", "x".into()), ("max_results", 51.into())])),
+      ("validate_edit", obj([("file", "src/lib.rs".into()), ("full_content", "pub fn a() {}\n".into()), ("apply_safe_fixes", true.into())])),
+      ("apply_safe_fixes", obj([("path", "src/lib.rs".into()), ("paths", JsonValue::Array(vec!["src/lib.rs".into()]))])),
+      ("apply_safe_fixes", obj([("paths", JsonValue::Array(Vec::new()))])),
+    ] {
+      let rep = disp.handle_value(&tc(tool, args)).ok_or("rep")?;
+      assert_eq!(rep.get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), Some(-32602), "{tool}");
+    }
+
+    // EditConflictWithHint JSON format
+    let hint_json = err_json(&KvorError::EditConflictWithHint {
+      message: "hunk #0 not found".into(),
+      closest_line: 1,
+      snippet: "   1 | pub fn compute_sum(x: u32) -> u32 {".into(),
+    });
+    assert_eq!(hint_json.get("error").and_then(JsonValue::as_str), Some("edit_conflict"));
+    assert_eq!(hint_json.get("closest_line").and_then(JsonValue::as_u64), Some(1));
+    assert!(hint_json.get("snippet").and_then(JsonValue::as_str).is_some_and(|s| s.contains("compute_sum")));
+
+    // Untrusted find_symbol returns skipped_untrusted + hint without spawning
+    let fs_rep = disp.handle_value(&tc("find_symbol", obj([("query", "compute".into())]))).ok_or("fs")?;
+    let fs_txt = fs_rep.get("result").and_then(|r| r.get("content")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("txt")?;
+    let fs_body = kvor_json::parse_json(fs_txt)?;
+    assert_eq!(fs_body.get("skipped_untrusted"), Some(&JsonValue::Array(vec!["rust-analyzer".into()])));
+    assert!(fs_body.get("hint").is_some());
 
     sess.shutdown();
     let _ = fs::remove_dir_all(&tmp);

@@ -149,7 +149,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   let list_body = list_reply.get("result").ok_or("list res")?;
   assert_exact_keys(list_body, &["tools"], "tools/list");
   let tools = list_body.get("tools").and_then(JsonValue::as_array).ok_or("tools arr")?;
-  assert_eq!(tools.len(), 6);
+  assert_eq!(tools.len(), 7);
   for tool_def in tools {
     assert_exact_keys(tool_def, &["name", "description", "inputSchema"], "tool schema");
   }

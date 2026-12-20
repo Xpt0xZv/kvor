@@ -13,8 +13,9 @@ pub const MAX_MCP_INSTRUCTIONS_BYTES: usize = 900;
 
 const MCP_INSTRUCTIONS_BASE: &str = "\
 kvor provides LSP intelligence over stdio:\n\
-- file_outline: symbols; inspect_symbol (+include_callers): defs, refs, callers.\n\
-- validate_edit (file or `changes`<=8) verifies edits atomically.\n\
+- find_symbol: workspace symbol search; file_outline: file symbols.\n\
+- inspect_symbol (+include_callers/callees/implementations/type_definition/snippets): defs, refs.\n\
+- validate_edit (file or `changes`<=8, +apply_safe_fixes) verifies edits atomically.\n\
 - get_diagnostics: `paths` (1..=64) or omit for dir.\n\
 - Pass `workspace` or abs paths (--allowed-root) for stateless calls.\n\
 - `server_status`: `indexing`->wait_ready_ms<=5000; `untrusted_skipped`/`stack_inactive`->`hint`.";

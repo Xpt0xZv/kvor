@@ -102,7 +102,7 @@ fn cli_mcp_slice2_multifile_outline_callers_and_readonly_e2e() -> Result<(), Box
   assert!(ro_out.status.success() && ro_out.stderr.is_empty());
   let ro_reps: Vec<JsonValue> = String::from_utf8(ro_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let tools = ro_reps[0].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).ok_or("tools")?;
-  assert_eq!(tools.len(), 5);
+  assert_eq!(tools.len(), 6);
   assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("file_outline")));
   assert_eq!(tp(&ro_reps[1])?.1.get("error").and_then(JsonValue::as_str), Some("read_only"));
   assert_eq!(ro_reps[2].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), Some(-32602));

@@ -351,13 +351,30 @@ pub fn untrusted_hint(skipped_bins: &[&str], workspace: &Path) -> Option<String>
   Some(short)
 }
 
+const fn is_control_or_bidi(c: char) -> bool {
+  matches!(
+    c,
+    '\x00'..='\x1F'
+      | '\x7F'
+      | '\u{0080}'..='\u{009F}'
+      | '\u{202A}'..='\u{202E}'
+      | '\u{2066}'..='\u{2069}'
+      | '\u{200E}'
+      | '\u{200F}'
+      | '\u{061C}'
+  )
+}
+
+/// Returns true if `text` contains any C0/C1 control character or Unicode bidi control character.
+#[must_use]
+pub fn has_control_or_bidi(text: &str) -> bool {
+  text.chars().any(is_control_or_bidi)
+}
+
 /// Removes C0/C1 control characters and bidi overrides so untrusted path text cannot spoof a terminal or UI.
 #[must_use]
 pub fn strip_control_and_bidi(text: &str) -> String {
-  text.chars().filter(|&c| !matches!(c,
-    '\x00'..='\x1F' | '\x7F' | '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-  )).collect()
+  text.chars().filter(|&c| !is_control_or_bidi(c)).collect()
 }
 
 /// Strips the Windows verbatim prefix and uppercases a lowercase drive letter (`\\?\c:\x` → `C:\x`).

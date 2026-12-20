@@ -693,7 +693,7 @@ fn mcp_tools_and_arguments_cannot_mutate_trust_and_set_workspace_reloads_from_st
     // Schemas expose no trust knob anywhere.
     let list = tools_list_result();
     let tools = list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let mut names = Vec::new();
     collect_property_names(&list, &mut names);
     for t in tools {

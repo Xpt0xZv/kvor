@@ -2,12 +2,13 @@
 //! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `install`, `update`, `list`, `remove`, `stats`, `trust`).
 
 use kvor_core::{
-  AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError,
-  MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, PathError, StatsReport, StatsStore,
-  ToolFilter, ToolHealth, ToolId, ToolScope, TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId,
-  WorkspaceProfile, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe,
-  load_store, parse_lang_csv, parse_tools_csv, remove_trusted_root, resolve_tool,
-  run_check_with_filter, run_doctor, run_doctor_for_profile, scan_workspace_profile, untrusted_hint,
+  AllowedRoots, CheckReport, DoctorToolReport, KvorError, MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS,
+  MIN_MAX_LSP_PROCS, PathError, StatsReport, StatsStore, ToolFilter, ToolHealth, ToolId, ToolScope,
+  TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId, WorkspaceProfile, WorkspaceSession,
+  add_trusted_root, compute_default_max_lsp_procs, default_kvor_dir, default_max_lsp_procs,
+  is_safe_cli_rel_probe, load_store, logical_cores, parse_lang_csv, parse_tools_csv,
+  remove_trusted_root, resolve_tool, run_check_with_filter, run_doctor, run_doctor_for_profile,
+  scan_workspace_profile, untrusted_hint,
 };
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
@@ -22,7 +23,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
@@ -46,7 +47,8 @@ enum Cmd {
   Check {
     paths: Vec<PathBuf>,
     workspace: Option<PathBuf>,
-    max_procs: usize,
+    max_procs: Option<usize>,
+    memory_budget_mb: Option<u64>,
     json: bool,
     trust_workspace: bool,
     trust_roots: Vec<PathBuf>,
@@ -55,7 +57,8 @@ enum Cmd {
   Mcp {
     workspace: Option<PathBuf>,
     allowed_roots: Vec<PathBuf>,
-    max_procs: usize,
+    max_procs: Option<usize>,
+    memory_budget_mb: Option<u64>,
     trust_workspace: bool,
     read_only: bool,
     trust_roots: Vec<PathBuf>,
@@ -79,9 +82,10 @@ fn main() -> ExitCode {
     Cmd::Help => { print_help(); ExitCode::SUCCESS }
     Cmd::Version => { print_version(); ExitCode::SUCCESS }
     Cmd::Doctor { json, workspace, filter } => run_doctor_cmd(json, workspace.as_deref(), &filter),
-    Cmd::Check { paths, workspace: ws_opt, max_procs, json, trust_workspace, trust_roots, filter } => {
+    Cmd::Check { paths, workspace: ws_opt, max_procs, memory_budget_mb, json, trust_workspace, trust_roots, filter } => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or_else(|| cwd.clone());
+      let effective_max_procs = resolve_effective_max_procs(max_procs, memory_budget_mb);
       let targets: Vec<PathBuf> = paths.into_iter().map(|p| {
         if is_safe_cli_rel_probe(&p) {
           if fs::symlink_metadata(ws.join(&p)).is_ok() { return p; }
@@ -99,7 +103,7 @@ fn main() -> ExitCode {
         Ok(roots) => roots,
         Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
       };
-      match run_check_with_filter(&ws, &targets, max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust), &filter) {
+      match run_check_with_filter(&ws, &targets, effective_max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust), &filter) {
         Ok(rep) => {
           let hint = untrusted_hint(&rep.skipped_untrusted, Path::new(&rep.workspace));
           if json {
@@ -123,7 +127,7 @@ fn main() -> ExitCode {
         }
       }
     }
-    Cmd::Mcp { workspace: ws_opt, allowed_roots: roots, max_procs, trust_workspace, read_only, trust_roots, filter } => {
+    Cmd::Mcp { workspace: ws_opt, allowed_roots: roots, max_procs, memory_budget_mb, trust_workspace, read_only, trust_roots, filter } => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or(cwd);
       let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
@@ -131,8 +135,16 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
+      let effective_max_procs = resolve_effective_max_procs(max_procs, memory_budget_mb);
       let session = match WorkspaceSession::new(allowed, &ws) {
-        Ok(s) => s.with_max_lsp_procs(max_procs).with_read_only(read_only).with_tool_filter(filter),
+        Ok(s) => {
+          let s = s.with_max_lsp_procs(effective_max_procs).with_read_only(read_only).with_tool_filter(filter);
+          if let Some(mb) = memory_budget_mb {
+            s.with_memory_budget_bytes(mb.saturating_mul(1024 * 1024))
+          } else {
+            s
+          }
+        }
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
       let active_ws = session.active_workspace();
@@ -690,9 +702,24 @@ fn push_trust_root(trust_roots: &mut Vec<PathBuf>, raw: &std::ffi::OsStr) -> Res
   Ok(())
 }
 
+fn resolve_effective_max_procs(explicit: Option<usize>, memory_budget_mb: Option<u64>) -> usize {
+  if let Some(n) = explicit {
+    return n.clamp(MIN_MAX_LSP_PROCS, MAX_MAX_LSP_PROCS);
+  }
+  if let Some(mb) = memory_budget_mb {
+    return compute_default_max_lsp_procs(logical_cores(), Some(mb.saturating_mul(1024 * 1024)));
+  }
+  default_max_lsp_procs()
+}
+
 fn parse_max_lsp_procs(raw: &str) -> Result<usize, String> {
   let val = raw.parse::<usize>().map_err(|_| format!("invalid --max-lsp-procs `{raw}`"))?;
   (MIN_MAX_LSP_PROCS..=MAX_MAX_LSP_PROCS).contains(&val).then_some(val).ok_or_else(|| format!("--max-lsp-procs `{val}` out of range"))
+}
+
+fn parse_memory_budget_mb(raw: &str) -> Result<u64, String> {
+  let val = raw.parse::<u64>().map_err(|_| format!("invalid --memory-budget-mb `{raw}`"))?;
+  (64..=1_048_576).contains(&val).then_some(val).ok_or_else(|| format!("--memory-budget-mb `{val}` out of range (expected 64..=1048576)"))
 }
 
 #[derive(Default)]
@@ -803,7 +830,7 @@ fn parse_doctor(args: &[OsString]) -> Result<Cmd, String> {
 }
 
 fn parse_check(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut paths, mut ws, mut max_procs, mut json, mut raw_only, mut i) = (Vec::new(), None, DEFAULT_MAX_LSP_PROCS, false, false, 0);
+  let (mut paths, mut ws, mut max_procs, mut memory_budget_mb, mut json, mut raw_only, mut i) = (Vec::new(), None, None, None, false, false, 0);
   let (mut trust_workspace, mut trust_roots, mut filter_acc) = (false, Vec::new(), FilterAcc::default());
   while i < args.len() {
     if !raw_only && args[i].to_str().is_some() {
@@ -816,14 +843,16 @@ fn parse_check(args: &[OsString]) -> Result<Cmd, String> {
           "--trust-workspace" => { trust_workspace = true; i += 1; continue; }
           "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; continue; }
           "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; continue; }
-          "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; continue; }
+          "--max-lsp-procs" => { max_procs = Some(parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?); i += 2; continue; }
+          "--memory-budget-mb" => { memory_budget_mb = Some(parse_memory_budget_mb(args.get(i + 1).ok_or("missing --memory-budget-mb")?.to_str().ok_or("invalid UTF-8")?)?); i += 2; continue; }
           _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; continue; }
           _ if s.starts_with("--workspace=") => {
             let d = &s["--workspace=".len()..];
             if d.is_empty() { return Err("empty --workspace=".into()); }
             ws = Some(PathBuf::from(d)); i += 1; continue;
           }
-          _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; continue; }
+          _ if s.starts_with("--max-lsp-procs=") => { max_procs = Some(parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?); i += 1; continue; }
+          _ if s.starts_with("--memory-budget-mb=") => { memory_budget_mb = Some(parse_memory_budget_mb(&s["--memory-budget-mb=".len()..])?); i += 1; continue; }
           _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
           _ => {}
         }
@@ -835,12 +864,12 @@ fn parse_check(args: &[OsString]) -> Result<Cmd, String> {
   if paths.is_empty() {
     Err("`kvor check` requires <path...>".into())
   } else {
-    Ok(Cmd::Check { paths, workspace: ws, max_procs, json, trust_workspace, trust_roots, filter })
+    Ok(Cmd::Check { paths, workspace: ws, max_procs, memory_budget_mb, json, trust_workspace, trust_roots, filter })
   }
 }
 
 fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, 0);
+  let (mut ws, mut roots, mut max_procs, mut memory_budget_mb, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), None, None, false, false, 0);
   let (mut trust_roots, mut filter_acc) = (Vec::new(), FilterAcc::default());
   while i < args.len() {
     if filter_acc.try_consume(args, &mut i)? { continue; }
@@ -852,7 +881,8 @@ fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
       "--read-only" => { read_only = true; i += 1; }
       "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
       "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
-      "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; }
+      "--max-lsp-procs" => { max_procs = Some(parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?); i += 2; }
+      "--memory-budget-mb" => { memory_budget_mb = Some(parse_memory_budget_mb(args.get(i + 1).ok_or("missing --memory-budget-mb")?.to_str().ok_or("invalid UTF-8")?)?); i += 2; }
       _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; }
       _ if s.starts_with("--workspace=") => {
         let d = &s["--workspace=".len()..];
@@ -864,7 +894,8 @@ fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
         if d.is_empty() { return Err("empty --allowed-root=".into()); }
         roots.push(PathBuf::from(d)); i += 1;
       }
-      _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; }
+      _ if s.starts_with("--max-lsp-procs=") => { max_procs = Some(parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?); i += 1; }
+      _ if s.starts_with("--memory-budget-mb=") => { memory_budget_mb = Some(parse_memory_budget_mb(&s["--memory-budget-mb=".len()..])?); i += 1; }
       _ => return Err(format!("unknown argument `{s}`")),
     }
   }
@@ -872,6 +903,7 @@ fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
     workspace: ws,
     allowed_roots: roots,
     max_procs,
+    memory_budget_mb,
     trust_workspace,
     read_only,
     trust_roots,
@@ -1170,11 +1202,12 @@ mod tests {
       Cmd::Doctor { json: true, workspace: None, filter: ToolFilter::default() }
     );
     assert_eq!(
-      parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?,
+      parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into(), "--memory-budget-mb=512".into()])?,
       Cmd::Check {
         paths: vec!["a.py".into()],
         workspace: None,
-        max_procs: 1,
+        max_procs: Some(1),
+        memory_budget_mb: Some(512),
         json: false,
         trust_workspace: false,
         trust_roots: Vec::new(),
@@ -1182,11 +1215,12 @@ mod tests {
       }
     );
     assert_eq!(
-      parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?,
+      parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into(), "--memory-budget-mb".into(), "2048".into()])?,
       Cmd::Mcp {
         workspace: None,
         allowed_roots: Vec::new(),
-        max_procs: 32,
+        max_procs: Some(32),
+        memory_budget_mb: Some(2048),
         trust_workspace: false,
         read_only: false,
         trust_roots: Vec::new(),
@@ -1198,7 +1232,8 @@ mod tests {
       Cmd::Check {
         paths: vec!["a.py".into()],
         workspace: None,
-        max_procs: DEFAULT_MAX_LSP_PROCS,
+        max_procs: None,
+        memory_budget_mb: None,
         json: false,
         trust_workspace: true,
         trust_roots: Vec::new(),
@@ -1210,7 +1245,8 @@ mod tests {
       Cmd::Check {
         paths: vec!["a.py".into()],
         workspace: None,
-        max_procs: DEFAULT_MAX_LSP_PROCS,
+        max_procs: None,
+        memory_budget_mb: None,
         json: false,
         trust_workspace: false,
         trust_roots: vec!["r1".into(), "r2".into()],
@@ -1222,7 +1258,8 @@ mod tests {
       Cmd::Mcp {
         workspace: None,
         allowed_roots: Vec::new(),
-        max_procs: DEFAULT_MAX_LSP_PROCS,
+        max_procs: None,
+        memory_budget_mb: None,
         trust_workspace: true,
         read_only: false,
         trust_roots: Vec::new(),
@@ -1234,7 +1271,8 @@ mod tests {
       Cmd::Mcp {
         workspace: None,
         allowed_roots: Vec::new(),
-        max_procs: DEFAULT_MAX_LSP_PROCS,
+        max_procs: None,
+        memory_budget_mb: None,
         trust_workspace: false,
         read_only: false,
         trust_roots: vec!["r1".into(), "r2".into()],
@@ -1246,13 +1284,21 @@ mod tests {
       Cmd::Mcp {
         workspace: None,
         allowed_roots: Vec::new(),
-        max_procs: DEFAULT_MAX_LSP_PROCS,
+        max_procs: None,
+        memory_budget_mb: None,
         trust_workspace: false,
         read_only: true,
         trust_roots: Vec::new(),
         filter: ToolFilter::default(),
       }
     );
+    assert_eq!(resolve_effective_max_procs(None, Some(1024)), 2);
+    assert_eq!(resolve_effective_max_procs(Some(12), Some(1024)), 12);
+    assert!(resolve_effective_max_procs(None, None) >= MIN_MAX_LSP_PROCS);
+    for bad_mb in ["0", "63", "1048577", "-1", "abc", ""] {
+      assert!(parse_cli(&["check".into(), "a.py".into(), format!("--memory-budget-mb={bad_mb}").into()]).is_err());
+      assert!(parse_cli(&["mcp".into(), "--memory-budget-mb".into(), bad_mb.into()]).is_err());
+    }
     assert_eq!(parse_cli(&["trust".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Grant("repo".into())));
     assert_eq!(parse_cli(&["trust".into(), "--list".into()])?, Cmd::Trust(TrustCmd::List));
     assert_eq!(parse_cli(&["trust".into(), "--remove".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Remove("repo".into())));
