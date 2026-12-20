@@ -262,6 +262,39 @@ fn crc32_advance_zeros(crc: u32, mut count: u64) -> u32 {
   !state
 }
 
+fn gzip_store(data: &[u8]) -> Vec<u8> {
+  let mut c = 0xffff_ffffu32;
+  for &b in data {
+    c = crc32_step(c, b);
+  }
+  let crc = !c;
+  let chunk_cap = 65_535usize;
+  let block_count = data.len().div_ceil(chunk_cap).max(1);
+  let mut gz = Vec::with_capacity(10 + data.len() + block_count * 5 + 8);
+  gz.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+  if data.is_empty() {
+    gz.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+  } else {
+    let mut chunks = data.chunks(chunk_cap).peekable();
+    while let Some(chunk) = chunks.next() {
+      let bfinal = u8::from(chunks.peek().is_none());
+      let len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
+      gz.push(bfinal);
+      gz.extend_from_slice(&len.to_le_bytes());
+      gz.extend_from_slice(&(!len).to_le_bytes());
+      gz.extend_from_slice(chunk);
+    }
+  }
+  gz.extend_from_slice(&crc.to_le_bytes());
+  let isize_u32 = u32::try_from(data.len() & 0xffff_ffff).unwrap_or(0);
+  gz.extend_from_slice(&isize_u32.to_le_bytes());
+  gz
+}
+
+fn build_targz_bytes(entries: &[TarEntry<'_>]) -> Vec<u8> {
+  gzip_store(&build_tar_bytes(entries))
+}
+
 /// Builds a valid `.tar.gz` containing one header for `name` declaring `declared_size` zero bytes,
 /// compressed with fixed-Huffman DEFLATE in ~1-3 MiB RAM/disk without materializing 500 MiB.
 fn build_zero_payload_targz(name: &str, declared_size: u64) -> Vec<u8> {
@@ -545,7 +578,7 @@ fn digest_mismatch_rejected_before_tar_and_leaves_zero_state() -> TestResult {
   let (_, kvor) = tmp.home_and_kvor()?;
 
   // 1. Even if the payload is a valid tar containing traversal & symlink attacks, digest mismatch must trigger BEFORE tar runs.
-  let evil_tar = build_tar_bytes(&[
+  let evil_tar = build_targz_bytes(&[
     TarEntry { name: "../evil", kind: TarEntryKind::File(b"pwned") },
     TarEntry { name: "sym", kind: TarEntryKind::Symlink("/etc/passwd") },
     TarEntry { name: ManagedTool::Ruff.exe_name(), kind: TarEntryKind::File(b"fake") },
@@ -630,7 +663,7 @@ fn tar_preflight_rejects_malicious_entries() -> TestResult {
   for (idx, (label, entries, expected_substr)) in cases.iter().enumerate() {
     let tmp_case = TempDir::new(&format!("pf-{idx}"))?;
     let (_, kvor) = tmp_case.home_and_kvor()?;
-    let tar_bytes = build_tar_bytes(entries);
+    let tar_bytes = build_targz_bytes(entries);
     let spec = spec_for_payload(ManagedTool::Tvek, host_target, ArchiveFormat::TarGz, &tar_bytes);
     let fetcher = SpyFetcher::new(tar_bytes);
     let res = install_spec(&kvor, &spec, false, &fetcher);
@@ -657,7 +690,7 @@ fn tar_preflight_enforces_256_entry_limit() -> TestResult {
   let mut over_entries: Vec<TarEntry<'_>> =
     over_names.iter().map(|n| TarEntry { name: n.as_str(), kind: TarEntryKind::File(b"1") }).collect();
   over_entries.push(TarEntry { name: exe_name, kind: TarEntryKind::File(bin_bytes) });
-  let over_tar = build_tar_bytes(&over_entries);
+  let over_tar = build_targz_bytes(&over_entries);
   let over_spec = spec_for_payload(ManagedTool::Tvek, host_target, ArchiveFormat::TarGz, &over_tar);
   let over_res = install_spec(&kvor_over, &over_spec, false, &SpyFetcher::new(over_tar));
   assert!(
@@ -673,7 +706,7 @@ fn tar_preflight_enforces_256_entry_limit() -> TestResult {
     exact_names.iter().map(|n| TarEntry { name: n.as_str(), kind: TarEntryKind::File(b"1") }).collect();
   let depth2_name = if cfg!(windows) { "pkg/tvek.exe" } else { "pkg/tvek" };
   exact_entries.push(TarEntry { name: depth2_name, kind: TarEntryKind::File(bin_bytes) });
-  let exact_tar = build_tar_bytes(&exact_entries);
+  let exact_tar = build_targz_bytes(&exact_entries);
   let exact_spec = spec_for_payload(ManagedTool::Tvek, host_target, ArchiveFormat::TarGz, &exact_tar);
   let exact_res = install_spec(&kvor_exact, &exact_spec, false, &SpyFetcher::new(exact_tar))?;
   assert_eq!(exact_res.outcome, InstallOutcome::Installed);
@@ -683,7 +716,7 @@ fn tar_preflight_enforces_256_entry_limit() -> TestResult {
   let dot_tmp = TempDir::new("pf-dot-norm")?;
   let (_, kvor_dot) = dot_tmp.home_and_kvor()?;
   let dot_name = if cfg!(windows) { "pkg/./tvek.exe" } else { "pkg/./tvek" };
-  let dot_tar = build_tar_bytes(&[TarEntry { name: dot_name, kind: TarEntryKind::File(bin_bytes) }]);
+  let dot_tar = build_targz_bytes(&[TarEntry { name: dot_name, kind: TarEntryKind::File(bin_bytes) }]);
   let dot_spec = spec_for_payload(ManagedTool::Tvek, host_target, ArchiveFormat::TarGz, &dot_tar);
   assert_eq!(install_spec(&kvor_dot, &dot_spec, false, &SpyFetcher::new(dot_tar))?.outcome, InstallOutcome::Installed);
   Ok(())
@@ -887,7 +920,7 @@ fn list_reports_outdated_version_and_target_and_update_heals() -> TestResult {
   let (_, kvor) = tmp.home_and_kvor()?;
   let tool = ManagedTool::Tvek;
   let new_bytes = b"new-tvek-binary";
-  let tar_bytes = build_tar_bytes(&[TarEntry { name: tool.exe_name(), kind: TarEntryKind::File(new_bytes) }]);
+  let tar_bytes = build_targz_bytes(&[TarEntry { name: tool.exe_name(), kind: TarEntryKind::File(new_bytes) }]);
   let spec = spec_for_payload(tool, host_target, ArchiveFormat::TarGz, &tar_bytes);
   let fetcher = SpyFetcher::new(tar_bytes);
 
@@ -963,7 +996,7 @@ fn store_fail_closed_and_refuse_overwrite() -> TestResult {
   let receipt_path = kvor.join(RECEIPT_FILE_NAME);
 
   // Build valid archive for install_spec / update_spec overwrite-refusal tests
-  let dummy_tar = build_tar_bytes(&[TarEntry {
+  let dummy_tar = build_targz_bytes(&[TarEntry {
     name: ManagedTool::Tvek.exe_name(),
     kind: TarEntryKind::File(b"bin"),
   }]);
@@ -1068,7 +1101,7 @@ fn store_save_rejects_invalid_and_tampering_mid_fetch() -> TestResult {
   assert!(!receipt_path.exists());
 
   let kvor_for_tamper = kvor.clone();
-  let tamper_payload = build_tar_bytes(&[TarEntry {
+  let tamper_payload = build_targz_bytes(&[TarEntry {
     name: ManagedTool::Tvek.exe_name(),
     kind: TarEntryKind::File(b"bin2"),
   }]);
@@ -1088,7 +1121,7 @@ fn store_symlink_junction_and_type_confusion_rejection() -> TestResult {
   let Some(host_target) = current_target() else {
     return Ok(());
   };
-  let tar_bytes = build_tar_bytes(&[TarEntry {
+  let tar_bytes = build_targz_bytes(&[TarEntry {
     name: ManagedTool::Tvek.exe_name(),
     kind: TarEntryKind::File(b"bin"),
   }]);

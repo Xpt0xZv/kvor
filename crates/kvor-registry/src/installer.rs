@@ -1526,6 +1526,19 @@ fn decompress_gzip_bounded(archive_path: &Path, out_dir: &Path, exe_name: &str) 
   Ok(dest_path)
 }
 
+fn check_tar_stderr(stderr_bytes: &[u8]) -> Result<(), RegistryError> {
+  if !stderr_bytes.is_empty()
+    && String::from_utf8_lossy(stderr_bytes)
+      .to_ascii_lowercase()
+      .contains("removing leading")
+  {
+    return Err(RegistryError::ArchiveAudit(
+      "tar stripped leading path prefix (possible traversal or absolute path)".into(),
+    ));
+  }
+  Ok(())
+}
+
 fn run_tar_list(tar_path: &Path, archive_path: &Path, format: ArchiveFormat) -> Result<String, RegistryError> {
   let mut cmd = build_tar_command(tar_path);
   let flag = if format == ArchiveFormat::TarGz { "-ztvf" } else { "-tvf" };
@@ -1561,6 +1574,7 @@ fn run_tar_list(tar_path: &Path, archive_path: &Path, format: ArchiveFormat) -> 
     let err_msg = clean_term(String::from_utf8_lossy(&stderr_bytes).trim());
     return Err(RegistryError::ArchiveAudit(format!("tar -tvf failed ({status}): {err_msg}")));
   }
+  check_tar_stderr(&stderr_bytes)?;
 
   String::from_utf8(stdout_bytes)
     .map_err(|_| RegistryError::ArchiveAudit("tar listing contains invalid UTF-8".into()))
@@ -1627,6 +1641,7 @@ fn run_tar_extract(
     let err_msg = clean_term(String::from_utf8_lossy(&stderr_bytes).trim());
     return Err(RegistryError::ArchiveAudit(format!("tar extract failed ({status}): {err_msg}")));
   }
+  check_tar_stderr(&stderr_bytes)?;
   Ok(())
 }
 
@@ -2127,6 +2142,22 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
     }
     assert!(audit_tar_listing(&over_entries, "ruff").is_err());
     Ok(())
+  }
+
+  #[test]
+  fn tar_stderr_rejects_stripped_leading_prefixes() {
+    assert!(check_tar_stderr(b"").is_ok());
+    assert!(check_tar_stderr(b"tar: benign notice\n").is_ok());
+    for bad in [
+      &b"tar: removing leading '../' from member names\n"[..],
+      &b"tar: Removing leading '/' from member names\n"[..],
+    ] {
+      assert!(
+        matches!(check_tar_stderr(bad), Err(RegistryError::ArchiveAudit(_))),
+        "must reject stderr {:?}",
+        String::from_utf8_lossy(bad)
+      );
+    }
   }
 
   #[test]
