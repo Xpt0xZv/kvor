@@ -193,7 +193,7 @@ fn mcp_slice2_schemas_boundaries_and_domain_errors() -> Result<(), Box<dyn std::
       .get("tools")
       .and_then(JsonValue::as_array)
       .ok_or("tools")?;
-    assert_eq!(tools.len(), if ro { 5 } else { 6 });
+    assert_eq!(tools.len(), if ro { 6 } else { 7 });
     assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("file_outline")));
   }
 

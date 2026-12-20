@@ -4,7 +4,8 @@
 //! Trust is granted by a human through `kvor trust <dir>` (persisted in `~/.kvor/trusted-workspaces.json`) or
 //! per process through `--trust-workspace`. Nothing reachable from MCP can create, widen or persist trust.
 
-use crate::path::{KVOR_STATE_DIR, is_secret_or_vcs_path, strip_windows_verbatim_prefix};
+use crate::path::{has_reserved_device_name, is_secret_or_vcs_path, strip_windows_verbatim_prefix};
+use crate::state::{is_unc_or_leading_double_slash, resolve_kvor_dir};
 use crate::toolchain::{ToolId, home_dir};
 use kvor_json::{JsonValue, obj, parse_json, to_json_string};
 use std::fmt;
@@ -18,6 +19,7 @@ pub const MAX_TRUST_STORE_BYTES: u64 = 64 * 1024;
 pub const MAX_TRUST_ROOTS: usize = 256;
 pub const MAX_TRUST_ROOT_BYTES: usize = 4096;
 pub const MAX_TRUST_HINT_BYTES: usize = 200;
+pub const MAX_CLI_TRUST_ROOTS: usize = 64;
 const TRUST_STORE_VERSION: i64 = 1;
 
 /// Why a directory cannot become a [`TrustRoot`].
@@ -62,13 +64,13 @@ pub enum TrustStoreError {
 impl fmt::Display for TrustStoreError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::HomeUnavailable => f.write_str("HOME/USERPROFILE is unset or not a clean absolute path"),
-      Self::Symlinked => f.write_str("trust store or ~/.kvor is a symlink"),
-      Self::NotADirectory => f.write_str("~/.kvor is not a directory"),
+      Self::HomeUnavailable => f.write_str("KVOR_HOME/HOME/USERPROFILE is unset or not a clean absolute path"),
+      Self::Symlinked => f.write_str("trust store or kvor state dir is a symlink"),
+      Self::NotADirectory => f.write_str("kvor state dir is not a directory"),
       Self::NotARegularFile => f.write_str("trust store is not a regular file"),
       Self::ChangedWhileOpening => f.write_str("trust store changed while opening"),
-      Self::InsecurePermissions => f.write_str("trust store is group/world-writable"),
-      Self::WrongOwner => f.write_str("trust store is not owned by the home directory owner"),
+      Self::InsecurePermissions => f.write_str("trust store is group/world-writable; chmod 700/600 or set KVOR_HOME to a private POSIX path"),
+      Self::WrongOwner => f.write_str("trust store is not owned by the current user or home directory owner"),
       Self::TooLarge => write!(f, "trust store exceeds {MAX_TRUST_STORE_BYTES} bytes"),
       Self::Malformed => f.write_str("trust store is not valid JSON"),
       Self::Schema(reason) => write!(f, "trust store schema violation: {reason}"),
@@ -86,19 +88,54 @@ impl From<io::Error> for TrustStoreError {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrustRoot(PathBuf);
 
+/// Cached state-directory and home-directory context for validating batches of [`TrustRoot`]s.
+#[derive(Clone, Debug)]
+pub struct TrustRootContext {
+  protected: Vec<PathBuf>,
+  canonical_home: Option<PathBuf>,
+}
+
+impl TrustRootContext {
+  /// Snapshots the active protected state directories and canonical `$HOME` once.
+  #[must_use]
+  pub fn current() -> Self {
+    Self {
+      protected: crate::state::protected_state_dirs(None, None),
+      canonical_home: home_dir().and_then(|h| fs::canonicalize(h).ok()).map(|h| normalize_trust_path(&h)),
+    }
+  }
+
+  /// Canonicalises and validates `dir` against this cached context.
+  ///
+  /// # Errors
+  /// Returns [`TrustRootError`] when `dir` cannot be resolved or must never be trusted.
+  pub fn resolve(&self, dir: &Path) -> Result<TrustRoot, TrustRootError> {
+    TrustRoot::from_dir_with_context(dir, &self.protected, self.canonical_home.as_deref())
+  }
+}
+
 impl TrustRoot {
   /// Canonicalises `dir` and rejects non-directories, secret/VCS paths, filesystem roots and the home directory.
   ///
   /// # Errors
   /// Returns [`TrustRootError`] when `dir` cannot be resolved or must never be trusted.
   pub fn from_dir(dir: &Path) -> Result<Self, TrustRootError> {
+    TrustRootContext::current().resolve(dir)
+  }
+
+  fn from_dir_with_context(dir: &Path, protected: &[PathBuf], canonical_home: Option<&Path>) -> Result<Self, TrustRootError> {
+    if is_unc_or_leading_double_slash(dir) || has_reserved_device_name(dir) {
+      return Err(TrustRootError::SecretOrVcsPath);
+    }
     let canonical = fs::canonicalize(dir).map_err(TrustRootError::Io)?;
     if !fs::metadata(&canonical).map_err(TrustRootError::Io)?.is_dir() { return Err(TrustRootError::NotADirectory); }
     let normalized = normalize_trust_path(&canonical);
     if is_secret_or_vcs_path(&normalized) { return Err(TrustRootError::SecretOrVcsPath); }
+    if crate::state::is_inside_protected_state_dir(&normalized, protected) {
+      return Err(TrustRootError::SecretOrVcsPath);
+    }
     if !normalized.components().any(|c| matches!(c, Component::Normal(_))) { return Err(TrustRootError::FilesystemRoot); }
-    let canonical_home = home_dir().and_then(|h| fs::canonicalize(h).ok()).map(|h| normalize_trust_path(&h));
-    if canonical_home.as_deref() == Some(normalized.as_path()) { return Err(TrustRootError::HomeDirectory); }
+    if canonical_home == Some(normalized.as_path()) { return Err(TrustRootError::HomeDirectory); }
     Ok(Self(normalized))
   }
 
@@ -116,9 +153,9 @@ impl TrustRoot {
   }
 }
 
-/// Immutable snapshot of who is trusted: persisted store roots plus an optional per-process CLI root.
+/// Immutable snapshot of who is trusted: persisted store roots plus ephemeral per-process CLI roots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrustPolicy { store: Vec<TrustRoot>, cli: Option<TrustRoot> }
+pub struct TrustPolicy { store: Vec<TrustRoot>, cli: Vec<TrustRoot> }
 
 impl TrustPolicy {
   /// Nothing is trusted; gated servers never spawn.
@@ -126,38 +163,64 @@ impl TrustPolicy {
   pub fn untrusted() -> Self { Self::default() }
 
   #[must_use]
-  pub fn new(store: Vec<TrustRoot>, cli: Option<TrustRoot>) -> Self { Self { store, cli } }
+  pub fn new(store: Vec<TrustRoot>, cli: Option<TrustRoot>) -> Self { Self { store, cli: cli.into_iter().collect() } }
+
+  /// Returns a copy of this policy with `roots` appended to the ephemeral CLI roots, deduplicated and capped at [`MAX_CLI_TRUST_ROOTS`].
+  #[must_use]
+  pub fn with_cli_trust_roots(mut self, roots: impl IntoIterator<Item = TrustRoot>) -> Self {
+    for root in roots {
+      if !self.cli.contains(&root) {
+        if self.cli.len() >= MAX_CLI_TRUST_ROOTS { break; }
+        self.cli.push(root);
+      }
+    }
+    self
+  }
 
   /// Trusts only `dir` (canonicalised), in memory, as `--trust-workspace` does.
   ///
   /// # Errors
   /// Returns [`TrustRootError`] when `dir` cannot be trusted.
-  pub fn for_cli_root(dir: &Path) -> Result<Self, TrustRootError> { Ok(Self { store: Vec::new(), cli: Some(TrustRoot::from_dir(dir)?) }) }
+  pub fn for_cli_root(dir: &Path) -> Result<Self, TrustRootError> { Ok(Self { store: Vec::new(), cli: vec![TrustRoot::from_dir(dir)?] }) }
 
   /// Loads store roots from `kvor_dir` (fail closed: any rejection yields an empty store plus one stderr line).
   #[must_use]
   pub fn load(kvor_dir: Option<&Path>, cli: Option<TrustRoot>) -> Self {
-    Self { store: kvor_dir.map(load_store_roots_fail_closed).unwrap_or_default(), cli }
+    Self::load_with_cli_roots(kvor_dir, cli.into_iter().collect())
   }
 
-  /// [`TrustPolicy::load`] from `~/.kvor`.
+  /// Loads store roots from `kvor_dir` with multiple deduplicated ephemeral CLI roots (capped at [`MAX_CLI_TRUST_ROOTS`]).
+  #[must_use]
+  pub fn load_with_cli_roots(kvor_dir: Option<&Path>, cli: Vec<TrustRoot>) -> Self {
+    let store = kvor_dir.map(load_store_roots_fail_closed).unwrap_or_default();
+    Self { store, cli: Vec::new() }.with_cli_trust_roots(cli)
+  }
+
+  /// [`TrustPolicy::load`] from the resolved `kvor` state directory.
   #[must_use]
   pub fn load_default(cli: Option<TrustRoot>) -> Self { Self::load(default_kvor_dir().as_deref(), cli) }
 
-  /// Same CLI root, store reloaded from `kvor_dir`.
+  /// [`TrustPolicy::load_with_cli_roots`] from the resolved `kvor` state directory.
   #[must_use]
-  pub fn reloaded(&self, kvor_dir: &Path) -> Self { Self::load(Some(kvor_dir), self.cli.clone()) }
+  pub fn load_default_with_cli_roots(cli: Vec<TrustRoot>) -> Self { Self::load_with_cli_roots(default_kvor_dir().as_deref(), cli) }
+
+  /// Same CLI roots, store reloaded from `kvor_dir`.
+  #[must_use]
+  pub fn reloaded(&self, kvor_dir: &Path) -> Self { Self::load_with_cli_roots(Some(kvor_dir), self.cli.clone()) }
 
   #[must_use]
   pub fn store_roots(&self) -> &[TrustRoot] { &self.store }
 
   #[must_use]
-  pub fn cli_root(&self) -> Option<&TrustRoot> { self.cli.as_ref() }
+  pub fn cli_root(&self) -> Option<&TrustRoot> { self.cli.first() }
+
+  #[must_use]
+  pub fn cli_roots(&self) -> &[TrustRoot] { &self.cli }
 
   /// Whether `subroot` lies inside a trusted root (component-wise, no case folding beyond the drive letter).
   #[must_use]
   pub fn is_trusted(&self, subroot: &Path) -> bool {
-    if self.cli.is_none() && self.store.is_empty() { return false; }
+    if self.cli.is_empty() && self.store.is_empty() { return false; }
     let normalized = normalize_trust_path(subroot);
     self.cli.iter().chain(&self.store).any(|root| root.contains(&normalized))
   }
@@ -167,9 +230,9 @@ impl TrustPolicy {
   pub fn allows(&self, tool: ToolId, subroot: &Path) -> bool { !tool.executes_repo_code() || self.is_trusted(subroot) }
 }
 
-/// `~/.kvor`, when the home directory is a clean absolute path.
+/// Resolved `kvor` state directory (`KVOR_HOME`, existing `~/.kvor`, Unix XDG fallback, or default `~/.kvor`).
 #[must_use]
-pub fn default_kvor_dir() -> Option<PathBuf> { home_dir().map(|home| home.join(KVOR_STATE_DIR)) }
+pub fn default_kvor_dir() -> Option<PathBuf> { resolve_kvor_dir().map(|r| r.kvor_dir) }
 
 /// Strict store read used by the CLI. A missing `~/.kvor` or store file is an empty store.
 ///
@@ -181,7 +244,7 @@ pub fn load_store(kvor_dir: &Path) -> Result<Vec<String>, TrustStoreError> {
     Err(e) => return Err(e.into()),
     Ok(m) if m.file_type().is_symlink() => return Err(TrustStoreError::Symlinked),
     Ok(m) if !m.is_dir() => return Err(TrustStoreError::NotADirectory),
-    Ok(_) => {}
+    Ok(m) => verify_dir_ownership(kvor_dir, &m)?,
   }
   let store_path = kvor_dir.join(TRUST_STORE_FILE_NAME);
   let link_meta = match fs::symlink_metadata(&store_path) {
@@ -288,13 +351,32 @@ pub fn untrusted_hint(skipped_bins: &[&str], workspace: &Path) -> Option<String>
   Some(short)
 }
 
+const fn is_control_or_bidi(c: char) -> bool {
+  matches!(
+    c,
+    '\x00'..='\x1F'
+      | '\x7F'
+      | '\u{0080}'..='\u{009F}'
+      | '\u{200B}'..='\u{200D}'
+      | '\u{202A}'..='\u{202E}'
+      | '\u{2066}'..='\u{2069}'
+      | '\u{200E}'
+      | '\u{200F}'
+      | '\u{061C}'
+      | '\u{FEFF}'
+  )
+}
+
+/// Returns true if `text` contains any C0/C1 control character or Unicode bidi control character.
+#[must_use]
+pub fn has_control_or_bidi(text: &str) -> bool {
+  text.chars().any(is_control_or_bidi)
+}
+
 /// Removes C0/C1 control characters and bidi overrides so untrusted path text cannot spoof a terminal or UI.
 #[must_use]
 pub fn strip_control_and_bidi(text: &str) -> String {
-  text.chars().filter(|&c| !matches!(c,
-    '\x00'..='\x1F' | '\x7F' | '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-  )).collect()
+  text.chars().filter(|&c| !is_control_or_bidi(c)).collect()
 }
 
 /// Strips the Windows verbatim prefix and uppercases a lowercase drive letter (`\\?\c:\x` → `C:\x`).
@@ -314,7 +396,14 @@ fn normalize_trust_path(path: &Path) -> PathBuf {
 
 fn load_store_roots_fail_closed(kvor_dir: &Path) -> Vec<TrustRoot> {
   match load_store(kvor_dir) {
-    Ok(entries) => entries.iter().filter_map(|entry| stored_entry_to_root(entry)).collect(),
+    Ok(entries) => {
+      let protected = crate::state::protected_state_dirs(Some(kvor_dir), None);
+      let canonical_home = home_dir().and_then(|h| fs::canonicalize(h).ok()).map(|h| normalize_trust_path(&h));
+      entries
+        .iter()
+        .filter_map(|entry| stored_entry_to_root(entry, &protected, canonical_home.as_deref()))
+        .collect()
+    }
     Err(e) => {
       eprintln!("kvor: ignoring workspace trust store ({e}); gated language servers stay disabled");
       Vec::new()
@@ -323,8 +412,8 @@ fn load_store_roots_fail_closed(kvor_dir: &Path) -> Vec<TrustRoot> {
 }
 
 /// A stored entry only counts when it still canonicalises to exactly itself (no symlink retargeting, no case drift).
-fn stored_entry_to_root(entry: &str) -> Option<TrustRoot> {
-  let root = TrustRoot::from_dir(Path::new(entry)).ok()?;
+fn stored_entry_to_root(entry: &str, protected: &[PathBuf], canonical_home: Option<&Path>) -> Option<TrustRoot> {
+  let root = TrustRoot::from_dir_with_context(Path::new(entry), protected, canonical_home).ok()?;
   (root.as_path() == normalize_trust_path(Path::new(entry))).then_some(root)
 }
 
@@ -346,6 +435,9 @@ fn validate_store_entry(entry: &str) -> Result<(), TrustStoreError> {
   if entry.is_empty() || entry.len() > MAX_TRUST_ROOT_BYTES { return Err(TrustStoreError::Schema("root length out of bounds")); }
   if entry.contains('\0') { return Err(TrustStoreError::Schema("root contains NUL")); }
   let path = Path::new(entry);
+  if is_unc_or_leading_double_slash(path) || has_reserved_device_name(path) {
+    return Err(TrustStoreError::Schema("root must not be a UNC or device path"));
+  }
   if !path.is_absolute() { return Err(TrustStoreError::Schema("root must be absolute")); }
   if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) { return Err(TrustStoreError::Schema("root must not contain `..`")); }
   Ok(())
@@ -355,28 +447,47 @@ fn ensure_kvor_dir(kvor_dir: &Path) -> Result<(), TrustStoreError> {
   match fs::symlink_metadata(kvor_dir) {
     Ok(m) if m.file_type().is_symlink() => Err(TrustStoreError::Symlinked),
     Ok(m) if !m.is_dir() => Err(TrustStoreError::NotADirectory),
-    Ok(_) => Ok(()),
-    Err(e) if e.kind() == io::ErrorKind::NotFound => create_private_dir(kvor_dir).map_err(Into::into),
+    Ok(m) => verify_dir_ownership(kvor_dir, &m),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      create_private_dir_all(kvor_dir)?;
+      let m = fs::symlink_metadata(kvor_dir)?;
+      if m.file_type().is_symlink() { return Err(TrustStoreError::Symlinked); }
+      if !m.is_dir() { return Err(TrustStoreError::NotADirectory); }
+      verify_dir_ownership(kvor_dir, &m)
+    }
     Err(e) => Err(e.into()),
   }
 }
 
 #[cfg(unix)]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
   use std::os::unix::fs::DirBuilderExt;
-  fs::DirBuilder::new().mode(0o700).create(dir)
+  fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> io::Result<()> { fs::DirBuilder::new().create(dir) }
+fn create_private_dir_all(dir: &Path) -> io::Result<()> { fs::DirBuilder::new().recursive(true).create(dir) }
+
+#[cfg(unix)]
+fn verify_dir_ownership(kvor_dir: &Path, dir_meta: &fs::Metadata) -> Result<(), TrustStoreError> {
+  use std::os::unix::fs::MetadataExt;
+  if dir_meta.mode() & 0o022 != 0 { return Err(TrustStoreError::InsecurePermissions); }
+  let parent = kvor_dir.parent().ok_or(TrustStoreError::HomeUnavailable)?;
+  if !crate::state::verify_owner_uid(parent, dir_meta.uid())? { return Err(TrustStoreError::WrongOwner); }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_dir_ownership(_kvor_dir: &Path, _dir_meta: &fs::Metadata) -> Result<(), TrustStoreError> { Ok(()) }
 
 #[cfg(unix)]
 fn verify_store_ownership(kvor_dir: &Path, link_meta: &fs::Metadata, open_meta: &fs::Metadata) -> Result<(), TrustStoreError> {
   use std::os::unix::fs::MetadataExt;
   if (link_meta.dev(), link_meta.ino()) != (open_meta.dev(), open_meta.ino()) { return Err(TrustStoreError::ChangedWhileOpening); }
   if open_meta.mode() & 0o022 != 0 { return Err(TrustStoreError::InsecurePermissions); }
-  let home = kvor_dir.parent().ok_or(TrustStoreError::HomeUnavailable)?;
-  if fs::metadata(home)?.uid() != open_meta.uid() { return Err(TrustStoreError::WrongOwner); }
+  let parent = kvor_dir.parent().ok_or(TrustStoreError::HomeUnavailable)?;
+  if !crate::state::verify_owner_uid(parent, open_meta.uid())? { return Err(TrustStoreError::WrongOwner); }
   Ok(())
 }
 
@@ -387,6 +498,7 @@ fn verify_store_ownership(_kvor_dir: &Path, _link_meta: &fs::Metadata, _open_met
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::path::KVOR_STATE_DIR;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -564,5 +676,90 @@ mod tests {
     let long = format!("/{}", "deep/".repeat(80));
     let bounded = untrusted_hint(&["rust-analyzer"], Path::new(&long)).unwrap_or_default();
     assert!(bounded.len() <= MAX_TRUST_HINT_BYTES && bounded.contains("kvor trust"));
+    assert!(has_control_or_bidi("a\u{200B}b"));
+    assert!(has_control_or_bidi("a\u{200C}b"));
+    assert!(has_control_or_bidi("a\u{200D}b"));
+    assert!(has_control_or_bidi("\u{FEFF}abc"));
+    assert_eq!(strip_control_and_bidi("\u{FEFF}a\u{200B}b\u{200C}c\u{200D}d"), "abcd");
+  }
+
+  #[test]
+  fn cli_trust_roots_deduplicate_cap_and_survive_reload() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = TempTree::new("multi-cli")?;
+    let kvor_dir = tree.kvor_dir()?;
+    write_store(&kvor_dir, &[])?;
+    let mut roots = Vec::with_capacity(MAX_CLI_TRUST_ROOTS + 2);
+    for idx in 0..(MAX_CLI_TRUST_ROOTS + 2) {
+      let dir = tree.0.join(format!("r{idx}"));
+      fs::create_dir_all(&dir)?;
+      roots.push(TrustRoot::from_dir(&dir)?);
+    }
+    let dup = roots[0].clone();
+    let policy = TrustPolicy::untrusted().with_cli_trust_roots(std::iter::once(dup).chain(roots.iter().cloned()));
+    assert_eq!(policy.cli_roots().len(), MAX_CLI_TRUST_ROOTS);
+    assert!(policy.is_trusted(roots[0].as_path()));
+    assert!(policy.is_trusted(roots[MAX_CLI_TRUST_ROOTS - 1].as_path()));
+    assert!(!policy.is_trusted(roots[MAX_CLI_TRUST_ROOTS].as_path()));
+    let reloaded = policy.reloaded(&kvor_dir);
+    assert_eq!(reloaded.cli_roots().len(), MAX_CLI_TRUST_ROOTS);
+    assert_eq!(reloaded.cli_root(), Some(&roots[0]));
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn unix_group_writable_kvor_dir_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = TempTree::new("dir-perms")?;
+    let kvor_dir = tree.kvor_dir()?;
+    write_store(&kvor_dir, &[])?;
+    fs::set_permissions(&kvor_dir, fs::Permissions::from_mode(0o775))?;
+    assert!(matches!(load_store(&kvor_dir), Err(TrustStoreError::InsecurePermissions)));
+    assert!(matches!(write_store(&kvor_dir, &[]), Err(TrustStoreError::InsecurePermissions)));
+    fs::set_permissions(&kvor_dir, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(load_store(&kvor_dir)?, Vec::<String>::new());
+    Ok(())
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn linux_trust_store_accepts_parent_with_different_uid_when_euid_matches() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("kv-trust-euid-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let _ = fs::remove_dir_all(&dir);
+    write_store(&dir, &[])?;
+    assert_eq!(load_store(&dir)?, Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+  }
+
+  #[test]
+  fn trust_root_and_store_reject_unc_and_device_paths() {
+    let ctx = TrustRootContext::current();
+    for bad in [
+      r"\\192.0.2.9\share\repo",
+      r"//192.0.2.9/share/repo",
+      r"/\192.0.2.9\share\repo",
+      r"\/192.0.2.9\share\repo",
+      r"\\?\UNC\192.0.2.9\share\repo",
+      r"C:\CON",
+      r"\??\C:\repo",
+    ] {
+      assert!(matches!(ctx.resolve(Path::new(bad)), Err(TrustRootError::SecretOrVcsPath)), "must reject {bad}");
+      assert!(matches!(validate_store_entry(bad), Err(TrustStoreError::Schema(_))), "store must reject {bad}");
+    }
+  }
+
+  #[test]
+  fn trust_root_context_matches_from_dir_for_batch_resolution() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = TempTree::new("ctx-batch")?;
+    let a = tree.0.join("a");
+    let b = tree.0.join("b");
+    fs::create_dir_all(&a)?;
+    fs::create_dir_all(&b)?;
+    let ctx = TrustRootContext::current();
+    assert_eq!(ctx.resolve(&a)?, TrustRoot::from_dir(&a)?);
+    assert_eq!(ctx.resolve(&b)?, TrustRoot::from_dir(&b)?);
+    assert!(matches!(ctx.resolve(Path::new(r"\\192.0.2.9\share\repo")), Err(TrustRootError::SecretOrVcsPath)));
+    Ok(())
   }
 }

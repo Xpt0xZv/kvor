@@ -228,6 +228,7 @@ fn cli_doctor_registry_biome_taplo_and_help_surface() -> TestResult {
   let bad_err = String::from_utf8_lossy(&bad.stderr);
   assert!(bad_err.contains("biome") && bad_err.contains("taplo"));
 
+  let is_musl = current_target().is_some_and(|t| t.ends_with("-musl"));
   for tool_name in ["biome", "taplo"] {
     let fail = Command::new(bin)
       .env("USERPROFILE", &home)
@@ -237,14 +238,24 @@ fn cli_doctor_registry_biome_taplo_and_help_surface() -> TestResult {
       .output()?;
     assert_eq!(fail.status.code(), Some(2));
     let fj = parse_json_bytes(&fail.stdout)?;
-    assert_eq!(fj.get("code").and_then(JsonValue::as_str), Some("fetch_error"));
+    let expected_code = if tool_name == "taplo" && is_musl {
+      "unsupported_target_libc"
+    } else {
+      "fetch_error"
+    };
+    assert_eq!(fj.get("code").and_then(JsonValue::as_str), Some(expected_code));
   }
 
   // 4. Seeded biome + taplo lifecycle (list -> install up-to-date -> update up-to-date -> tamper -> remove)
   if let Some(host_target) = current_target() {
+    let seeded_tools: &[ManagedTool] = if is_musl {
+      &[ManagedTool::Biome]
+    } else {
+      &[ManagedTool::Biome, ManagedTool::Taplo]
+    };
     fs::create_dir_all(kvor.join("bin"))?;
     let mut store = ReceiptStore::default();
-    for tool in [ManagedTool::Biome, ManagedTool::Taplo] {
+    for &tool in seeded_tools {
       let spec = lookup_current_artifact(tool)?;
       let bytes = format!("seeded-{}", tool.bin_name()).into_bytes();
       fs::write(kvor.join("bin").join(tool.exe_name()), &bytes)?;
@@ -261,11 +272,11 @@ fn cli_doctor_registry_biome_taplo_and_help_surface() -> TestResult {
     }
     save_receipts(&kvor, &store)?;
 
-    for tool in ["biome", "taplo"] {
+    for &tool in seeded_tools {
       let inst = Command::new(bin)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .args(["install", tool, "--json"])
+        .args(["install", tool.bin_name(), "--json"])
         .output()?;
       assert_eq!(inst.status.code(), Some(0));
       let ij = parse_json_bytes(&inst.stdout)?;
@@ -309,7 +320,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     tmp.0.join("ws"),
     tmp.0.join("outside"),
   );
-  for d in [&shim_dir, &bin_dir, &log_dir, &stats_dir, &outside] {
+  for d in [&shim_dir, &bin_dir, &log_dir, &outside] {
     fs::create_dir_all(d)?;
   }
   fs::create_dir_all(ws.join("astro_ok/node_modules/typescript/lib"))?;
@@ -350,7 +361,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", "App.svelte", "--json"])
+    .args(["check", "App.svelte", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_sv.status.code(), Some(3));
   let sv_j = parse_json_bytes(&chk_sv.stdout)?;
@@ -366,7 +377,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", ".", "--json"])
+    .args(["check", ".", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_all.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&chk_all.stderr));
   let all_j = parse_json_bytes(&chk_all.stdout)?;
@@ -390,7 +401,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", ".", "--trust-workspace", "--json"])
+    .args(["check", ".", "--trust-workspace", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_tr.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&chk_tr.stderr));
   let tr_j = parse_json_bytes(&chk_tr.stdout)?;
@@ -410,7 +421,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_STATS_DIR", &stats_dir)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
-    .args(["mcp", "--workspace"])
+    .args(["mcp", "--tool-scope=all", "--workspace"])
     .arg(&ws)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -431,7 +442,12 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     si.flush()?;
   }
   let mcp_out = mcp.wait_with_output()?;
-  assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+  assert!(
+    mcp_out.status.success() && mcp_out.stderr.is_empty(),
+    "status={:?}, stderr={}",
+    mcp_out.status,
+    String::from_utf8_lossy(&mcp_out.stderr)
+  );
   let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?
     .lines()
     .map(|l| parse_json_bytes(l.as_bytes()))

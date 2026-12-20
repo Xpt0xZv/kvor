@@ -149,7 +149,7 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   let list_body = list_reply.get("result").ok_or("list res")?;
   assert_exact_keys(list_body, &["tools"], "tools/list");
   let tools = list_body.get("tools").and_then(JsonValue::as_array).ok_or("tools arr")?;
-  assert_eq!(tools.len(), 6);
+  assert_eq!(tools.len(), 7);
   for tool_def in tools {
     assert_exact_keys(tool_def, &["name", "description", "inputSchema"], "tool schema");
   }
@@ -168,7 +168,20 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   let sw_ok = dispatcher
     .handle_value(&tool_call_req(4, "set_workspace", obj([("path", ws_b.display().to_string().into())])))
     .ok_or("sw ok")?;
-  let (sw_err_flag, _) = unwrap_tool_reply(&sw_ok, &["workspace", "detected_languages", "available_tools"])?;
+  let (sw_err_flag, _) = unwrap_tool_reply(
+    &sw_ok,
+    &[
+      "workspace",
+      "detected_languages",
+      "available_tools",
+      "tool_scope",
+      "detected_stacks",
+      "active_tools",
+      "missing_active_tools",
+      "untrusted_active_tools",
+      "inactive_languages",
+    ],
+  )?;
   assert!(!sw_err_flag);
 
   let sw_bad = dispatcher
@@ -540,7 +553,20 @@ fn cli_subprocess_mcp_to_stats_normalization_reset_and_symlink_fail_modes() -> T
     let mcp_sym_out = mcp_sym.wait_with_output()?;
     assert!(mcp_sym_out.status.success(), "MCP must fail open on symlinked KVOR_STATS_DIR");
     let mcp_sym_reply = parse_json_bytes(mcp_sym_out.stdout.trim_ascii())?;
-    let (sym_tool_err, _) = unwrap_tool_reply(&mcp_sym_reply, &["workspace", "detected_languages", "available_tools"])?;
+    let (sym_tool_err, _) = unwrap_tool_reply(
+      &mcp_sym_reply,
+      &[
+        "workspace",
+        "detected_languages",
+        "available_tools",
+        "tool_scope",
+        "detected_stacks",
+        "active_tools",
+        "missing_active_tools",
+        "untrusted_active_tools",
+        "inactive_languages",
+      ],
+    )?;
     assert!(!sym_tool_err);
     assert_eq!(fs::read_dir(&real_target)?.count(), 0, "must write 0 files through symlinked stats_dir");
 

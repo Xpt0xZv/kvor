@@ -126,8 +126,9 @@ fn make_file_symlink_best_effort(target: &Path, link: &Path) -> bool {
 }
 
 #[test]
-fn manifest_36_entries_uniqueness_formats_and_parse_surface() -> TestResult {
-  let targets = [
+#[allow(clippy::too_many_lines)]
+fn manifest_45_entries_uniqueness_formats_and_parse_surface() -> TestResult {
+  let core_targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
@@ -135,22 +136,59 @@ fn manifest_36_entries_uniqueness_formats_and_parse_surface() -> TestResult {
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
   ];
+  let musl_targets = [
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+  ];
+  let pinned_musl = [
+    (ManagedTool::Tvek, "x86_64-unknown-linux-musl"),
+    (ManagedTool::Svol, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Svol, "x86_64-unknown-linux-musl"),
+    (ManagedTool::Ruff, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Ruff, "x86_64-unknown-linux-musl"),
+    (ManagedTool::Ty, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Ty, "x86_64-unknown-linux-musl"),
+    (ManagedTool::Biome, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Biome, "x86_64-unknown-linux-musl"),
+  ];
   assert_eq!(ManagedTool::ALL.len(), 6);
-  assert_eq!(MANIFEST.len(), 36);
+  assert_eq!(MANIFEST.len(), 45);
 
   let mut pairs = BTreeSet::new();
   for spec in &MANIFEST {
     assert!(pairs.insert((spec.tool, spec.target)), "duplicate manifest entry: {:?}", (spec.tool, spec.target));
-    assert!(targets.contains(&spec.target), "unexpected target: {}", spec.target);
+    assert!(
+      core_targets.contains(&spec.target) || musl_targets.contains(&spec.target),
+      "unexpected target: {}",
+      spec.target
+    );
     assert!(validate_pinned_url(spec.url).is_ok(), "invalid url: {}", spec.url);
     assert_eq!(spec.sha256.len(), 64);
     assert!(spec.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "bad sha256: {}", spec.sha256);
     assert_eq!(spec.version, spec.tool.pinned_version());
   }
-  assert_eq!(pairs.len(), 36);
+  assert_eq!(pairs.len(), 45);
+
+  for (tool, target) in pinned_musl {
+    let spec = lookup_artifact(tool, target).ok_or("missing pinned musl entry")?;
+    if tool == ManagedTool::Biome {
+      assert_eq!(spec.format, ArchiveFormat::RawBinary);
+      assert!(spec.url.ends_with("-musl"));
+    } else {
+      assert_eq!(spec.format, ArchiveFormat::TarGz);
+      assert!(spec.url.ends_with(".tar.gz"));
+    }
+  }
+  for unpinned in [
+    (ManagedTool::Tvek, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Taplo, "aarch64-unknown-linux-musl"),
+    (ManagedTool::Taplo, "x86_64-unknown-linux-musl"),
+  ] {
+    assert!(lookup_artifact(unpinned.0, unpinned.1).is_none(), "unexpected pin for {unpinned:?}");
+  }
 
   for tool in ManagedTool::ALL {
-    for target in targets {
+    for target in core_targets {
       let spec = lookup_artifact(tool, target).ok_or("missing (tool, target)")?;
       let is_win = target.contains("windows");
       match (tool, is_win) {
@@ -188,8 +226,21 @@ fn manifest_36_entries_uniqueness_formats_and_parse_surface() -> TestResult {
         }
       }
     }
-    if current_target().is_some() {
-      assert!(lookup_current_artifact(tool).is_ok());
+    if let Some(target) = current_target() {
+      let unpinned_musl = matches!(
+        (tool, target),
+        (ManagedTool::Taplo, "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl")
+          | (ManagedTool::Tvek, "aarch64-unknown-linux-musl")
+      );
+      if unpinned_musl {
+        assert!(matches!(
+          lookup_current_artifact(tool),
+          Err(RegistryError::UnsupportedTargetLibc { tool: err_tool, target: err_target })
+            if err_tool == tool && err_target == target
+        ));
+      } else {
+        assert!(lookup_current_artifact(tool).is_ok());
+      }
     }
   }
 

@@ -1,0 +1,38 @@
+{
+  "version": "0.1.0",
+  "description": "Zero-dependency, pure-std Rust multi-LSP multiplexer, verified tool registry, and stdio MCP server.",
+  "homepage": "https://github.com/Xpt0xZv/kvor",
+  "license": "MIT|Apache-2.0",
+  "notes": "Replace REPLACE_WITH_SHA256_* with exact digests from the GitHub Release SHA256SUMS asset.",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Xpt0xZv/kvor/releases/download/v0.1.0/kvor-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_SHA256_X86_64_PC_WINDOWS_MSVC",
+      "extract_dir": "kvor-v0.1.0-x86_64-pc-windows-msvc"
+    },
+    "arm64": {
+      "url": "https://github.com/Xpt0xZv/kvor/releases/download/v0.1.0/kvor-v0.1.0-aarch64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_SHA256_AARCH64_PC_WINDOWS_MSVC",
+      "extract_dir": "kvor-v0.1.0-aarch64-pc-windows-msvc"
+    }
+  },
+  "bin": "kvor.exe",
+  "checkver": {
+    "github": "https://github.com/Xpt0xZv/kvor"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Xpt0xZv/kvor/releases/download/v$version/kvor-v$version-x86_64-pc-windows-msvc.zip",
+        "extract_dir": "kvor-v$version-x86_64-pc-windows-msvc"
+      },
+      "arm64": {
+        "url": "https://github.com/Xpt0xZv/kvor/releases/download/v$version/kvor-v$version-aarch64-pc-windows-msvc.zip",
+        "extract_dir": "kvor-v$version-aarch64-pc-windows-msvc"
+      }
+    },
+    "hash": {
+      "url": "https://github.com/Xpt0xZv/kvor/releases/download/v$version/SHA256SUMS"
+    }
+  }
+}

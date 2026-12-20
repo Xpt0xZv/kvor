@@ -69,7 +69,8 @@ fn single_line_2mib_checkpoint_boundaries_and_latency() -> Result<(), Box<dyn st
     acc = acc.wrapping_add(bo2).wrapping_add(c1 as usize);
   }
   let elapsed = t0.elapsed();
-  assert!(acc > 0 && elapsed < Duration::from_millis(500), "5000 queries took {elapsed:?}");
+  let max_ms = if cfg!(debug_assertions) { 1500 } else { 500 };
+  assert!(acc > 0 && elapsed < Duration::from_millis(max_ms), "5000 queries took {elapsed:?} (budget {max_ms}ms)");
   Ok(())
 }
 

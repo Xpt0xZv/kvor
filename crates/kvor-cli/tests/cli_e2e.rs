@@ -1,12 +1,23 @@
 #![forbid(unsafe_code)]
 use kvor_core::{TRUST_STORE_FILE_NAME, ToolId, TrustRoot, add_trusted_root, load_store, resolve_tool};
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_request, to_json_string};
-use std::{fs, io::Write as _, path::PathBuf, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{
+  fs,
+  io::Write as _,
+  path::PathBuf,
+  process::{Command, Stdio},
+  sync::atomic::{AtomicU64, Ordering},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Tmp(PathBuf);
 impl Tmp {
   fn new() -> std::io::Result<Self> {
-    let p = std::env::temp_dir().join(format!("kv-e2e-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let p = std::env::temp_dir().join(format!("kv-e2e-{}-{nanos}-{seq}", std::process::id()));
     fs::create_dir_all(&p)?; Ok(Self(p))
   }
 }
@@ -73,7 +84,12 @@ fn cli_doctor_check_batch_tvek_and_cwd_decoy_e2e() -> Result<(), Box<dyn std::er
       si.flush()?;
     }
     let mcp_out = mcp.wait_with_output()?;
-    assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+    assert!(
+      mcp_out.status.success() && mcp_out.stderr.is_empty(),
+      "status={:?}, stderr={}",
+      mcp_out.status,
+      String::from_utf8_lossy(&mcp_out.stderr)
+    );
     let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
     for l in &replies { assert_eq!(l.get("jsonrpc").and_then(JsonValue::as_str), Some("2.0")); }
     assert_eq!((replies.len(), replies[1].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), replies[2].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64)), (11, Some(-32700), Some(-32601)));
@@ -104,7 +120,6 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
   let (home, stats_dir, bin_dir) = (root.0.join("home"), root.0.join("stats"), root.0.join("bin"));
   let (ws_a, ws_b) = (root.0.join("ws_a"), root.0.join("ws_b"));
   fs::create_dir_all(&home)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::create_dir_all(&bin_dir)?;
   for ws in [&ws_a, &ws_b] {
     fs::create_dir_all(ws.join("src"))?;
@@ -151,7 +166,7 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
     .env("HOME", &home)
     .args(["trust", "--list"])
     .output()?;
-  assert_eq!(list_empty.status.code(), Some(0));
+  assert_eq!(list_empty.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&list_empty.stderr));
   assert_eq!(list_empty.stdout, b"");
 
   // 4. Untrusted `kvor check` on Rust-only workspace skips rust-analyzer BEFORE PATH/spawn and exits 3.
@@ -211,7 +226,12 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
     si.flush()?;
   }
   let mcp_out = mcp.wait_with_output()?;
-  assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+  assert!(
+    mcp_out.status.success() && mcp_out.stderr.is_empty(),
+    "status={:?}, stderr={}",
+    mcp_out.status,
+    String::from_utf8_lossy(&mcp_out.stderr)
+  );
   let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let ws_b_txt = replies[2].get("result").and_then(|r| r.get("content")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("missing text")?;
   let ws_b_json = parse_json_bytes(ws_b_txt.as_bytes())?;
@@ -255,7 +275,6 @@ fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn s
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}")?;
   fs::write(ws_b.join("b.json"), "{\"y\":2}\n")?;
   fs::write(ws_b.join("README.md"), "# readme\n")?;
@@ -295,12 +314,17 @@ fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn s
     si.flush()?;
   }
   let out = mcp.wait_with_output()?;
-  assert!(out.status.success() && out.stderr.is_empty());
+  assert!(
+    out.status.success() && out.stderr.is_empty(),
+    "status={:?}, stderr={}",
+    out.status,
+    String::from_utf8_lossy(&out.stderr)
+  );
   let replies: Vec<JsonValue> = String::from_utf8(out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instructions")?;
   assert!(instr.contains("Read-only mode"));
   let tools = replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).ok_or("tools")?;
-  assert_eq!(tools.len(), 5);
+  assert_eq!(tools.len(), 6);
 
   let parse_tc = |r: &JsonValue| -> Result<(bool, JsonValue), Box<dyn std::error::Error>> {
     let res = r.get("result").ok_or("res")?;

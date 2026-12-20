@@ -2,7 +2,7 @@
 
 use kvor_core::{
     AllowedRoots, CustomSpawner, DiagSeverity, HunkEdit, IgnoreStack, KvorError, PathError,
-    StatsStore, ToolId, TrustPolicy, WorkspaceSession, resolve_subroot, resolve_tool, run_check,
+    StatsStore, ToolFilter, ToolId, TrustPolicy, WorkspaceSession, resolve_subroot, resolve_tool, run_check,
     with_call_trace,
 };
 use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
@@ -915,9 +915,10 @@ fn adversarial_ignore_globs_complexity_negation_and_symlink_confinement() -> Tes
         assert!(stack.is_ignored(&matching_target, false));
     }
     let elapsed = t0.elapsed();
+    let max_ms = if cfg!(debug_assertions) { 250 } else { 50 };
     assert!(
-        elapsed < Duration::from_millis(50),
-        "pathological glob evaluation exceeded 50ms budget: {elapsed:?}"
+        elapsed < Duration::from_millis(max_ms),
+        "pathological glob evaluation exceeded {max_ms}ms budget: {elapsed:?}"
     );
 
     // Negation rules in .kvorignore MUST NEVER un-prune secrets, VCS, or hardcoded PRUNED dirs
@@ -1037,6 +1038,7 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
     let tmp = TempWorkspace::new("pool-scan")?;
     fs::create_dir_all(tmp.0.join("src"))?;
     fs::write(tmp.0.join("a.py"), "x = 1\n")?;
+    fs::write(tmp.0.join("b.py"), "y = 2\n")?;
     fs::write(tmp.0.join("Cargo.toml"), "[package]\nname = \"lru\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")?;
     fs::write(tmp.0.join("src/lib.rs"), "pub fn one() {}\n")?;
     fs::write(tmp.0.join("src/other.rs"), "pub fn two() {}\n")?;
@@ -1044,6 +1046,7 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
     fs::write(tmp.0.join("other.go"), "package main\nfunc helper() {}\n")?;
     fs::write(tmp.0.join("schema.xml"), "<root/>\n")?;
     fs::write(tmp.0.join("leased.json"), "{\"v\": 1}\n")?;
+    fs::write(tmp.0.join("other.json"), "{\"v\": 2}\n")?;
 
     let bus = EventBus::new();
     let faults = Arc::new(FaultConfig::default());
@@ -1054,55 +1057,50 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
         1 << 20,
     )?
     .with_trust_policy(TrustPolicy::for_cli_root(&tmp.0)?)
+    .with_tool_filter(ToolFilter::all())
     .with_max_lsp_procs(3);
 
     // 1a. Fill 3 slots with Ruff (weight 1), Ty (weight 1), and RustAnalyzer (weight 2).
-    // Measure `delta >= last_used(RA) - last_used(Ruff/Ty)`, then wait `idle_ra >= delta + 15ms`
-    // so `(idle_ra + 1) * 2 > (idle_py + 1) * 1` holds deterministically despite timer jitter.
-    let t_py_start = Instant::now();
-    let _ = sess.get_diagnostics(Some(Path::new("a.py")))?;
-    thread::sleep(Duration::from_millis(5));
+    // Even when RustAnalyzer has been idle longer than Ruff/Ty, Slice 3 Regime A (SlotPressure)
+    // evicts weight-1 servers before weight-2 servers to preserve expensive cold-start indices.
     let _ = sess.get_diagnostics(Some(Path::new("src/lib.rs")))?;
-    let delta = t_py_start.elapsed();
-    let t_ra_done = Instant::now();
-    let wait_need = delta + Duration::from_millis(15);
-    if let Some(rem) = wait_need.checked_sub(t_ra_done.elapsed()) {
-        thread::sleep(rem);
-    }
+    thread::sleep(Duration::from_millis(20));
+    let _ = sess.get_diagnostics(Some(Path::new("a.py")))?;
     assert_eq!(sess.active_server_count(), 3);
 
-    // Spawning Gopls (weight 2) in a 3-slot pool must evict RustAnalyzer (weight 2) rather than Ruff/Ty (weight 1)!
+    // Spawning Gopls (weight 2) in a 3-slot pool must evict a weight-1 server (Ruff/Ty) rather than RustAnalyzer (weight 2)!
     bus.clear();
     let _ = sess.get_diagnostics(Some(Path::new("main.go")))?;
     assert_eq!(sess.active_server_count(), 3);
 
-    // Confirm Ruff & Ty stayed warm (no new didOpen on `a.py`), while RustAnalyzer was evicted and replays `src/lib.rs` on respawn!
-    let _ = sess.get_diagnostics(Some(Path::new("a.py")))?;
+    // Confirm RustAnalyzer stayed warm (no new didOpen on `src/other.rs` causing replay of `src/lib.rs`),
+    // while the evicted weight-1 Python server replays `a.py` on respawn!
+    let _ = sess.get_diagnostics(Some(Path::new("src/other.rs")))?;
     assert!(
         !bus.snapshot()
             .iter()
-            .any(|e| matches!(e.tool, ToolId::Ruff | ToolId::Ty) && e.method == "textDocument/didOpen"),
-        "lightweight Ruff/Ty (weight 1) should NOT have been evicted before RustAnalyzer (weight 2)"
+            .any(|e| e.tool == ToolId::RustAnalyzer && e.method == "textDocument/didOpen" && e.uri.ends_with("src/lib.rs")),
+        "heavy RustAnalyzer (weight 2) should NOT have been evicted before weight-1 Python servers under slot pressure"
     );
 
     bus.clear();
-    let _ = sess.get_diagnostics(Some(Path::new("src/other.rs")))?;
-    let lib_rs_uri = kvor_core::path_to_file_uri(
-        &AllowedRoots::new([&tmp.0])?.validate_workspace_dir(&tmp.0)?.join("src/lib.rs"),
+    let _ = sess.get_diagnostics(Some(Path::new("b.py")))?;
+    let a_py_uri = kvor_core::path_to_file_uri(
+        &AllowedRoots::new([&tmp.0])?.validate_workspace_dir(&tmp.0)?.join("a.py"),
     )?;
     assert!(
         bus.wait_until(Duration::from_millis(500), |evs| {
             evs.iter().any(|e| {
-                e.tool == ToolId::RustAnalyzer
+                matches!(e.tool, ToolId::Ruff | ToolId::Ty)
                     && e.method == "textDocument/didOpen"
-                    && kvor_lsp::norm_uri(&e.uri) == kvor_lsp::norm_uri(&lib_rs_uri)
+                    && kvor_lsp::norm_uri(&e.uri) == kvor_lsp::norm_uri(&a_py_uri)
             })
         }),
-        "respawned RustAnalyzer must replay resident DiskTruth for src/lib.rs; events={:?}",
+        "respawned weight-1 Python server must replay resident DiskTruth for a.py; events={:?}",
         bus.snapshot()
     );
 
-    // 1b. Verify Gopls (weight 2) also evicts before Tvek (weight 1) when more recently used.
+    // 1b. Verify Tvek (weight 1) evicts before Gopls (weight 2) under slot pressure even when Tvek is more recent.
     let bus_w2 = EventBus::new();
     let sess_w2 = WorkspaceSession::with_spawner(
         AllowedRoots::new([&tmp.0])?,
@@ -1110,42 +1108,37 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
         build_mock_spawner(Arc::clone(&bus_w2), Arc::clone(&faults)),
         1 << 20,
     )?
+    .with_tool_filter(ToolFilter::all())
     .with_max_lsp_procs(2);
-    let t_tv_start = Instant::now();
-    let _ = sess_w2.get_diagnostics(Some(Path::new("leased.json")))?;
-    thread::sleep(Duration::from_millis(5));
     let _ = sess_w2.get_diagnostics(Some(Path::new("main.go")))?;
-    let delta_go = t_tv_start.elapsed();
-    let t_go_done = Instant::now();
-    if let Some(rem) = (delta_go + Duration::from_millis(15)).checked_sub(t_go_done.elapsed()) {
-        thread::sleep(rem);
-    }
+    thread::sleep(Duration::from_millis(20));
+    let _ = sess_w2.get_diagnostics(Some(Path::new("leased.json")))?;
     assert_eq!(sess_w2.active_server_count(), 2);
 
     bus_w2.clear();
     let _ = sess_w2.get_diagnostics(Some(Path::new("schema.xml")))?;
-    let _ = sess_w2.get_diagnostics(Some(Path::new("leased.json")))?;
+    let _ = sess_w2.get_diagnostics(Some(Path::new("other.go")))?;
     assert!(
         !bus_w2
             .snapshot()
             .iter()
-            .any(|e| e.tool == ToolId::Tvek && e.method == "textDocument/didOpen"),
-        "lightweight Tvek (weight 1) should NOT have been evicted before Gopls (weight 2)"
+            .any(|e| e.tool == ToolId::Gopls && e.method == "textDocument/didOpen" && e.uri.ends_with("main.go")),
+        "heavy Gopls (weight 2) should NOT have been evicted before Tvek (weight 1) under slot pressure"
     );
     bus_w2.clear();
-    let _ = sess_w2.get_diagnostics(Some(Path::new("other.go")))?;
-    let main_go_uri = kvor_core::path_to_file_uri(
-        &AllowedRoots::new([&tmp.0])?.validate_workspace_dir(&tmp.0)?.join("main.go"),
+    let _ = sess_w2.get_diagnostics(Some(Path::new("other.json")))?;
+    let leased_uri = kvor_core::path_to_file_uri(
+        &AllowedRoots::new([&tmp.0])?.validate_workspace_dir(&tmp.0)?.join("leased.json"),
     )?;
     assert!(
         bus_w2.wait_until(Duration::from_millis(500), |evs| {
             evs.iter().any(|e| {
-                e.tool == ToolId::Gopls
+                e.tool == ToolId::Tvek
                     && e.method == "textDocument/didOpen"
-                    && kvor_lsp::norm_uri(&e.uri) == kvor_lsp::norm_uri(&main_go_uri)
+                    && kvor_lsp::norm_uri(&e.uri) == kvor_lsp::norm_uri(&leased_uri)
             })
         }),
-        "respawned Gopls must replay resident DiskTruth for main.go; events={:?}",
+        "respawned Tvek must replay resident DiskTruth for leased.json; events={:?}",
         bus_w2.snapshot()
     );
     sess_w2.shutdown();
