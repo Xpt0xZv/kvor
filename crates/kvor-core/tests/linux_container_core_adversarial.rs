@@ -8,16 +8,21 @@ use kvor_core::trust::{MAX_CLI_TRUST_ROOTS, TrustPolicy, TrustRoot, TrustRootErr
 use kvor_core::trust::{load_store, write_store};
 use kvor_core::path::is_secret_or_vcs_path;
 use kvor_core::{
-  AllowedRoots, CallOptions, DoctorToolReport, KvorError, PathError, StatsStore, ToolHealth,
-  ToolId, ToolSource, ValidatedWorkspacePath, WorkspaceSession, resolve_tool_in_dirs,
+  AllowedRoots, CallOptions, CustomSpawner, DoctorToolReport, KvorError, PathError, StatsStore,
+  ToolHealth, ToolId, ToolSource, ValidatedWorkspacePath, WorkspaceSession, resolve_tool_in_dirs,
 };
-use kvor_json::JsonValue;
+use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
+use kvor_json::{JsonValue, obj, rpc_response_ok};
+use kvor_lsp::{LspServerHandle, LspSpawnConfig};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -402,6 +407,67 @@ fn trust_root_and_policy_adversarial_boundaries() -> TestResult {
   Ok(())
 }
 
+struct ChR(Receiver<Vec<u8>>, Cursor<Vec<u8>>);
+
+impl Read for ChR {
+  fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+    if usize::try_from(self.1.position()).unwrap_or(usize::MAX) >= self.1.get_ref().len() {
+      let Ok(v) = self.0.recv() else { return Ok(0) };
+      self.1 = Cursor::new(v);
+    }
+    self.1.read(out)
+  }
+}
+
+#[derive(Clone)]
+struct ChW(SyncSender<Vec<u8>>);
+
+impl Write for ChW {
+  fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    if data.is_empty() {
+      return Ok(0);
+    }
+    self.0.send(data.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+    Ok(data.len())
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+fn clean_mock_spawner() -> Arc<CustomSpawner> {
+  Arc::new(|tool, subroot, root| {
+    let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+    let (mut sr, mut sw) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)));
+    thread::spawn(move || {
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      while let Ok(Some(m)) = read_content_length_frame(&mut sr, &mut rb) {
+        let meth = m.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+        let Some(id) = m.get("id").cloned() else { continue };
+        let res = match meth.as_str() {
+          "initialize" => obj([(
+            "capabilities",
+            obj([("positionEncoding", "utf-8".into()), ("diagnosticProvider", true.into())]),
+          )]),
+          "textDocument/diagnostic" => obj([("kind", "full".into()), ("items", JsonValue::Array(Vec::new()))]),
+          "shutdown" => {
+            let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb);
+            break;
+          }
+          _ => JsonValue::Null,
+        };
+        let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+      }
+    });
+    Ok(LspServerHandle::from_io(
+      LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root, subroot.to_path_buf()),
+      ChR(rx2, Cursor::new(Vec::new())),
+      ChW(tx1),
+    )?)
+  })
+}
+
 #[test]
 fn atomic_write_symlink_rejection_cross_platform() -> TestResult {
   let tmp = Tmp::new("atomic")?;
@@ -415,7 +481,8 @@ fn atomic_write_symlink_rejection_cross_platform() -> TestResult {
   let linked_dir = ws.join("linked_dir");
 
   let allowed = AllowedRoots::new([&ws])?;
-  let session = WorkspaceSession::new(allowed, &ws)?.with_stats_store(StatsStore::new(tmp.0.join("stats"))?);
+  let session = WorkspaceSession::with_spawner(allowed, &ws, clean_mock_spawner(), 1 << 20)?
+    .with_stats_store(StatsStore::new(tmp.0.join("stats"))?);
 
   if make_file_link(&secret_target, &ws_link) {
     let res = session.validate_edit(Path::new("linked.json"), None, Some("{\"pwn\": true}\n"), true, false);
@@ -427,6 +494,11 @@ fn atomic_write_symlink_rejection_cross_platform() -> TestResult {
     assert!(matches!(res, Err(KvorError::Path(_))));
     assert_eq!(fs::read_to_string(&secret_target)?, "{\"keep\": true}\n");
   }
+  let ok_file = ws.join("ok.json");
+  fs::write(&ok_file, "{\"a\": 1}\n")?;
+  let rep = session.validate_edit(Path::new("ok.json"), None, Some("{\"a\": 2}\n"), true, false)?;
+  assert!(rep.committed);
+  assert_eq!(fs::read_to_string(&ok_file)?, "{\"a\": 2}\n");
   Ok(())
 }
 
@@ -441,7 +513,7 @@ fn unix_atomic_write_preserves_exec_mode_strips_special_bits_and_handles_symlink
   fs::write(&target, "{\"a\": 1}\n")?;
 
   let allowed = AllowedRoots::new([&ws])?;
-  let session = WorkspaceSession::new(allowed, &ws)?;
+  let session = WorkspaceSession::with_spawner(allowed, &ws, clean_mock_spawner(), 1 << 20)?;
 
   for (initial_mode, expected_mode) in [
     (0o755, 0o755),
