@@ -17,7 +17,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,7 +42,348 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Network artifact transport abstraction (implemented by [`OsCurlFetcher`] and test mocks).
+/// Reason an optional CA environment variable (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `SSL_CERT_DIR`) was rejected.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaEnvRejection {
+  Empty,
+  TooLong,
+  ControlChars,
+  UncOrDeviceName,
+  RelativeOrTraversal,
+  NotFound,
+  WrongFileType,
+}
+
+impl CaEnvRejection {
+  /// Sanitized, value-free description of why the CA environment variable was ignored.
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Empty => "value is empty",
+      Self::TooLong => "path exceeds maximum length (4096 bytes)",
+      Self::ControlChars => "value contains control characters or invalid UTF-8",
+      Self::UncOrDeviceName => "value is a UNC path or Windows reserved device name",
+      Self::RelativeOrTraversal => "path must be absolute without `.` or `..` segments",
+      Self::NotFound => "path does not exist or cannot be accessed",
+      Self::WrongFileType => "expected a regular file (or directory for SSL_CERT_DIR)",
+    }
+  }
+}
+
+/// Availability probe result for a single OS prerequisite binary (`curl`, `tar`, or `gzip`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsToolProbe {
+  pub name: &'static str,
+  pub available: bool,
+  pub path: Option<PathBuf>,
+  pub error: Option<String>,
+}
+
+/// Read-only availability report for OS prerequisite binaries used by `kvor install` / `kvor update`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsToolsReport {
+  pub curl: OsToolProbe,
+  pub tar: OsToolProbe,
+  /// `Some(...)` on Unix targets, `None` on Windows (where `.zip` archives are used via `tar.exe`).
+  pub gzip: Option<OsToolProbe>,
+}
+
+fn probe_from_result(name: &'static str, res: Result<PathBuf, RegistryError>) -> OsToolProbe {
+  match res {
+    Ok(path) => OsToolProbe { name, available: true, path: Some(path), error: None },
+    Err(err) => {
+      let msg = match err {
+        RegistryError::Fetch(m) | RegistryError::ArchiveAudit(m) => clean_term(&m),
+        other => clean_term(&other.to_string()),
+      };
+      OsToolProbe { name, available: false, path: None, error: Some(msg) }
+    }
+  }
+}
+
+/// Probes OS prerequisite binaries (`curl`, `tar`, and Unix `gzip`) using the exact install resolvers.
+/// Performs zero subprocess spawns and zero network I/O.
+#[must_use]
+pub fn probe_os_tools() -> OsToolsReport {
+  let curl = probe_from_result("curl", resolve_os_curl());
+  let tar = probe_from_result("tar", resolve_os_tar());
+  #[cfg(unix)]
+  let gzip = Some(probe_from_result("gzip", resolve_os_gzip()));
+  #[cfg(not(unix))]
+  let gzip = None;
+  OsToolsReport { curl, tar, gzip }
+}
+
+static WARNED_CA_VARS: AtomicU8 = AtomicU8::new(0);
+
+fn format_ca_rejection_warning(canonical_name: &str, reason: CaEnvRejection) -> String {
+  format!(
+    "kvor: warning: ignoring invalid {canonical_name} ({}); using OS default CA bundle",
+    reason.as_str()
+  )
+}
+
+fn warn_ca_rejection_once(canonical_name: &str, bit: u8, reason: CaEnvRejection) {
+  if WARNED_CA_VARS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+    eprintln!("{}", format_ca_rejection_warning(canonical_name, reason));
+  }
+}
+
+fn classify_ca_env_var(name: &str, is_windows: bool) -> Option<(&'static str, bool, u8)> {
+  if is_windows {
+    if name.eq_ignore_ascii_case("SSL_CERT_DIR") {
+      Some(("SSL_CERT_DIR", true, 1 << 0))
+    } else if name.eq_ignore_ascii_case("SSL_CERT_FILE") {
+      Some(("SSL_CERT_FILE", false, 1 << 1))
+    } else if name.eq_ignore_ascii_case("CURL_CA_BUNDLE") {
+      Some(("CURL_CA_BUNDLE", false, 1 << 2))
+    } else {
+      None
+    }
+  } else {
+    match name {
+      "SSL_CERT_DIR" => Some(("SSL_CERT_DIR", true, 1 << 0)),
+      "SSL_CERT_FILE" => Some(("SSL_CERT_FILE", false, 1 << 1)),
+      "CURL_CA_BUNDLE" => Some(("CURL_CA_BUNDLE", false, 1 << 2)),
+      _ => None,
+    }
+  }
+}
+
+/// Validates an optional CA bundle/directory environment variable (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `SSL_CERT_DIR`).
+///
+/// Returns `Ok(false)` for unrelated variable names, `Ok(true)` for a valid existing CA path, or
+/// `Err(CaEnvRejection)` when a recognized CA variable fails validation.
+///
+/// # Errors
+/// Returns [`CaEnvRejection`] describing why the recognized CA variable was rejected (never includes the value).
+pub fn validate_ca_env_path(name: &str, val: &OsStr, is_windows: bool) -> Result<bool, CaEnvRejection> {
+  let Some((_, expect_dir, _)) = classify_ca_env_var(name, is_windows) else {
+    return Ok(false);
+  };
+  if val.is_empty() {
+    return Err(CaEnvRejection::Empty);
+  }
+  let Some(raw) = val.to_str() else {
+    return Err(CaEnvRejection::ControlChars);
+  };
+  if raw.len() > MAX_CA_ENV_BYTES {
+    return Err(CaEnvRejection::TooLong);
+  }
+  if raw.bytes().any(|b| b < 0x20 || b == 0x7F) || raw.chars().any(char::is_control) {
+    return Err(CaEnvRejection::ControlChars);
+  }
+  let path = Path::new(raw);
+  if matches!(raw.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+    || raw.starts_with(r"\??\")
+    || raw == r"\??"
+    || crate::store::is_unc_or_leading_double_slash(path)
+    || crate::store::has_reserved_device_name(path)
+  {
+    return Err(CaEnvRejection::UncOrDeviceName);
+  }
+  if !path.is_absolute()
+    || raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    || path
+      .components()
+      .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+  {
+    return Err(CaEnvRejection::RelativeOrTraversal);
+  }
+  let Ok(meta) = fs::metadata(path) else {
+    return Err(CaEnvRejection::NotFound);
+  };
+  let type_ok = if expect_dir { meta.is_dir() } else { meta.is_file() };
+  if !type_ok {
+    return Err(CaEnvRejection::WrongFileType);
+  }
+  Ok(true)
+}
+
+/// Offline/air-gapped archive fetcher reading pinned release artifacts from a validated local directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalDirFetcher {
+  canon_dir: PathBuf,
+}
+
+impl LocalDirFetcher {
+  /// Validates `dir` as an existing, clean, non-symlink, non-secret directory.
+  ///
+  /// # Errors
+  /// Returns [`RegistryError::UnsafePath`] if `dir` is empty, contains control chars or `..`,
+  /// is a UNC/device path, is a secret/VCS path, is a symlink, or is not a directory.
+  pub fn new(dir: &Path) -> Result<Self, RegistryError> {
+    if dir.as_os_str().is_empty() {
+      return Err(RegistryError::UnsafePath("offline archive directory is empty".into()));
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::ffi::OsStrExt;
+      if dir.as_os_str().as_bytes().iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return Err(RegistryError::UnsafePath("offline archive directory contains control bytes".into()));
+      }
+    }
+    if dir.as_os_str().to_string_lossy().chars().any(char::is_control) {
+      return Err(RegistryError::UnsafePath("offline archive directory contains control characters".into()));
+    }
+    if crate::store::is_unc_or_leading_double_slash(dir) || crate::store::has_reserved_device_name(dir) {
+      return Err(RegistryError::UnsafePath("offline archive directory cannot be a UNC or device path".into()));
+    }
+    let clean = crate::store::strip_windows_verbatim_prefix(dir);
+    if clean.components().any(|c| matches!(c, Component::ParentDir)) {
+      return Err(RegistryError::UnsafePath("offline archive directory cannot contain `..`".into()));
+    }
+    let abs = if clean.is_absolute() {
+      clean
+    } else {
+      std::env::current_dir()?.join(clean)
+    };
+    let normalized: PathBuf = abs.components().collect();
+    if crate::store::is_secret_or_vcs_path(&normalized) {
+      return Err(RegistryError::UnsafePath("offline archive directory cannot be a secret or VCS path".into()));
+    }
+    let link_meta = fs::symlink_metadata(&normalized).map_err(|e| {
+      if e.kind() == io::ErrorKind::NotFound {
+        RegistryError::UnsafePath("offline archive directory does not exist".into())
+      } else {
+        e.into()
+      }
+    })?;
+    if link_meta.file_type().is_symlink() {
+      return Err(RegistryError::UnsafePath("offline archive directory is a symlink".into()));
+    }
+    if !link_meta.is_dir() {
+      return Err(RegistryError::UnsafePath("offline archive directory is not a directory".into()));
+    }
+    let canon = crate::store::strip_windows_verbatim_prefix(&fs::canonicalize(&normalized)?);
+    if crate::store::is_unc_or_leading_double_slash(&canon)
+      || crate::store::has_reserved_device_name(&canon)
+      || crate::store::is_secret_or_vcs_path(&canon)
+    {
+      return Err(RegistryError::UnsafePath("canonical offline archive directory failed safety check".into()));
+    }
+    if !fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+      return Err(RegistryError::UnsafePath("offline archive directory is not a directory".into()));
+    }
+    Ok(Self { canon_dir: canon })
+  }
+
+  /// Canonical directory backing this offline fetcher.
+  #[must_use]
+  pub fn dir(&self) -> &Path {
+    &self.canon_dir
+  }
+}
+
+fn extract_pinned_url_filename(url: &str) -> Result<&str, RegistryError> {
+  validate_pinned_url(url)?;
+  let (_, raw_name) = url
+    .rsplit_once('/')
+    .ok_or_else(|| RegistryError::InvalidUrl("URL is missing a filename segment".into()))?;
+  if raw_name.is_empty() || raw_name == "." || raw_name == ".." {
+    return Err(RegistryError::InvalidUrl("invalid artifact filename segment".into()));
+  }
+  if raw_name.contains(['/', '\\', ':', '\0'])
+    || raw_name.ends_with([' ', '.'])
+    || has_control_or_bidi(raw_name)
+    || is_windows_reserved_device_name(raw_name)
+  {
+    return Err(RegistryError::InvalidUrl("unsafe artifact filename segment".into()));
+  }
+  Ok(raw_name)
+}
+
+impl Fetcher for LocalDirFetcher {
+  fn fetch(&self, url: &str, dest: &Path) -> Result<(), RegistryError> {
+    const STREAM_BUF_BYTES: usize = 64 * 1024;
+    let filename = extract_pinned_url_filename(url)?;
+    let dir_meta = fs::symlink_metadata(&self.canon_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+      return Err(RegistryError::UnsafePath("offline archive directory changed or became a symlink".into()));
+    }
+    let src_path = self.canon_dir.join(filename);
+    let link_meta = fs::symlink_metadata(&src_path).map_err(|e| {
+      if e.kind() == io::ErrorKind::NotFound {
+        RegistryError::Fetch(format!(
+          "offline artifact `{}` not found in local directory",
+          clean_term(filename)
+        ))
+      } else {
+        e.into()
+      }
+    })?;
+    if link_meta.file_type().is_symlink() {
+      return Err(RegistryError::UnsafePath("offline artifact is a symlink".into()));
+    }
+    if !link_meta.is_file() {
+      return Err(RegistryError::UnsafePath("offline artifact is not a regular file".into()));
+    }
+    if link_meta.len() > MAX_ARCHIVE_BYTES {
+      return Err(RegistryError::Fetch(format!(
+        "offline artifact ({} B) exceeds {MAX_ARCHIVE_BYTES} B",
+        link_meta.len()
+      )));
+    }
+
+    let mut src_file = fs::File::open(&src_path)?;
+    let open_meta = src_file.metadata()?;
+    if open_meta.file_type().is_symlink() || !open_meta.is_file() {
+      return Err(RegistryError::UnsafePath("offline artifact is not a regular file".into()));
+    }
+    if open_meta.len() > MAX_ARCHIVE_BYTES {
+      return Err(RegistryError::Fetch(format!(
+        "offline artifact ({} B) exceeds {MAX_ARCHIVE_BYTES} B",
+        open_meta.len()
+      )));
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::MetadataExt;
+      if (link_meta.dev(), link_meta.ino()) != (open_meta.dev(), open_meta.ino()) {
+        return Err(RegistryError::UnsafePath("offline artifact changed while opening".into()));
+      }
+    }
+
+    let mut out_opts = fs::OpenOptions::new();
+    out_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      out_opts.mode(0o600);
+    }
+    let mut dst_file = out_opts.open(dest)?;
+    let copy_res: Result<(), RegistryError> = (|| {
+      let mut buf = vec![0u8; STREAM_BUF_BYTES];
+      let mut total = 0u64;
+      loop {
+        let n = match src_file.read(&mut buf) {
+          Ok(0) => break,
+          Ok(n) => n,
+          Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+          Err(e) => return Err(e.into()),
+        };
+        let next_total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if next_total > MAX_ARCHIVE_BYTES {
+          return Err(RegistryError::Fetch(format!(
+            "offline artifact exceeds {MAX_ARCHIVE_BYTES} B"
+          )));
+        }
+        dst_file.write_all(&buf[..n])?;
+        total = next_total;
+      }
+      dst_file.flush()?;
+      Ok(())
+    })();
+    if let Err(err) = copy_res {
+      drop(dst_file);
+      let _ = fs::remove_file(dest);
+      return Err(err);
+    }
+    Ok(())
+  }
+}
+
+/// Network artifact transport abstraction (implemented by [`OsCurlFetcher`], [`LocalDirFetcher`], and test mocks).
 pub trait Fetcher {
   /// Downloads `url` into `dest`.
   ///
@@ -172,9 +513,9 @@ struct StagingDir {
 impl StagingDir {
   fn create_in_kvor(kvor_dir: &Path, home: &Path) -> Result<(Self, PathBuf), RegistryError> {
     let bin_dir = kvor_dir.join("bin");
-    let bin_existed = verify_dir_hardened(&bin_dir, home, "~/.kvor/bin")?;
+    let bin_existed = verify_dir_hardened(&bin_dir, home, "kvor bin dir")?;
     if !bin_existed {
-      ensure_private_dir(&bin_dir, home, "~/.kvor/bin")?;
+      ensure_private_dir(&bin_dir, home, "kvor bin dir")?;
     }
     let staging = Self::create(&bin_dir, !bin_existed)?;
     Ok((staging, bin_dir))
@@ -445,7 +786,7 @@ pub fn install_spec(
 
   let had_prior = dest_exists || store.tools.contains_key(&spec.tool);
   let home = home_parent(kvor_dir)?;
-  ensure_private_kvor_dir(kvor_dir, home, "~/.kvor")?;
+  ensure_private_kvor_dir(kvor_dir, home, "kvor state dir")?;
   let (mut staging, bin_dir) = StagingDir::create_in_kvor(kvor_dir, home)?;
   fetcher.fetch(spec.url, &staging.archive_path)?;
 
@@ -491,7 +832,7 @@ pub fn install_spec(
   }
 
   let bin_sha256 = to_hex(&sha256_file(&extracted_bin)?);
-  ensure_private_dir(&bin_dir, home, "~/.kvor/bin")?;
+  ensure_private_dir(&bin_dir, home, "kvor bin dir")?;
   let _ = check_bin_dest(&dest_path)?;
 
   rename_with_retry(&extracted_bin, &dest_path)?;
@@ -573,6 +914,144 @@ fn is_trusted_usr_local_bin_dir() -> bool {
   is_trusted_system_bin_pair(Path::new("/usr/local"), Path::new("/usr/local/bin"))
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn is_trusted_dir_chain(chain: &[&Path]) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  for dir in chain {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o022 != 0) {
+      return false;
+    }
+    let owner_ref = dir.parent().unwrap_or(dir);
+    if !crate::store::is_owned_by_root_or_current_user(owner_ref, meta.uid()).unwrap_or(false) {
+      return false;
+    }
+  }
+  true
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn is_trusted_homebrew_bin_dir() -> bool {
+  is_trusted_dir_chain(&[
+    Path::new("/opt"),
+    Path::new("/opt/homebrew"),
+    Path::new("/opt/homebrew/bin"),
+  ])
+}
+
+/// `/nix/store` allows group-writable only when the sticky bit (`0o1000`) is set (multi-user `1775 root:nixbld`).
+/// World-writable is always rejected.
+#[cfg(any(target_os = "linux", test))]
+const fn is_valid_nix_store_dir_mode(mode: u32) -> bool {
+  (mode & 0o002 == 0) && ((mode & 0o020 == 0) || (mode & 0o1000 != 0))
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn verify_nix_store_ancestors(target: &Path, nix_root: &Path, nix_store: &Path) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  let Ok(rel) = target.strip_prefix(nix_store) else { return false };
+  let mut comps = rel.components();
+  if comps.next().is_none() {
+    return false;
+  }
+  let Ok(nix_meta) = fs::symlink_metadata(nix_root) else { return false };
+  if nix_meta.file_type().is_symlink()
+    || !nix_meta.is_dir()
+    || nix_meta.uid() != 0
+    || (nix_meta.mode() & 0o022 != 0)
+  {
+    return false;
+  }
+  let Ok(store_meta) = fs::symlink_metadata(nix_store) else { return false };
+  if store_meta.file_type().is_symlink()
+    || !store_meta.is_dir()
+    || store_meta.uid() != 0
+    || !is_valid_nix_store_dir_mode(store_meta.mode())
+  {
+    return false;
+  }
+  let mut cur = nix_store.to_path_buf();
+  let dir_comps: Vec<_> = rel.parent().map_or_else(Vec::new, |p| p.components().collect());
+  for comp in dir_comps {
+    cur.push(comp);
+    let Ok(m) = fs::symlink_metadata(&cur) else { return false };
+    if m.file_type().is_symlink() || !m.is_dir() || m.uid() != 0 || (m.mode() & 0o022 != 0) {
+      return false;
+    }
+  }
+  true
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn verify_nixos_bin_dir_with(run_dir: &Path, current_sys: &Path, sw_bin: &Path, nix_root: &Path, nix_store: &Path) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  let Ok(run_meta) = fs::symlink_metadata(run_dir) else { return false };
+  if run_meta.file_type().is_symlink()
+    || !run_meta.is_dir()
+    || run_meta.uid() != 0
+    || (run_meta.mode() & 0o022 != 0)
+  {
+    return false;
+  }
+  let Ok(cs_meta) = fs::symlink_metadata(current_sys) else { return false };
+  if cs_meta.uid() != 0 || (!cs_meta.file_type().is_symlink() && (!cs_meta.is_dir() || cs_meta.mode() & 0o022 != 0)) {
+    return false;
+  }
+  let Ok(canon_bin) = fs::canonicalize(sw_bin) else { return false };
+  let Ok(rel) = canon_bin.strip_prefix(nix_store) else { return false };
+  if rel.as_os_str().is_empty() {
+    return false;
+  }
+  if !verify_nix_store_ancestors(&canon_bin, nix_root, nix_store) {
+    return false;
+  }
+  let Ok(bm) = fs::symlink_metadata(&canon_bin) else { return false };
+  !bm.file_type().is_symlink() && bm.is_dir() && bm.uid() == 0 && (bm.mode() & 0o022 == 0)
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn is_trusted_nixos_bin_dir() -> bool {
+  verify_nixos_bin_dir_with(
+    Path::new("/run"),
+    Path::new("/run/current-system"),
+    Path::new("/run/current-system/sw/bin"),
+    Path::new("/nix"),
+    Path::new("/nix/store"),
+  )
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn verify_nixos_bin_entry(path: &Path) -> Option<PathBuf> {
+  use std::os::unix::fs::MetadataExt;
+  if !is_trusted_nixos_bin_dir() {
+    return None;
+  }
+  let link_meta = fs::symlink_metadata(path).ok()?;
+  if link_meta.uid() != 0 {
+    return None;
+  }
+  let resolved = fs::canonicalize(path).ok()?;
+  let nix_root = Path::new("/nix");
+  let nix_store = Path::new("/nix/store");
+  let parent = resolved.parent()?;
+  if !parent.starts_with(nix_store) || parent == nix_store {
+    return None;
+  }
+  if !verify_nix_store_ancestors(&resolved, nix_root, nix_store) {
+    return None;
+  }
+  let meta = fs::symlink_metadata(&resolved).ok()?;
+  if meta.file_type().is_symlink()
+    || !meta.is_file()
+    || meta.uid() != 0
+    || (meta.mode() & 0o111 == 0)
+    || (meta.mode() & 0o022 != 0)
+  {
+    return None;
+  }
+  Some(resolved)
+}
+
 #[cfg(unix)]
 fn is_trusted_system_bin_pair(parent_dir: &Path, bin_dir: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
@@ -637,6 +1116,23 @@ fn resolve_unix_system_tool(candidates: &[&str], err_msg: &str, is_archive: bool
   use std::os::unix::fs::MetadataExt;
   for candidate in candidates {
     let path = PathBuf::from(candidate);
+    #[cfg(target_os = "linux")]
+    if candidate.starts_with("/run/current-system/sw/bin/") {
+      if let Some(verified) = verify_nixos_bin_entry(&path) {
+        return Ok(verified);
+      }
+      continue;
+    }
+    #[cfg(target_os = "macos")]
+    if candidate.starts_with("/opt/homebrew/bin/") {
+      if !is_trusted_homebrew_bin_dir() {
+        continue;
+      }
+      if let Some(verified) = verify_unix_local_bin_entry(&path) {
+        return Ok(verified);
+      }
+      continue;
+    }
     if candidate.starts_with("/usr/local/bin/") {
       if !is_trusted_usr_local_bin_dir() {
         continue;
@@ -672,7 +1168,23 @@ fn resolve_os_curl() -> Result<PathBuf, RegistryError> {
     }
     Ok(curl)
   }
-  #[cfg(not(windows))]
+  #[cfg(target_os = "linux")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/curl", "/bin/curl", "/run/current-system/sw/bin/curl", "/usr/local/bin/curl"],
+      "OS curl not found in /usr/bin, /bin, /run/current-system/sw/bin, or /usr/local/bin",
+      false,
+    )
+  }
+  #[cfg(target_os = "macos")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/curl", "/bin/curl", "/opt/homebrew/bin/curl", "/usr/local/bin/curl"],
+      "OS curl not found in /usr/bin, /bin, /opt/homebrew/bin, or /usr/local/bin",
+      false,
+    )
+  }
+  #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
   {
     resolve_unix_system_tool(
       &["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"],
@@ -719,6 +1231,14 @@ fn preserve_curl_env_from<I>(cmd: &mut Command, vars: I, is_windows: bool)
 where
   I: IntoIterator<Item = (OsString, OsString)>,
 {
+  preserve_curl_env_with(cmd, vars, is_windows, warn_ca_rejection_once);
+}
+
+fn preserve_curl_env_with<I, W>(cmd: &mut Command, vars: I, is_windows: bool, mut on_reject: W)
+where
+  I: IntoIterator<Item = (OsString, OsString)>,
+  W: FnMut(&'static str, u8, CaEnvRejection),
+{
   for (key, val) in vars {
     let Some(name) = key.to_str() else { continue };
     let keep_basic = if is_windows {
@@ -728,56 +1248,22 @@ where
     } else {
       matches!(name, "HTTPS_PROXY" | "https_proxy" | "NO_PROXY" | "no_proxy")
     };
-    if keep_basic || is_valid_ca_env_path(name, &val, is_windows) {
+    if keep_basic {
       cmd.env(key, val);
+      continue;
+    }
+    match validate_ca_env_path(name, &val, is_windows) {
+      Ok(true) => {
+        cmd.env(key, val);
+      }
+      Ok(false) => {}
+      Err(reason) => {
+        if let Some((canonical_name, _, bit)) = classify_ca_env_var(name, is_windows) {
+          on_reject(canonical_name, bit, reason);
+        }
+      }
     }
   }
-}
-
-fn is_valid_ca_env_path(name: &str, val: &OsStr, is_windows: bool) -> bool {
-  let expect_dir = if is_windows {
-    if name.eq_ignore_ascii_case("SSL_CERT_DIR") {
-      true
-    } else if name.eq_ignore_ascii_case("SSL_CERT_FILE")
-      || name.eq_ignore_ascii_case("CURL_CA_BUNDLE")
-    {
-      false
-    } else {
-      return false;
-    }
-  } else {
-    match name {
-      "SSL_CERT_DIR" => true,
-      "SSL_CERT_FILE" | "CURL_CA_BUNDLE" => false,
-      _ => return false,
-    }
-  };
-  let Some(raw) = val.to_str() else { return false };
-  if raw.is_empty() || raw.len() > MAX_CA_ENV_BYTES {
-    return false;
-  }
-  if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-    return false;
-  }
-  if matches!(raw.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
-    || raw.starts_with(r"\??\")
-    || raw == r"\??"
-    || raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
-  {
-    return false;
-  }
-  let path = Path::new(raw);
-  if crate::store::is_unc_or_leading_double_slash(path)
-    || crate::store::has_reserved_device_name(path)
-    || !path.is_absolute()
-    || path
-      .components()
-      .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-  {
-    return false;
-  }
-  let Ok(meta) = fs::metadata(path) else { return false };
-  if expect_dir { meta.is_dir() } else { meta.is_file() }
 }
 
 fn resolve_os_tar() -> Result<PathBuf, RegistryError> {
@@ -795,7 +1281,23 @@ fn resolve_os_tar() -> Result<PathBuf, RegistryError> {
     }
     Ok(tar)
   }
-  #[cfg(not(windows))]
+  #[cfg(target_os = "linux")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/tar", "/bin/tar", "/run/current-system/sw/bin/tar", "/usr/local/bin/tar"],
+      "OS tar not found in /usr/bin, /bin, /run/current-system/sw/bin, or /usr/local/bin",
+      true,
+    )
+  }
+  #[cfg(target_os = "macos")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/tar", "/bin/tar", "/opt/homebrew/bin/tar", "/usr/local/bin/tar"],
+      "OS tar not found in /usr/bin, /bin, /opt/homebrew/bin, or /usr/local/bin",
+      true,
+    )
+  }
+  #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
   {
     resolve_unix_system_tool(
       &["/usr/bin/tar", "/bin/tar", "/usr/local/bin/tar"],
@@ -818,11 +1320,18 @@ fn build_tar_command(tar_path: &Path) -> Command {
   }
   #[cfg(unix)]
   {
-    let safe_path = if is_trusted_usr_local_bin_dir() {
-      "/usr/bin:/bin:/usr/local/bin"
-    } else {
-      "/usr/bin:/bin"
-    };
+    let mut safe_path = String::from("/usr/bin:/bin");
+    #[cfg(target_os = "linux")]
+    if is_trusted_nixos_bin_dir() {
+      safe_path.push_str(":/run/current-system/sw/bin");
+    }
+    #[cfg(target_os = "macos")]
+    if is_trusted_homebrew_bin_dir() {
+      safe_path.push_str(":/opt/homebrew/bin");
+    }
+    if is_trusted_usr_local_bin_dir() {
+      safe_path.push_str(":/usr/local/bin");
+    }
     cmd.env("PATH", safe_path);
   }
   cmd.env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null());
@@ -849,7 +1358,23 @@ fn stage_raw_binary(archive_path: &Path, out_dir: &Path, exe_name: &str) -> Resu
 }
 
 fn resolve_os_gzip() -> Result<PathBuf, RegistryError> {
-  #[cfg(unix)]
+  #[cfg(target_os = "linux")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/gzip", "/bin/gzip", "/run/current-system/sw/bin/gzip", "/usr/local/bin/gzip"],
+      "OS gzip not found in /usr/bin, /bin, /run/current-system/sw/bin, or /usr/local/bin",
+      true,
+    )
+  }
+  #[cfg(target_os = "macos")]
+  {
+    resolve_unix_system_tool(
+      &["/usr/bin/gzip", "/bin/gzip", "/opt/homebrew/bin/gzip", "/usr/local/bin/gzip"],
+      "OS gzip not found in /usr/bin, /bin, /opt/homebrew/bin, or /usr/local/bin",
+      true,
+    )
+  }
+  #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
   {
     resolve_unix_system_tool(
       &["/usr/bin/gzip", "/bin/gzip", "/usr/local/bin/gzip"],
@@ -1143,7 +1668,7 @@ fn audit_tar_listing(listing: &str, exe_name: &str) -> Result<SelectedArchiveEnt
     if line.is_empty() {
       return Err(RegistryError::ArchiveAudit("empty line in tar listing".into()));
     }
-    if has_control_or_bidi(line) {
+    if has_control_or_bidi_except_tab(line) {
       return Err(RegistryError::ArchiveAudit("control or bidi character in tar listing".into()));
     }
     if line.contains(" -> ") || line.contains(" link to ") {
@@ -1158,6 +1683,9 @@ fn audit_tar_listing(listing: &str, exe_name: &str) -> Result<SelectedArchiveEnt
     }
 
     let parsed = parse_tar_tvf_line(line)?;
+    if has_control_or_bidi(parsed.raw_name) {
+      return Err(RegistryError::ArchiveAudit("control, tab, or bidi character in tar entry name".into()));
+    }
     total_bytes = total_bytes
       .checked_add(parsed.size)
       .ok_or_else(|| RegistryError::ArchiveAudit("archive uncompressed byte count overflow".into()))?;
@@ -1275,10 +1803,15 @@ fn parse_tar_tvf_line(line: &str) -> Result<ParsedTarLine<'_>, RegistryError> {
 }
 
 fn extract_name_after(line: &str, field_end: usize) -> Option<&str> {
-  if line.as_bytes().get(field_end) != Some(&b' ') {
+  let bytes = line.as_bytes();
+  let mut i = field_end;
+  while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+    i += 1;
+  }
+  if i == field_end {
     return None;
   }
-  let name = line.get(field_end + 1..)?;
+  let name = line.get(i..)?;
   (!name.is_empty()).then_some(name)
 }
 
@@ -1287,14 +1820,14 @@ fn space_token_spans(s: &str) -> Vec<(usize, usize)> {
   let mut spans = Vec::with_capacity(10);
   let mut i = 0usize;
   while i < bytes.len() {
-    while i < bytes.len() && bytes[i] == b' ' {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
       i += 1;
     }
     if i >= bytes.len() {
       break;
     }
     let start = i;
-    while i < bytes.len() && bytes[i] != b' ' {
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
       i += 1;
     }
     spans.push((start, i));
@@ -1435,6 +1968,16 @@ fn has_control_or_bidi(s: &str) -> bool {
   })
 }
 
+fn has_control_or_bidi_except_tab(s: &str) -> bool {
+  s.chars().any(|c| {
+    c != '\t'
+      && matches!(
+        c,
+        '\x00'..='\x1F' | '\x7F' | '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+      )
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1448,7 +1991,8 @@ mod tests {
       let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
       let root = std::env::temp_dir().join(format!("kvor-reg-inst-{tag}-{}-{nanos}-{seq}", std::process::id()));
       fs::create_dir_all(root.join("home"))?;
-      Ok(Self(root))
+      let canon = crate::store::strip_windows_verbatim_prefix(&fs::canonicalize(&root)?);
+      Ok(Self(canon))
     }
     fn kvor_dir(&self) -> PathBuf {
       self.0.join("home").join(".kvor")
@@ -1550,7 +2094,7 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
   fn tar_audit_accepts_busybox_format_and_rejects_attacks() -> Result<(), Box<dyn std::error::Error>> {
     let busybox_ok = "\
 drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
--rwxr-xr-x 0/0     12345 2025-01-15 12:34:56 ruff-x86_64/ruff
+-rwxr-xr-x 0/0\t   12345\t2025-01-15 12:34:56\t  ruff-x86_64/ruff
 -rw-r--r-- 1000/1000 50 2025-01-15 00:01:02 ruff-x86_64/LICENSE
 ";
     let sel = audit_tar_listing(busybox_ok, "ruff")?;
@@ -1559,7 +2103,9 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
     assert_eq!(sel.expected_size, 12_345);
 
     for bad in [
-      "-rwxr-xr-x 0/0\t12345 2025-01-15 12:34:56 ruff\n",
+      "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 dir\truff\n",
+      "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ruff\t\n",
+      "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ruff\x1b[31m\n",
       "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ../ruff\n",
       "lrwxr-xr-x 0/0 0 2025-01-15 12:34:56 ruff -> /bin/sh\n",
       "hrwxr-xr-x 0/0 0 2025-01-15 12:34:56 ruff link to /bin/sh\n",
@@ -1568,6 +2114,114 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
       "-rwxr-xr-x 0/0 524288001 2025-01-15 12:34:56 ruff\n",
     ] {
       assert!(audit_tar_listing(bad, "ruff").is_err(), "accepted bad busybox listing: {bad}");
+    }
+    Ok(())
+  }
+
+  #[cfg(any(target_os = "linux", test))]
+  #[test]
+  fn nix_store_mode_allows_sticky_group_write_only() {
+    assert!(is_valid_nix_store_dir_mode(0o0755));
+    assert!(is_valid_nix_store_dir_mode(0o1755));
+    assert!(is_valid_nix_store_dir_mode(0o1775));
+    assert!(!is_valid_nix_store_dir_mode(0o0775));
+    assert!(!is_valid_nix_store_dir_mode(0o0777));
+    assert!(!is_valid_nix_store_dir_mode(0o1777));
+  }
+
+  #[test]
+  fn local_dir_fetcher_roundtrip_and_security_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(host_target) = current_target() else {
+      return Ok(());
+    };
+    let tmp = TempEnv::new("local-fetcher")?;
+    let kvor = tmp.kvor_dir();
+    let mirror = tmp.0.join("mirror");
+    fs::create_dir_all(&mirror)?;
+
+    let src_dir = tmp.0.join("src").join("tvek-0.1.6");
+    fs::create_dir_all(&src_dir)?;
+    let tool = ManagedTool::Tvek;
+    let bin_payload = b"#!/bin/sh\necho offline tvek\n";
+    fs::write(src_dir.join(tool.exe_name()), bin_payload)?;
+
+    let archive_name = "tvek-offline.tar.gz";
+    let archive_path = mirror.join(archive_name);
+    let tar = resolve_os_tar()?;
+    let st = build_tar_command(&tar)
+      .arg("-czf")
+      .arg(&archive_path)
+      .arg("-C")
+      .arg(tmp.0.join("src"))
+      .arg("tvek-0.1.6")
+      .status()?;
+    assert!(st.success());
+
+    let archive_bytes = fs::read(&archive_path)?;
+    let archive_sha: &'static str = to_hex(&crate::sha256::sha256_bytes(&archive_bytes)).leak();
+    let url = "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/tvek-offline.tar.gz";
+    let spec = ArtifactSpec {
+      tool,
+      version: tool.pinned_version(),
+      target: host_target,
+      format: ArchiveFormat::TarGz,
+      url,
+      sha256: archive_sha,
+    };
+
+    let fetcher = LocalDirFetcher::new(&mirror)?;
+    assert_eq!(fetcher.dir(), mirror.as_path());
+    let res = install_spec(&kvor, &spec, false, &fetcher)?;
+    assert_eq!(res.outcome, InstallOutcome::Installed);
+    assert_eq!(fs::read(&res.executable)?, bin_payload);
+
+    // Mismatched SHA-256 fails closed before extraction.
+    let bad_spec = ArtifactSpec {
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+      ..spec
+    };
+    assert!(matches!(install_spec(&kvor, &bad_spec, true, &fetcher), Err(RegistryError::DigestMismatch { .. })));
+
+    // Missing exact basename fails closed.
+    let missing_dest = tmp.0.join("missing.tar.gz");
+    let missing_url = "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/does-not-exist.tar.gz";
+    assert!(matches!(fetcher.fetch(missing_url, &missing_dest), Err(RegistryError::Fetch(_))));
+
+    // Oversized archive (> MAX_ARCHIVE_BYTES) rejected before copy.
+    let big_name = "oversized.tar.gz";
+    fs::File::create(mirror.join(big_name))?.set_len(MAX_ARCHIVE_BYTES + 1)?;
+    let big_url = "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/oversized.tar.gz";
+    assert!(matches!(fetcher.fetch(big_url, &tmp.0.join("big.out")), Err(RegistryError::Fetch(_))));
+
+    // Secret dir, missing dir, UNC/device names, traversal rejected.
+    let secret_dir = tmp.0.join(".ssh");
+    fs::create_dir_all(&secret_dir)?;
+    assert!(matches!(LocalDirFetcher::new(&secret_dir), Err(RegistryError::UnsafePath(_))));
+    assert!(matches!(LocalDirFetcher::new(&tmp.0.join("nope")), Err(RegistryError::UnsafePath(_))));
+    assert!(matches!(LocalDirFetcher::new(Path::new(r"\\192.0.2.9\share")), Err(RegistryError::UnsafePath(_))));
+    assert!(matches!(LocalDirFetcher::new(Path::new(r"C:\CON")), Err(RegistryError::UnsafePath(_))));
+    assert!(matches!(LocalDirFetcher::new(&tmp.0.join("a").join("..").join("mirror")), Err(RegistryError::UnsafePath(_))));
+
+    // Symlinked dir and archive rejected on Unix.
+    #[cfg(unix)]
+    {
+      let sym_dir = tmp.0.join("sym_mirror");
+      std::os::unix::fs::symlink(&mirror, &sym_dir)?;
+      assert!(matches!(LocalDirFetcher::new(&sym_dir), Err(RegistryError::UnsafePath(_))));
+      let sym_name = "sym.tar.gz";
+      std::os::unix::fs::symlink(&archive_path, mirror.join(sym_name))?;
+      let sym_url = "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/sym.tar.gz";
+      assert!(matches!(fetcher.fetch(sym_url, &tmp.0.join("sym.out")), Err(RegistryError::UnsafePath(_))));
+    }
+
+    // Bad URL basenames rejected.
+    for bad_url in [
+      "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/..",
+      "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/CON.tar.gz",
+      "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/a:b.tar.gz",
+      "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/",
+    ] {
+      assert!(extract_pinned_url_filename(bad_url).is_err(), "accepted bad url {bad_url}");
     }
     Ok(())
   }
@@ -1603,34 +2257,79 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
     assert!(kept.contains(&"SSL_CERT_DIR".to_owned()));
     assert!(!kept.contains(&"GITHUB_TOKEN".to_owned()));
 
-    // Invalid values dropped
-    for (k, v) in [
-      ("SSL_CERT_FILE", OsString::from("relative/ca.pem")),
-      ("SSL_CERT_FILE", dotdot.as_os_str().to_os_string()),
-      ("SSL_CERT_FILE", missing.as_os_str().to_os_string()),
-      ("SSL_CERT_FILE", ca_dir.as_os_str().to_os_string()),
-      ("SSL_CERT_FILE", OsString::from(ca_newline)),
-      ("SSL_CERT_FILE", OsString::from(ca_nul)),
-      ("SSL_CERT_FILE", OsString::from("a".repeat(MAX_CA_ENV_BYTES + 1))),
-      ("CURL_CA_BUNDLE", ca_dir.as_os_str().to_os_string()),
-      ("SSL_CERT_DIR", ca_file.as_os_str().to_os_string()),
-      ("SSL_CERT_DIR", missing.as_os_str().to_os_string()),
-      ("SSL_CERT_FILE", OsString::from(r"\\192.0.2.9\share\ca.pem")),
-      ("SSL_CERT_FILE", OsString::from(r"/\192.0.2.9\share\ca.pem")),
-      ("SSL_CERT_FILE", OsString::from(r"\/192.0.2.9\share\ca.pem")),
-      ("SSL_CERT_FILE", OsString::from(r"\\?\UNC\192.0.2.9\share\ca.pem")),
-      ("SSL_CERT_FILE", OsString::from(r"\\.\pipe\evil")),
-      ("SSL_CERT_FILE", OsString::from(r"\??\pipe\evil")),
-      ("SSL_CERT_FILE", OsString::from(r"\??\C:\ca.pem")),
-      ("SSL_CERT_FILE", OsString::from(r"C:\CON")),
-      ("SSL_CERT_FILE", OsString::from(format!("{}/./ca.pem", tmp.0.display()))),
+    // Invalid values dropped with sanitized warnings (never printing values)
+    let mut warnings: Vec<(&'static str, u8, CaEnvRejection)> = Vec::new();
+    for (k, v, expected_reason) in [
+      ("SSL_CERT_FILE", OsString::from(""), CaEnvRejection::Empty),
+      ("SSL_CERT_FILE", OsString::from("relative/ca.pem"), CaEnvRejection::RelativeOrTraversal),
+      ("SSL_CERT_FILE", dotdot.as_os_str().to_os_string(), CaEnvRejection::RelativeOrTraversal),
+      ("SSL_CERT_FILE", missing.as_os_str().to_os_string(), CaEnvRejection::NotFound),
+      ("SSL_CERT_FILE", ca_dir.as_os_str().to_os_string(), CaEnvRejection::WrongFileType),
+      ("SSL_CERT_FILE", OsString::from(ca_newline), CaEnvRejection::ControlChars),
+      ("SSL_CERT_FILE", OsString::from(ca_nul), CaEnvRejection::ControlChars),
+      ("SSL_CERT_FILE", OsString::from("a".repeat(MAX_CA_ENV_BYTES + 1)), CaEnvRejection::TooLong),
+      ("CURL_CA_BUNDLE", ca_dir.as_os_str().to_os_string(), CaEnvRejection::WrongFileType),
+      ("SSL_CERT_DIR", ca_file.as_os_str().to_os_string(), CaEnvRejection::WrongFileType),
+      ("SSL_CERT_DIR", missing.as_os_str().to_os_string(), CaEnvRejection::NotFound),
+      ("SSL_CERT_FILE", OsString::from(r"\\192.0.2.9\share\ca.pem"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"/\192.0.2.9\share\ca.pem"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"\/192.0.2.9\share\ca.pem"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"\\?\UNC\192.0.2.9\share\ca.pem"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"\\.\pipe\evil"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"\??\pipe\evil"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"\??\C:\ca.pem"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(r"C:\CON"), CaEnvRejection::UncOrDeviceName),
+      ("SSL_CERT_FILE", OsString::from(format!("{}/./ca.pem", tmp.0.display())), CaEnvRejection::RelativeOrTraversal),
     ] {
       let mut cmd_bad = Command::new("curl");
       cmd_bad.env_clear();
-      preserve_curl_env_from(&mut cmd_bad, [(OsString::from(k), v)], false);
+      warnings.clear();
+      preserve_curl_env_with(&mut cmd_bad, [(OsString::from(k), v)], false, |name, bit, reason| {
+        warnings.push((name, bit, reason));
+      });
       assert_eq!(cmd_bad.get_envs().count(), 0, "should drop invalid {k}");
+      assert_eq!(warnings.len(), 1, "expected one warning for {k}");
+      assert_eq!(warnings[0].0, k);
+      assert_eq!(warnings[0].2, expected_reason);
     }
+
+    // Secret canary in rejected CA value must never appear in warning output.
+    let secret = "SUPER_SECRET_CA_CANARY_9f8e7d";
+    let secret_path = format!("{}/{secret}/../ca.pem", tmp.0.display());
+    let mut cmd_sec = Command::new("curl");
+    cmd_sec.env_clear();
+    let mut sec_warnings = Vec::new();
+    preserve_curl_env_with(
+      &mut cmd_sec,
+      [(OsString::from("ssl_cert_file"), OsString::from(secret_path))],
+      true,
+      |name, _, reason| sec_warnings.push(format_ca_rejection_warning(name, reason)),
+    );
+    assert_eq!(sec_warnings.len(), 1);
+    assert!(sec_warnings[0].contains("SSL_CERT_FILE"));
+    assert!(sec_warnings[0].contains(CaEnvRejection::RelativeOrTraversal.as_str()));
+    assert!(!sec_warnings[0].contains(secret));
     Ok(())
+  }
+
+  #[test]
+  fn probe_os_tools_returns_consistent_read_only_report() {
+    let report = probe_os_tools();
+    assert_eq!(report.curl.name, "curl");
+    assert_eq!(report.tar.name, "tar");
+    for probe in [&report.curl, &report.tar] {
+      if probe.available {
+        assert!(probe.path.is_some());
+        assert!(probe.error.is_none());
+      } else {
+        assert!(probe.path.is_none());
+        assert!(probe.error.is_some());
+      }
+    }
+    #[cfg(unix)]
+    assert!(report.gzip.is_some());
+    #[cfg(not(unix))]
+    assert!(report.gzip.is_none());
   }
 
   #[test]

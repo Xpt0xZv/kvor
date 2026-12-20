@@ -7,8 +7,8 @@
 It combines three pure-`std` subsystems:
 
 - **Multi-LSP Multiplexer (`kvor-core` + `kvor-lsp`)**: Supervises 11 child language servers per `(ToolId, SubprojectRoot)`, fanning out polyglot files concurrently (`.py` to `ruff` + `ty`; `.js`/`.ts` to `biome` + `typescript-language-server`) with stat-on-access freshness, a `2s` `.gitignore`/`.kvorignore` scanner, and weighted LRU eviction.
-- **Verified Tool Registry (`kvor-registry`)**: Deterministic, offline-by-default installer targeting `~/.kvor/bin` for 6 managed tools (`tvek`, `svol`, `ruff`, `ty`, `biome`, `taplo`) with compiled-in `github.com` release pins, in-tree FIPS 180-4 SHA-256 verification, `tar -tvf` Zip-Slip auditing, and bounded `gzip -dc` decompression.
-- **`stdio` MCP Server (`kvor-mcp`)**: Token-budgeted JSON-RPC 2.0 MCP server (`stdin`/`stdout`, logs strictly to `stderr`) exposing a focused 6-tool surface (`set_workspace`, `get_diagnostics`, `apply_safe_fixes`, `inspect_symbol`, `validate_edit`, `file_outline`) with stateless `workspace?`, multi-file speculative validation, and `--read-only` enforcement.
+- **Verified Tool Registry (`kvor-registry`)**: Deterministic, offline-by-default installer targeting `$KVOR_HOME/bin` (default `~/.kvor/bin`, Unix XDG fallback) for 6 managed tools (`tvek`, `svol`, `ruff`, `ty`, `biome`, `taplo`) with compiled-in `github.com` release pins, in-tree FIPS 180-4 SHA-256 verification, `tar -tvf` Zip-Slip auditing, and bounded `gzip -dc` decompression.
+- **`stdio` MCP Server (`kvor-mcp`)**: Token-budgeted JSON-RPC 2.0 MCP server (`stdin`/`stdout`, logs strictly to `stderr`) exposing a focused 7-tool surface (`set_workspace`, `get_diagnostics`, `apply_safe_fixes`, `inspect_symbol`, `find_symbol`, `validate_edit`, `file_outline`) with stateless `workspace?`, multi-file speculative validation, and `--read-only` enforcement.
 
 ---
 
@@ -22,13 +22,14 @@ It combines three pure-`std` subsystems:
 | **`ty`** (`1.4.0`) | `kvor install` or `$PATH` | Python (`.py`, `.pyi`) | `ty server` — type diagnostics, hover, definitions, references, call hierarchy |
 | **`biome`** (`2.6.11`) | `kvor install` or `$PATH` | JS, TS, CSS (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, `.css`) | `biome lsp-proxy` — untrusted-safe lint, fix, formatting |
 | **`taplo`** (`0.10.0`) | `kvor install` or `$PATH` | TOML (`.toml`) | `taplo lsp stdio` — TOML schema/syntax diagnostics & formatting |
-| **`rust-analyzer`** | `$PATH` only | Rust (`.rs`) | Gated by `kvor trust` (or `--trust-workspace`) |
-| **`gopls`** | `$PATH` only | Go (`.go`) | `gopls serve` — spawned with `GOTOOLCHAIN=local` & `GOFLAGS` cleared |
-| **`typescript-language-server`** | `$PATH` only | TS, JS (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared; semantic partner to `biome` |
-| **`svelteserver`** | `$PATH` only | Svelte (`.svelte`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared |
-| **`astro-ls`** | `$PATH` only | Astro (`.astro`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared, confined `tsdk` probe |
+| **`rust-analyzer`** | `$PATH` only (`rustup component add rust-analyzer`) | Rust (`.rs`) | Gated by `kvor trust` (or `--trust-workspace`) |
+| **`gopls`** | `$PATH` only (`go install golang.org/x/tools/gopls@latest`) | Go (`.go`) | `gopls serve` — spawned with `GOTOOLCHAIN=local` & `GOFLAGS` cleared |
+| **`typescript-language-server`** | `$PATH` only (`npm install -g typescript typescript-language-server`) | TS, JS (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared; semantic partner to `biome` |
+| **`svelteserver`** | `$PATH` only (`npm install -g svelte-language-server`) | Svelte (`.svelte`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared |
+| **`astro-ls`** | `$PATH` only (`npm install -g @astrojs/language-server`) | Astro (`.astro`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared, confined `tsdk` probe |
 
-- Managed binaries resolve from `~/.kvor/bin` first, then `$PATH`.
+- Managed binaries resolve from `$KVOR_HOME/bin` (default `~/.kvor/bin`) first, then `$PATH`.
+- Set `KVOR_HOME` to an absolute, non-symlink directory to relocate state (`installed.json`, `bin/`, `trusted-workspaces.json`, `stats/`). Resolution precedence: `KVOR_HOME` (exclusive, fail-closed) -> existing `~/.kvor` -> Unix `XDG_STATE_HOME` / `XDG_DATA_HOME` -> `~/.kvor`.
 - Subproject roots resolve to the nearest ancestor matching each tool's marker files (`ruff.toml`/`.ruff.toml`/`pyproject.toml`, `ty.toml`/`pyproject.toml`, `biome.json`/`biome.jsonc`/`package.json`, `.taplo.toml`/`taplo.toml`, `Cargo.toml`, `go.mod`/`go.work`, `tsconfig.json`/`jsconfig.json`/`package.json`, `svelte.config.*`, `astro.config.*`).
 - Python (`.py`/`.pyi`) fans out concurrently to `ruff` + `ty` (`ty` preferred for semantic queries, `ruff` for fixes). JS/TS fans out to `biome` + `typescript-language-server` (`typescript-language-server` preferred for semantic queries, `biome` for fixes); on untrusted workspaces `biome` still runs while `typescript-language-server` reports `untrusted_skipped`.
 - Compiled-in registry pins cover 6 targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`.
@@ -37,20 +38,28 @@ It combines three pure-`std` subsystems:
 
 ## Quick Start
 
-### 1. Build from Source
+### 1. Install from Source
 
 Requires Rust `1.85+` (2024 edition):
 
 ```sh
-cargo build --release --locked
+cargo install --path crates/kvor-cli --locked
 ```
 
-The static binary is emitted at `target/release/kvor` (or `target\release\kvor.exe` on Windows).
+This installs `kvor` onto Cargo's bin path (`~/.cargo/bin`). To build in-tree without installing, run `cargo build --release --locked` (emits `target/release/kvor` or `target\release\kvor.exe` on Windows).
 
-### 2. Install & Inspect Managed Language Servers
+### 2. Guided Onboarding & Managed Language Servers
 
 ```sh
-# Install all 6 registry-managed tools (tvek, svol, ruff, ty, biome, taplo) into ~/.kvor/bin
+# Read-only workspace scan, install needed managed tools, optional interactive trust prompt, and copyable MCP JSON
+kvor init --workspace /path/to/repo --client claude
+kvor init --workspace /path/to/repo --client vscode --no-install --no-trust --json
+
+# Or install only what a workspace needs (dry-run supported)
+kvor install --for-workspace /path/to/repo --dry-run
+kvor install --for-workspace /path/to/repo
+
+# Install all 6 registry-managed tools (tvek, svol, ruff, ty, biome, taplo) into $KVOR_HOME/bin (default ~/.kvor/bin)
 kvor install --all
 
 # Check installed versions, digests, and drift
@@ -62,11 +71,11 @@ kvor update
 # Remove a managed tool
 kvor remove svol
 
-# Probe all 11 supported language servers (~/.kvor/bin and $PATH)
+# Probe active kvor_home, OS tools (curl, tar, Unix gzip), and all 11 supported language servers
 kvor doctor
 ```
 
-All registry commands (`install`, `update`, `list`, `remove`) and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all> [--force] [--json]`.
+All registry commands (`install`, `update`, `list`, `remove`), `init`, and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--force] [--dry-run] [--json]`. `kvor init` accepts `[--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--no-install] [--no-trust] [--json]` and never writes IDE config files.
 
 ### 3. Check a Workspace
 
@@ -86,7 +95,7 @@ kvor mcp --workspace /path/to/repo --read-only
 
 Optional flags: `--allowed-root <dir>` (repeatable; defaults to `--workspace` or CWD), `--max-lsp-procs <1..32>` (default `4`), `--trust-workspace`, `--read-only` (hides `apply_safe_fixes` and blocks disk writes on `validate_edit`).
 
-Example MCP client configuration (Claude Code / Antigravity; for VS Code `.vscode/mcp.json`, use `"servers"` as the top-level key):
+Example MCP client configuration (Claude Code `.mcp.json` / Antigravity / Cursor `.cursor/mcp.json`; for VS Code `.vscode/mcp.json`, use `"servers"` with `"type": "stdio"` — `kvor init --client vscode` prints this shape for you):
 
 ```json
 {
@@ -98,6 +107,8 @@ Example MCP client configuration (Claude Code / Antigravity; for VS Code `.vscod
   }
 }
 ```
+
+> **Workspace trust:** Trust-gated LSPs (`rust-analyzer`, `typescript-language-server`, `svelteserver`, `astro-ls`) stay disabled until a human runs `kvor trust /path/to/repo` in an interactive terminal (`stdin` and `stderr` TTY; no `--yes` flag). Generated `kvor init` snippets never include `--trust-workspace`, and `kvor init --json` / non-TTY runs report `untrusted_requires_tty` instead of prompting.
 
 ### 5. Local Zero-Egress Telemetry & Workspace Trust
 
@@ -118,7 +129,7 @@ kvor trust --remove /path/to/repo
 
 ---
 
-## MCP 6-Tool Surface
+## MCP 7-Tool Surface
 
 All LSP tools accept stateless `workspace?` (within `--allowed-root`), `wait_ready_ms?` (`0..=5000`), and emit `server_status` (`ready`, `indexing`, `untrusted_skipped`, `degraded`).
 
@@ -126,8 +137,9 @@ All LSP tools accept stateless `workspace?` (within `--allowed-root`), `wait_rea
 | :--- | :--- | :--- |
 | **`set_workspace`** | `path` | Switch the active workspace within configured `--allowed-root` boundaries. |
 | **`get_diagnostics`** | `path?`, `paths?`, `workspace?`, `min_severity?`, `max_items?`, `wait_ready_ms?` | Query bounded LSP diagnostics (`1..=100`, default `25`) for a file, `paths[]` (`1..=64`), or workspace, returning `counts` (`error`/`warning`/`info`/`hint`/`truncated`), `overflow_summary`, and `server_status`. |
-| **`apply_safe_fixes`** | `path`, `workspace?`, `format?`, `wait_ready_ms?` | Deterministically apply `source.fixAll` / `source.organizeImports` and formatting (`default: true`) atomically on disk (disabled under `--read-only`). |
+| **`apply_safe_fixes`** | `path?`, `paths?`, `workspace?`, `format?`, `wait_ready_ms?` | Deterministically apply `source.fixAll` / `source.organizeImports` and formatting (`default: true`) atomically on disk for a file or `paths[]` (`1..=32`) (disabled under `--read-only`). |
 | **`inspect_symbol`** | `file`, `line`, `workspace?`, `symbol?`, `occurrence?`, `col?`, `include_references?`, `max_references?`, `cursor?`, `include_callers?`, `wait_ready_ms?` | Resolve a 1-based line + symbol anchor (`±2` line window) to unified `hover`, `definition`, paginated prod/test `references` (`1..=50`, default `15`), and optional incoming `callers` (`<= 15`). |
+| **`find_symbol`** | `query`, `workspace?`, `kind?`, `max_results?`, `wait_ready_ms?` | Search workspace symbols (`1..=50`, default `20`; `query` `1..=128` bytes) across LSPs supporting `workspace/symbol` (`rust-analyzer`, `gopls`, `ty`, `typescript-language-server`, `svelteserver`, `astro-ls`). |
 | **`validate_edit`** | `file` + `edits?`/`full_content?` or `changes[]`, `workspace?`, `write_if_clean?`, `cross_file?`, `wait_ready_ms?` | Speculatively validate single-file patches or multi-file `changes[]` (`1..=8` files, `<= 128` total hunks; `full_content <= 120` lines), compute net-new diagnostics, and either commit atomically (`write_if_clean: true` when clean and ready) or roll back. |
 | **`file_outline`** | `file`, `workspace?`, `max_symbols?`, `wait_ready_ms?` | List a flat 1-based symbol outline (`1..=200`, default `100`) via LSP `documentSymbol` without reading the whole file. |
 
@@ -136,7 +148,7 @@ All LSP tools accept stateless `workspace?` (within `--allowed-root`), `wait_rea
 ## Security & Architecture Highlights
 
 - **Zero External Crates & Safe Rust**: All 6 workspace crates (`kvor-json`, `kvor-lsp`, `kvor-registry`, `kvor-core`, `kvor-mcp`, `kvor-cli`) use only `std`, enforce `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, and `clippy::print_stdout = "deny"` in library crates.
-- **Explicit CLI-Only Network Egress**: `kvor mcp`, `kvor check`, `kvor doctor`, `kvor list`, `kvor remove`, `kvor stats`, and `kvor trust` perform zero network I/O. Only `kvor install` and `kvor update` fetch compiled-in `https://github.com/...` release artifacts (allowing only exact `%40` for scoped tags, rejecting all other `%XX`, `.`, and `..` segments) via OS-pinned `curl` (`--proto =https --tlsv1.2 --max-filesize 262144000`).
+- **Explicit CLI-Only Network Egress**: `kvor mcp`, `kvor check`, `kvor doctor`, `kvor list`, `kvor remove`, `kvor stats`, `kvor trust`, and `kvor init --no-install` perform zero network I/O. Only `kvor install`, `kvor update`, and `kvor init` (when installing missing managed tools) fetch compiled-in `https://github.com/...` release artifacts (allowing only exact `%40` for scoped tags, rejecting all other `%XX`, `.`, and `..` segments) via OS-pinned `curl` (`--proto =https --tlsv1.2 --max-filesize 262144000`). Invalid `SSL_CERT_FILE` / `CURL_CA_BUNDLE` / `SSL_CERT_DIR` overrides emit a one-time sanitized warning (naming only the variable and reason, never its value) and fall back to the OS CA bundle.
 - **Cryptographic & Archive Verification**: Downloaded artifacts (`.tar.gz`, `.zip`, `.gz`, or raw binaries) are verified against compiled-in digests using an in-tree FIPS 180-4 `Sha256` implementation *before* extraction or decompression. `tar -tvf` audits reject Zip-Slip (`..`), absolute paths, drive prefixes, symlinks, hardlinks, device nodes, `> 256` entries, or `> 500 MiB` uncompressed payloads; OS-pinned `gzip -dc` streams with a hard `200 MiB` cap and `child.kill()` on overflow into a `0o700` staging directory before atomic rename into `~/.kvor/bin`.
 - **Workspace Confinement & Secret Denylist**: Paths are canonicalized and confined to `--allowed-root` (with Windows `\\?\` verbatim stripping and device-name rejection), capped at `10 MiB`, checked for binary NUL bytes, and blocked from reading/writing symlinks or secret paths (`.env*`, `*.pem`, `*.key`, `.git`, `.kvor`, etc.).
 - **Subprocess Hardening & Trust Gate**: Child LSPs spawn directly without a shell, with API keys and credential env vars scrubbed. `gopls` sets `GOTOOLCHAIN=local` with `GOFLAGS` cleared; Node LSPs strip `NODE_OPTIONS`; `rust-analyzer`, `typescript-language-server`, `svelteserver`, and `astro-ls` are blocked on untrusted workspaces; `astro-ls` `tsdk` auto-probing is strictly confined within the canonical subroot.

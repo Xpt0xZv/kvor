@@ -210,16 +210,52 @@ pub(crate) fn verify_owner_uid(parent: &Path, actual_uid: u32) -> io::Result<boo
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn non_linux_reference_uid(parent: &Path) -> io::Result<u32> {
-  use std::os::unix::fs::MetadataExt;
-  if let Some(raw_home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-    && let Some(clean_home) = clean_valid_base_path(&raw_home)
-    && let Ok(meta) = fs::symlink_metadata(&clean_home)
-    && !meta.file_type().is_symlink()
-    && meta.is_dir()
-  {
-    return Ok(meta.uid());
+  non_linux_reference_uid_with(
+    parent,
+    std::env::var_os("HOME").as_deref(),
+    &std::env::temp_dir(),
+  )
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn select_reference_uid(home_uid: Option<u32>, temp_uid: Option<u32>, parent_uid: Option<u32>) -> io::Result<u32> {
+  if let Some(uid) = home_uid {
+    return Ok(uid);
   }
-  Ok(fs::metadata(parent)?.uid())
+  if let Some(uid) = temp_uid.filter(|&u| u != 0) {
+    return Ok(uid);
+  }
+  if let Some(uid) = parent_uid.filter(|&u| u != 0) {
+    return Ok(uid);
+  }
+  Err(io::Error::new(
+    io::ErrorKind::PermissionDenied,
+    "cannot determine non-root reference UID for kvor state dir",
+  ))
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), all(unix, test)))]
+fn non_linux_reference_uid_with(
+  parent: &Path,
+  home_env: Option<&OsStr>,
+  temp_dir: &Path,
+) -> io::Result<u32> {
+  use std::os::unix::fs::MetadataExt;
+  let home_uid = home_env
+    .filter(|v| !v.is_empty())
+    .and_then(clean_valid_base_path)
+    .and_then(|clean_home| {
+      let meta = fs::symlink_metadata(clean_home).ok()?;
+      (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+    });
+  let temp_uid = clean_valid_base_path(temp_dir.as_os_str()).and_then(|clean_tmp| {
+    let meta = fs::symlink_metadata(clean_tmp).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+  });
+  let parent_uid = fs::symlink_metadata(parent).ok().and_then(|meta| {
+    (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+  });
+  select_reference_uid(home_uid, temp_uid, parent_uid)
 }
 
 #[cfg(unix)]
@@ -227,15 +263,7 @@ pub(crate) fn is_owned_by_root_or_current_user(parent: &Path, actual_uid: u32) -
   if actual_uid == 0 {
     return Ok(true);
   }
-  #[cfg(target_os = "linux")]
-  {
-    verify_owner_uid(parent, actual_uid)
-  }
-  #[cfg(not(target_os = "linux"))]
-  {
-    let _ = parent;
-    Ok(false)
-  }
+  verify_owner_uid(parent, actual_uid)
 }
 
 pub(crate) fn is_unc_or_leading_double_slash(raw: &Path) -> bool {
@@ -359,7 +387,7 @@ fn canonicalize_state_target(clean: &Path, reject_symlink_leaf: bool) -> Option<
   })
 }
 
-fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
   p.to_str().map_or_else(|| p.to_path_buf(), |s| {
     let b = s.as_bytes();
     if b.len() >= 8 && &b[..4] == br"\\?\" && b[4..8].eq_ignore_ascii_case(b"UNC\\") {
@@ -452,6 +480,27 @@ pub fn is_secret_filename(raw_name: &str) -> bool {
     || matches!(ext, Some("env" | "pem" | "key" | "pfx" | "p12" | "tfvars"))
 }
 
+pub(crate) fn is_secret_or_vcs_path(p: &Path) -> bool {
+  let mut last_seg: Option<String> = None;
+  for c in p.components() {
+    if let Component::Normal(s) = c {
+      let ls = s.to_string_lossy();
+      for seg in ls.split(['/', '\\']) {
+        let tr = seg.trim_end_matches([' ', '.']);
+        if tr.is_empty() { continue; }
+        last_seg = Some(tr.to_owned());
+        if SECRET_DIRS.iter().any(|d| tr.eq_ignore_ascii_case(d)) { return true; }
+      }
+    }
+  }
+  if let Some(ref seg) = last_seg
+    && is_secret_filename(seg)
+  {
+    return true;
+  }
+  p.file_name().is_some_and(|raw_n| is_secret_filename(&raw_n.to_string_lossy()))
+}
+
 fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool {
   let mut last_seg: Option<String> = None;
   for c in p.components() {
@@ -481,10 +530,10 @@ fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool {
 /// oversized files (`> 64 KiB`), or malformed/invalid receipt schemas.
 pub fn load_receipts(kvor_dir: &Path) -> Result<ReceiptStore, RegistryError> {
   let home = home_parent(kvor_dir)?;
-  if !verify_dir_hardened(kvor_dir, home, "~/.kvor")? {
+  if !verify_dir_hardened(kvor_dir, home, "kvor state dir")? {
     return Ok(ReceiptStore::default());
   }
-  let _ = verify_dir_hardened(&kvor_dir.join("bin"), home, "~/.kvor/bin")?;
+  let _ = verify_dir_hardened(&kvor_dir.join("bin"), home, "kvor bin dir")?;
 
   let receipt_path = kvor_dir.join(RECEIPT_FILE_NAME);
   let link_meta = match fs::symlink_metadata(&receipt_path) {
@@ -527,7 +576,7 @@ pub fn save_receipts(kvor_dir: &Path, store: &ReceiptStore) -> Result<(), Regist
   }
 
   let home = home_parent(kvor_dir)?;
-  ensure_private_kvor_dir(kvor_dir, home, "~/.kvor")?;
+  ensure_private_kvor_dir(kvor_dir, home, "kvor state dir")?;
 
   let receipt_path = kvor_dir.join(RECEIPT_FILE_NAME);
   match fs::symlink_metadata(&receipt_path) {
@@ -600,6 +649,13 @@ pub(crate) fn ensure_private_kvor_dir(dir: &Path, home_dir: &Path, label: &str) 
     }
     if !verify_dir_hardened(dir, home_dir, label)? {
       return Err(RegistryError::UnsafePath(format!("{label} vanished after creation")));
+    }
+    let canon = strip_windows_verbatim_prefix(&fs::canonicalize(dir)?);
+    let clean = strip_windows_verbatim_prefix(dir);
+    if canon != clean {
+      return Err(RegistryError::UnsafePath(format!(
+        "{label} resolved through a symlink after creation"
+      )));
     }
   }
   Ok(())
@@ -906,7 +962,8 @@ mod tests {
       let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
       let root = std::env::temp_dir().join(format!("kvor-reg-store-{tag}-{}-{nanos}-{seq}", std::process::id()));
       fs::create_dir_all(root.join("home"))?;
-      Ok(Self(root))
+      let canon = strip_windows_verbatim_prefix(&fs::canonicalize(&root)?);
+      Ok(Self(canon))
     }
     fn kvor_dir(&self) -> PathBuf {
       self.0.join("home").join(".kvor")
@@ -1011,6 +1068,8 @@ mod tests {
     assert!(load_receipts(&kvor).is_err());
     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600))?;
 
+    fs::set_permissions(&kvor, fs::Permissions::from_mode(0o720))?;
+    assert!(load_receipts(&kvor).is_err());
     fs::set_permissions(&kvor, fs::Permissions::from_mode(0o777))?;
     assert!(load_receipts(&kvor).is_err());
     fs::set_permissions(&kvor, fs::Permissions::from_mode(0o700))?;
@@ -1020,6 +1079,52 @@ mod tests {
     fs::remove_file(&receipt)?;
     std::os::unix::fs::symlink(&target, &receipt)?;
     assert!(load_receipts(&kvor).is_err());
+
+    let sym_mid = tmp.0.join("sym_mid");
+    let real_mid = tmp.0.join("real_mid");
+    fs::create_dir_all(&real_mid)?;
+    std::os::unix::fs::symlink(&real_mid, &sym_mid)?;
+    let nested_kvor = sym_mid.join("nested_kvor");
+    assert!(matches!(save_receipts(&nested_kvor, &ReceiptStore::default()), Err(RegistryError::UnsafePath(_))));
+    Ok(())
+  }
+
+  #[test]
+  fn non_linux_reference_uid_precedence_prefers_temp_dir_over_parent() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(select_reference_uid(Some(501), Some(502), Some(503))?, 501);
+    assert_eq!(select_reference_uid(Some(0), Some(502), Some(503))?, 0);
+    assert_eq!(select_reference_uid(None, Some(502), Some(503))?, 502);
+    assert_eq!(select_reference_uid(None, Some(0), Some(503))?, 503);
+    assert_eq!(select_reference_uid(None, None, Some(503))?, 503);
+    let err = select_reference_uid(None, Some(0), Some(0));
+    assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    let err_none = select_reference_uid(None, None, None);
+    assert!(matches!(err_none, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn unix_owned_by_root_or_current_user_and_ref_uid_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempHome::new("ref-uid")?;
+    let home = tmp.0.join("home");
+    let parent = tmp.0.join("parent");
+    fs::create_dir_all(&parent)?;
+    let uid = fs::metadata(&home)?.uid();
+    assert!(is_owned_by_root_or_current_user(&parent, 0)?);
+    assert!(is_owned_by_root_or_current_user(&parent, uid)?);
+    assert_eq!(non_linux_reference_uid_with(&parent, Some(home.as_os_str()), Path::new("/"))?, uid);
+    if uid != 0 {
+      let missing = tmp.0.join("missing");
+      assert_eq!(non_linux_reference_uid_with(&missing, None, &home)?, uid);
+      assert_eq!(non_linux_reference_uid_with(Path::new("/"), None, &home)?, uid);
+      assert_eq!(non_linux_reference_uid_with(&parent, None, Path::new("/"))?, uid);
+    }
+    if fs::metadata("/")?.uid() == 0 {
+      let err = non_linux_reference_uid_with(Path::new("/"), None, Path::new("/"));
+      assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    }
     Ok(())
   }
 
@@ -1027,7 +1132,8 @@ mod tests {
   #[test]
   fn linux_receipt_store_accepts_parent_with_different_uid_when_euid_matches() -> Result<(), Box<dyn std::error::Error>> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let kvor = std::env::temp_dir().join(format!("kvor-reg-euid-{}-{seq}", std::process::id()));
+    let base = strip_windows_verbatim_prefix(&fs::canonicalize(std::env::temp_dir())?);
+    let kvor = base.join(format!("kvor-reg-euid-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&kvor);
     save_receipts(&kvor, &ReceiptStore::default())?;
     assert_eq!(load_receipts(&kvor)?, ReceiptStore::default());

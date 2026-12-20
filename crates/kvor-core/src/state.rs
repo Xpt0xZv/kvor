@@ -379,11 +379,12 @@ pub fn effective_uid() -> io::Result<u32> {
   effective_ids().map(|(uid, _)| uid)
 }
 
-/// Verifies directory/file ownership: against process EUID on Linux, or validated non-symlinked
-/// `$HOME` UID (falling back to `parent` UID when `$HOME` is unavailable) on non-Linux Unix.
+/// Verifies directory/file ownership: against process EUID on Linux, or on non-Linux Unix against
+/// (1) validated non-symlinked `$HOME` dir UID, (2) valid non-symlinked `std::env::temp_dir()` UID
+/// if non-zero, or (3) non-symlinked `parent` dir UID if non-zero (failing closed otherwise).
 ///
 /// # Errors
-/// Returns [`io::Error`] if `/proc/self/status` (Linux) or `parent` metadata (non-Linux Unix) cannot be read.
+/// Returns [`io::Error`] if `/proc/self/status` (Linux) cannot be read or no non-root reference UID can be determined (non-Linux Unix).
 #[cfg(unix)]
 pub fn verify_owner_uid(parent: &Path, actual_uid: u32) -> io::Result<bool> {
   #[cfg(target_os = "linux")]
@@ -399,16 +400,52 @@ pub fn verify_owner_uid(parent: &Path, actual_uid: u32) -> io::Result<bool> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn non_linux_reference_uid(parent: &Path) -> io::Result<u32> {
-  use std::os::unix::fs::MetadataExt;
-  if let Some(raw_home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-    && let Some(clean_home) = clean_valid_base_path(&raw_home)
-    && let Ok(meta) = fs::symlink_metadata(&clean_home)
-    && !meta.file_type().is_symlink()
-    && meta.is_dir()
-  {
-    return Ok(meta.uid());
+  non_linux_reference_uid_with(
+    parent,
+    std::env::var_os("HOME").as_deref(),
+    &std::env::temp_dir(),
+  )
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn select_reference_uid(home_uid: Option<u32>, temp_uid: Option<u32>, parent_uid: Option<u32>) -> io::Result<u32> {
+  if let Some(uid) = home_uid {
+    return Ok(uid);
   }
-  Ok(fs::metadata(parent)?.uid())
+  if let Some(uid) = temp_uid.filter(|&u| u != 0) {
+    return Ok(uid);
+  }
+  if let Some(uid) = parent_uid.filter(|&u| u != 0) {
+    return Ok(uid);
+  }
+  Err(io::Error::new(
+    io::ErrorKind::PermissionDenied,
+    "cannot determine non-root reference UID for kvor state dir",
+  ))
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), all(unix, test)))]
+fn non_linux_reference_uid_with(
+  parent: &Path,
+  home_env: Option<&std::ffi::OsStr>,
+  temp_dir: &Path,
+) -> io::Result<u32> {
+  use std::os::unix::fs::MetadataExt;
+  let home_uid = home_env
+    .filter(|v| !v.is_empty())
+    .and_then(clean_valid_base_path)
+    .and_then(|clean_home| {
+      let meta = fs::symlink_metadata(clean_home).ok()?;
+      (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+    });
+  let temp_uid = clean_valid_base_path(temp_dir.as_os_str()).and_then(|clean_tmp| {
+    let meta = fs::symlink_metadata(clean_tmp).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+  });
+  let parent_uid = fs::symlink_metadata(parent).ok().and_then(|meta| {
+    (!meta.file_type().is_symlink() && meta.is_dir()).then(|| meta.uid())
+  });
+  select_reference_uid(home_uid, temp_uid, parent_uid)
 }
 
 #[cfg(test)]
@@ -575,6 +612,7 @@ mod tests {
     let ctrl_nl = format!("{}/kvor\nbad", tmp.0.display());
     let ctrl_del = format!("{}/kvor\x7fbad", tmp.0.display());
     let ctrl_esc = format!("{}/kvor\x1b[31m", tmp.0.display());
+    let ctrl_c1 = format!("{}/kvor\u{0085}bad", tmp.0.display());
     for bad in [
       "relative/kvor",
       fs_root,
@@ -585,7 +623,11 @@ mod tests {
       ctrl_nl.as_str(),
       ctrl_del.as_str(),
       ctrl_esc.as_str(),
+      ctrl_c1.as_str(),
       "C:\\tmp\\kvor\0bad",
+      r"C:\CON\kvor",
+      r"C:\NUL",
+      r"C:\COM1\kvor",
       r"\\192.0.2.9\share\kvor",
       r"//192.0.2.9/share/kvor",
       r"/\192.0.2.9\share\kvor",
@@ -600,6 +642,63 @@ mod tests {
       ]);
       assert!(resolve_kvor_dir_with_platform(|k| bad_env.get(k).cloned(), false).is_none(), "must reject {bad}");
       assert!(resolve_kvor_dir_with_platform(|k| bad_env.get(k).cloned(), true).is_none(), "must reject {bad} on windows");
+    }
+    // Valid KVOR_HOME outside $HOME succeeds even when $HOME and XDG are unset.
+    let outside = tmp.0.join("outside_kvor");
+    let kh_only = env_from(&[("KVOR_HOME", outside.to_str().ok_or("utf8")?)]);
+    let canon_tmp = strip_windows_verbatim_prefix(&fs::canonicalize(&tmp.0)?);
+    assert_eq!(
+      resolve_kvor_dir_with_platform(|k| kh_only.get(k).cloned(), false).map(|r| r.kvor_dir),
+      Some(canon_tmp.join("outside_kvor"))
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn non_linux_reference_uid_precedence_prefers_temp_dir_over_parent() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(select_reference_uid(Some(501), Some(502), Some(503))?, 501);
+    assert_eq!(select_reference_uid(Some(0), Some(502), Some(503))?, 0);
+    assert_eq!(select_reference_uid(None, Some(502), Some(503))?, 502);
+    assert_eq!(select_reference_uid(None, Some(0), Some(503))?, 503);
+    assert_eq!(select_reference_uid(None, None, Some(503))?, 503);
+    let err = select_reference_uid(None, Some(0), Some(0));
+    assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    let err_none = select_reference_uid(None, None, None);
+    assert!(matches!(err_none, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn non_linux_reference_uid_fallback_skips_root_and_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = Tmp::new("ref-uid")?;
+    let home = tmp.0.join("home");
+    let sym_home = tmp.0.join("sym_home");
+    let parent = tmp.0.join("parent");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&parent)?;
+    std::os::unix::fs::symlink(&home, &sym_home)?;
+    let home_uid = fs::metadata(&home)?.uid();
+    let parent_uid = fs::metadata(&parent)?.uid();
+
+    // 1. Valid non-symlinked HOME wins.
+    assert_eq!(non_linux_reference_uid_with(&parent, Some(home.as_os_str()), Path::new("/"))?, home_uid);
+    // 2. Unset/symlinked HOME prefers non-root temp_dir over missing/root parent.
+    if home_uid != 0 {
+      let missing = tmp.0.join("does_not_exist");
+      assert_eq!(non_linux_reference_uid_with(&missing, None, &home)?, home_uid);
+      assert_eq!(non_linux_reference_uid_with(Path::new("/"), Some(sym_home.as_os_str()), &home)?, home_uid);
+    }
+    // 3. When temp_dir is root-owned or symlinked, falls back to non-root parent.
+    if parent_uid != 0 {
+      assert_eq!(non_linux_reference_uid_with(&parent, Some(sym_home.as_os_str()), Path::new("/"))?, parent_uid);
+      assert_eq!(non_linux_reference_uid_with(&parent, None, &sym_home)?, parent_uid);
+    }
+    // 4. Root-owned parent and root-owned temp_dir fail closed with PermissionDenied.
+    if fs::metadata("/")?.uid() == 0 {
+      let err = non_linux_reference_uid_with(Path::new("/"), None, Path::new("/"));
+      assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
     }
     Ok(())
   }
