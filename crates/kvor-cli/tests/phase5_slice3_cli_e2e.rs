@@ -350,7 +350,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", "App.svelte", "--json"])
+    .args(["check", "App.svelte", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_sv.status.code(), Some(3));
   let sv_j = parse_json_bytes(&chk_sv.stdout)?;
@@ -366,7 +366,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", ".", "--json"])
+    .args(["check", ".", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_all.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&chk_all.stderr));
   let all_j = parse_json_bytes(&chk_all.stdout)?;
@@ -390,7 +390,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
     .env(node_var, "--require=/evil.js")
-    .args(["check", ".", "--trust-workspace", "--json"])
+    .args(["check", ".", "--trust-workspace", "--tool-scope=all", "--json"])
     .output()?;
   assert_eq!(chk_tr.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&chk_tr.stderr));
   let tr_j = parse_json_bytes(&chk_tr.stdout)?;
@@ -410,7 +410,7 @@ fn cli_live_mock_web_toml_partial_trust_check_mcp_and_stats_e2e() -> TestResult 
     .env("HOME", &home)
     .env("KVOR_STATS_DIR", &stats_dir)
     .env("KVOR_QA_CLI_LOG_DIR", &log_dir)
-    .args(["mcp", "--workspace"])
+    .args(["mcp", "--tool-scope=all", "--workspace"])
     .arg(&ws)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

@@ -12,10 +12,11 @@ use crate::path::{
   file_uri_to_path_with_roots, path_starts_with_in_root, path_to_file_uri,
   prep_candidate_with_protected, validate_raw_path_with_roots,
 };
-use crate::routing::{RouteSpec, resolve_subroot_cached, route_path};
+use crate::profile::{ToolActivation, ToolFilter, ToolScope, WorkspaceProfile, scan_workspace_profile};
+use crate::routing::{RouteSpec, SubrootResolution, resolve_subroot_detailed_cached, route_path};
 use crate::scanner::{DEFAULT_SCAN_INTERVAL, WorkspaceScanner};
 use crate::telemetry::{StatsStore, TelemetryRecorder, WorkspaceId, bind_trace, cur_trace, estimate_tokens_bytes, trace_base, trace_hit, trace_route, trace_ws};
-use crate::toolchain::{ToolId, resolve_tool};
+use crate::toolchain::{ToolId, resolve_tool, resolve_tools_batch};
 use crate::trust::{TrustPolicy, TrustRoot, default_kvor_dir};
 use kvor_lsp::{
   BatchDoc, ByteSpan, COLD_START_GRACE, CircuitBreaker, DocVersion, LspDocumentSymbol, LspError,
@@ -49,6 +50,7 @@ const MAX_WARM_CHUNK_FILES: usize = 64;
 const MAX_WARM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLAY_OPEN_FILES: usize = 64;
 const MAX_EXTRA_BUFFERS: usize = 128;
+const MAX_CACHED_PROFILES: usize = 64;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -99,7 +101,18 @@ impl SharedWaitDeadline {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct HunkEdit { pub old_text: String, pub new_text: String, pub occurrence: Option<usize> }
-#[derive(Clone, Debug, PartialEq, Eq)] pub struct WorkspaceSummary { pub workspace: PathBuf, pub detected_languages: Vec<String>, pub available_tools: Vec<String> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+  pub workspace: PathBuf,
+  pub detected_languages: Vec<String>,
+  pub available_tools: Vec<String>,
+  pub tool_scope: &'static str,
+  pub detected_stacks: Vec<&'static str>,
+  pub active_tools: Vec<&'static str>,
+  pub missing_active_tools: Vec<&'static str>,
+  pub untrusted_active_tools: Vec<&'static str>,
+  pub inactive_languages: Vec<&'static str>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct SymbolLocation { pub file: String, pub line: u32, pub column: u32 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidateEditReport {
@@ -110,12 +123,22 @@ pub struct ValidateEditReport {
   pub validated_by: Vec<&'static str>,
   /// Trust-gated servers skipped for this file.
   pub skipped_untrusted: Vec<&'static str>,
+  /// Stack/companion labels when the file's stack is inactive in this workspace.
+  pub inactive_stacks: Vec<&'static str>,
+  /// Active code-stack labels in this workspace.
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 impl ValidateEditReport {
   /// `true` when every routed server was trust-gated, so the edit was never validated (and never written).
   #[must_use]
   pub fn is_unvalidated_untrusted(&self) -> bool { self.validated_by.is_empty() && !self.skipped_untrusted.is_empty() }
+
+  /// `true` when the file's stack is inactive in this workspace (zero LSP spawns, zero disk writes).
+  #[must_use]
+  pub fn is_stack_inactive(&self) -> bool {
+    self.validated_by.is_empty() && !self.inactive_stacks.is_empty() && self.skipped_untrusted.is_empty()
+  }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEditRequest {
@@ -137,12 +160,20 @@ pub struct MultiValidateEditReport {
   pub introduced_diagnostics: Vec<NormalizedDiagnostic>,
   pub validated_by: Vec<&'static str>,
   pub skipped_untrusted: Vec<&'static str>,
+  pub inactive_stacks: Vec<&'static str>,
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 impl MultiValidateEditReport {
   /// `true` when every routed server was trust-gated, so the edits were never validated (and never written).
   #[must_use]
   pub fn is_unvalidated_untrusted(&self) -> bool { self.validated_by.is_empty() && !self.skipped_untrusted.is_empty() }
+
+  /// `true` when any file in the batch belongs to an inactive stack in this workspace.
+  #[must_use]
+  pub fn is_stack_inactive(&self) -> bool {
+    self.validated_by.is_empty() && !self.inactive_stacks.is_empty()
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +194,8 @@ pub struct FileOutlineReport {
   pub truncated: bool,
   pub outline_supported: bool,
   pub skipped_untrusted: Vec<&'static str>,
+  pub inactive_stacks: Vec<&'static str>,
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 
@@ -186,6 +219,8 @@ pub struct InspectSymbolReport {
   pub callers_truncated: bool,
   /// Trust-gated servers skipped for this file.
   pub skipped_untrusted: Vec<&'static str>,
+  pub inactive_stacks: Vec<&'static str>,
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 
@@ -199,11 +234,36 @@ pub(crate) fn stat_stamp(p: &Path) -> Result<FileStamp, KvorError> {
 
 pub(crate) type RouteKey = (ToolId, PathBuf);
 
-/// Routes that may run for one file, plus trust-gated tools that were filtered out before resolution/spawn.
-pub(crate) struct RouteSelection { pub routes: Vec<RouteKey>, pub skipped: BTreeSet<ToolId> }
+/// Routes that may run for one file, plus trust-gated, inactive, and missing-binary classifications.
+pub(crate) struct RouteSelection {
+  pub routes: Vec<RouteKey>,
+  pub skipped: BTreeSet<ToolId>,
+  pub inactive_tools: Vec<ToolId>,
+  pub missing_required: Vec<ToolId>,
+  pub missing_optional: Vec<ToolId>,
+}
 impl RouteSelection {
   pub(crate) fn skipped_bins(&self) -> Vec<&'static str> { skipped_bin_names(&self.skipped) }
 }
+
+pub(crate) fn reorder_routes(routes: &[RouteKey], preferred_order: &[ToolId]) -> Vec<RouteKey> {
+  let mut ordered = Vec::with_capacity(routes.len());
+  for &tool in preferred_order {
+    for rk in routes {
+      if rk.0 == tool && !ordered.contains(rk) {
+        ordered.push(rk.clone());
+      }
+    }
+  }
+  ordered
+}
+
+pub(crate) enum SingleFileRoutes {
+  Runnable { routes: Vec<RouteKey>, skipped_untrusted: Vec<&'static str> },
+  UntrustedSkipped { skipped_untrusted: Vec<&'static str> },
+  StackInactive { inactive_stacks: Vec<&'static str>, active_stacks: Vec<&'static str> },
+}
+
 type EvictedDoc = (Vec<RouteKey>, String);
 type SessionGroup = (RouteKey, Vec<(Target, Vec<RouteKey>)>);
 type OutcomeSlot = Option<Result<(Vec<NormalizedDiagnostic>, ServerState), KvorError>>;
@@ -215,6 +275,8 @@ struct PreparedMultiBatch<'a> {
   items: Vec<MultiPreparedItem<'a>>,
   statuses: BTreeMap<ToolId, ServerState>,
   skipped_tools: BTreeSet<ToolId>,
+  inactive_stacks: Vec<&'static str>,
+  active_stacks: Vec<&'static str>,
 }
 
 struct MultiPreparedItem<'a> {
@@ -326,6 +388,8 @@ pub(crate) struct SessionShared {
   /// Active `kvor` state dirs (`KVOR_HOME`, XDG, `KVOR_STATS_DIR`, injected dirs) blocked from MCP access.
   pub protected_state_dirs: Mutex<Arc<[PathBuf]>>,
   pub read_only: AtomicBool,
+  pub tool_filter: Mutex<ToolFilter>,
+  pub profiles: Mutex<HashMap<PathBuf, Arc<WorkspaceProfile>>>,
 }
 
 pub struct WorkspaceSession { pub(crate) inner: Arc<SessionShared>, scanner: WorkspaceScanner }
@@ -635,6 +699,33 @@ impl SessionShared {
     Ok(())
   }
 
+  pub(crate) fn workspace_profile(&self, ws: &Path) -> Arc<WorkspaceProfile> {
+    if let Some(hit) = lk(&self.profiles).get(ws).cloned() {
+      return hit;
+    }
+    let filter = lk(&self.tool_filter).clone();
+    let protected = lk(&self.protected_state_dirs).clone();
+    let computed = Arc::new(scan_workspace_profile(ws, &filter, &protected));
+    let mut cache = lk(&self.profiles);
+    if cache.len() >= MAX_CACHED_PROFILES {
+      cache.clear();
+    }
+    cache.insert(ws.to_path_buf(), Arc::clone(&computed));
+    computed
+  }
+
+  pub(crate) fn refresh_workspace_profile(&self, ws: &Path) -> Arc<WorkspaceProfile> {
+    let filter = lk(&self.tool_filter).clone();
+    let protected = lk(&self.protected_state_dirs).clone();
+    let computed = Arc::new(scan_workspace_profile(ws, &filter, &protected));
+    let mut cache = lk(&self.profiles);
+    if cache.len() >= MAX_CACHED_PROFILES && !cache.contains_key(ws) {
+      cache.clear();
+    }
+    cache.insert(ws.to_path_buf(), Arc::clone(&computed));
+    computed
+  }
+
   /// `pending` lists keys of not-yet-started groups in the same call; they are evicted only as a last resort.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn acquire_lsp_with_pending(&self, ws: &Path, subroot: &Path, tool: ToolId, ext: &str, active_keys: &[RouteKey], pending: &[RouteKey], skip_replay: Option<&str>) -> Result<Arc<LspServerHandle>, KvorError> {
@@ -744,9 +835,29 @@ impl WorkspaceSession {
       trust: Mutex::new(Arc::new(trust)), trust_store_dir: Mutex::new(trust_store_dir),
       protected_state_dirs: Mutex::new(Arc::from(protected)),
       read_only: AtomicBool::new(false),
+      tool_filter: Mutex::new(ToolFilter::default()),
+      profiles: Mutex::new(HashMap::new()),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
     Ok(Self { inner, scanner })
+  }
+
+  #[must_use]
+  pub fn with_tool_filter(self, filter: ToolFilter) -> Self {
+    *lk(&self.inner.tool_filter) = filter;
+    lk(&self.inner.profiles).clear();
+    self
+  }
+
+  #[must_use]
+  pub fn active_workspace_profile(&self) -> Arc<WorkspaceProfile> {
+    let ws = self.active_workspace();
+    self.inner.workspace_profile(&ws)
+  }
+
+  #[must_use]
+  pub fn workspace_profile(&self, ws: &Path) -> Arc<WorkspaceProfile> {
+    self.inner.workspace_profile(ws)
   }
 
   #[must_use]
@@ -818,43 +929,102 @@ impl WorkspaceSession {
     Ok(ValidatedWorkspacePath::resolve_allow_missing_with_protected(&self.inner.allowed, ws, c, &protected)?)
   }
 
-  pub(crate) fn active_routes_for_tools(&self, ws: &Path, canon_file: &Path, tools: &[ToolId], ext: &str) -> Result<RouteSelection, KvorError> {
+  pub(crate) fn active_routes_for_tools(&self, ws: &Path, canon_file: &Path, tools: &[ToolId], profile: &WorkspaceProfile) -> RouteSelection {
     let (mut tool_cache, mut subroot_cache) = (HashMap::new(), HashMap::new());
-    self.active_routes_for_tools_cached(ws, canon_file, tools, ext, &self.inner.trust_policy(), &mut tool_cache, &mut subroot_cache)
+    self.active_routes_for_tools_cached(ws, canon_file, tools, profile, &self.inner.trust_policy(), &mut tool_cache, &mut subroot_cache)
   }
 
-  /// Selects runnable routes for one file. Trust-gated tools on untrusted subroots are dropped *before*
-  /// `resolve_tool` and before the custom spawner is consulted, and reported in `skipped`. Raises
-  /// `ToolNotInstalled` only when nothing was routed and nothing was trust-skipped.
+  pub(crate) fn resolve_single_file_routes(
+    &self,
+    ws: &Path,
+    canon_file: &Path,
+    tools: &[ToolId],
+    ext: &str,
+    profile: &WorkspaceProfile,
+    statuses: &mut BTreeMap<ToolId, ServerState>,
+  ) -> Result<SingleFileRoutes, KvorError> {
+    let selection = self.active_routes_for_tools(ws, canon_file, tools, profile);
+    for &tool in &selection.skipped {
+      record_server_status(statuses, tool, ServerState::UntrustedSkipped);
+    }
+    if !selection.routes.is_empty() {
+      let skipped_untrusted = selection.skipped_bins();
+      return Ok(SingleFileRoutes::Runnable {
+        routes: selection.routes,
+        skipped_untrusted,
+      });
+    }
+    if !selection.skipped.is_empty() {
+      return Ok(SingleFileRoutes::UntrustedSkipped {
+        skipped_untrusted: selection.skipped_bins(),
+      });
+    }
+    if let Some(&tool) = selection.missing_required.first() {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    if let Some(&tool) = selection.missing_optional.first() {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let mut inactive_set = BTreeSet::new();
+    for &tool in &selection.inactive_tools {
+      record_server_status(statuses, tool, ServerState::StackInactive);
+      inactive_set.insert(tool.role().label());
+    }
+    Ok(SingleFileRoutes::StackInactive {
+      inactive_stacks: inactive_set.into_iter().collect(),
+      active_stacks: profile.active_stack_labels(),
+    })
+  }
+
+  /// Selects runnable routes for one file. Inactive tools and unanchored required-stack files are
+  /// classified before trust/binary checks; trust-gated tools on untrusted subroots are dropped
+  /// *before* `resolve_tool` and before the custom spawner is consulted.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn active_routes_for_tools_cached(
     &self,
     ws: &Path,
     canon_file: &Path,
     tools: &[ToolId],
-    ext: &str,
+    profile: &WorkspaceProfile,
     trust: &TrustPolicy,
     tool_cache: &mut HashMap<ToolId, bool>,
-    subroot_cache: &mut HashMap<(PathBuf, ToolId), PathBuf>,
-  ) -> Result<RouteSelection, KvorError> {
-    let mut selection = RouteSelection { routes: Vec::with_capacity(tools.len()), skipped: BTreeSet::new() };
+    subroot_cache: &mut HashMap<(PathBuf, ToolId), SubrootResolution>,
+  ) -> RouteSelection {
+    let mut selection = RouteSelection {
+      routes: Vec::with_capacity(tools.len()),
+      skipped: BTreeSet::new(),
+      inactive_tools: Vec::new(),
+      missing_required: Vec::new(),
+      missing_optional: Vec::new(),
+    };
     for &tool in tools {
-      let trusted_subroot = if tool.executes_repo_code() {
-        let subroot = resolve_subroot_cached(&self.inner.allowed, ws, canon_file, tool, subroot_cache);
-        if !trust.is_trusted(&subroot) { selection.skipped.insert(tool); continue; }
-        Some(subroot)
-      } else { None };
-      let available = self.inner.spawner.is_some() || *tool_cache.entry(tool).or_insert_with(|| resolve_tool(tool).is_some());
+      let Some(&activation) = profile.active_tools.get(&tool) else {
+        selection.inactive_tools.push(tool);
+        continue;
+      };
+      let subroot_res = resolve_subroot_detailed_cached(&self.inner.allowed, ws, canon_file, tool, subroot_cache);
+      if profile.require_subroot_anchor.contains(&tool) && !subroot_res.is_anchored() {
+        selection.inactive_tools.push(tool);
+        continue;
+      }
+      let subroot = subroot_res.into_path();
+      if !trust.allows(tool, &subroot) {
+        selection.skipped.insert(tool);
+        continue;
+      }
+      let available = self.inner.spawner.is_some()
+        || *tool_cache.entry(tool).or_insert_with(|| resolve_tool(tool).is_some());
       if available {
-        let subroot = trusted_subroot.unwrap_or_else(|| resolve_subroot_cached(&self.inner.allowed, ws, canon_file, tool, subroot_cache));
         selection.routes.push((tool, subroot));
+      } else {
+        match activation {
+          ToolActivation::OpportunisticIfInstalled => selection.inactive_tools.push(tool),
+          ToolActivation::CompanionActive => selection.missing_optional.push(tool),
+          ToolActivation::Required => selection.missing_required.push(tool),
+        }
       }
     }
-    if selection.routes.is_empty() && selection.skipped.is_empty() {
-      Err(KvorError::ToolNotInstalled { tool: tools.first().map_or("lsp", |t| t.bin_name()), extension: ext.to_owned() })
-    } else {
-      Ok(selection)
-    }
+    selection
   }
 
   /// Resolves the canonical call workspace without mutating `active_workspace()`.
@@ -977,9 +1147,76 @@ impl WorkspaceSession {
     }
     self.inner.reload_trust();
     let protected = lk(&self.inner.protected_state_dirs).clone();
-    let (langs, tools) = probe_workspace_languages(&self.inner.allowed, &next, &protected);
-    let avail = ToolId::ALL.into_iter().filter(|&t| (tools.is_empty() || tools.contains(&t)) && resolve_tool(t).is_some()).map(|t| t.bin_name().to_owned()).collect();
-    Ok(WorkspaceSummary { workspace: next, detected_languages: langs.into_iter().collect(), available_tools: avail })
+    let profile = self.inner.refresh_workspace_profile(&next);
+    let trust = self.inner.trust_policy();
+    let (detected_languages, avail, installed_plan_tools) = if profile.markerless_fallback || profile.scope == ToolScope::All {
+      let (langs, tools) = probe_workspace_languages(&self.inner.allowed, &next, &protected);
+      let candidates: Vec<ToolId> = ToolId::ALL
+        .into_iter()
+        .filter(|t| profile.active_tools.contains_key(t))
+        .collect();
+      let resolved: BTreeSet<ToolId> = if self.inner.spawner.is_some() {
+        candidates.iter().copied().collect()
+      } else {
+        resolve_tools_batch(&candidates)
+          .into_iter()
+          .filter_map(|(t, r)| r.map(|_| t))
+          .collect()
+      };
+      let av = candidates
+        .into_iter()
+        .filter(|t| (tools.is_empty() || tools.contains(t)) && resolved.contains(t))
+        .map(|t| t.bin_name().to_owned())
+        .collect();
+      (langs.into_iter().collect(), av, resolved)
+    } else {
+      let langs = profile.detected_languages_from_profile();
+      let candidates: Vec<ToolId> = profile
+        .active_tools
+        .iter()
+        .filter(|(_, a)| a.is_plan_active())
+        .map(|(&t, _)| t)
+        .collect();
+      let resolved: BTreeSet<ToolId> = if self.inner.spawner.is_some() {
+        candidates.iter().copied().collect()
+      } else {
+        resolve_tools_batch(&candidates)
+          .into_iter()
+          .filter_map(|(t, r)| r.map(|_| t))
+          .collect()
+      };
+      let av = candidates
+        .into_iter()
+        .filter(|t| resolved.contains(t))
+        .map(|t| t.bin_name().to_owned())
+        .collect();
+      (langs, av, resolved)
+    };
+    let mut active_tools = Vec::new();
+    let mut missing_active_tools = Vec::new();
+    let mut untrusted_active_tools = Vec::new();
+    for (&tool, &act) in &profile.active_tools {
+      if !act.is_plan_active() {
+        continue;
+      }
+      active_tools.push(tool.bin_name());
+      if !trust.allows(tool, &next) {
+        untrusted_active_tools.push(tool.bin_name());
+      } else if !installed_plan_tools.contains(&tool) {
+        missing_active_tools.push(tool.bin_name());
+      }
+    }
+    Ok(WorkspaceSummary {
+      workspace: next,
+      detected_languages,
+      available_tools: avail,
+      tool_scope: profile.scope.as_str(),
+      detected_stacks: profile.detected_stack_labels(),
+      active_tools,
+      missing_active_tools,
+      untrusted_active_tools,
+      inactive_languages: profile.inactive_language_labels(),
+    })
   }
 
   /// # Errors
@@ -1013,23 +1250,30 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
 
     let protected = lk(&self.inner.protected_state_dirs).clone();
+    let profile = self.inner.workspace_profile(&ws);
     if paths.is_none()
       && let Some(raw) = single_path.filter(|_| !root)
       && !fs::symlink_metadata(prep_candidate_with_protected(&self.inner.allowed, &ws, raw, &protected)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
       let vp = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, &ws, raw, &protected)?;
       let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
-      let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
-      for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-      let skipped_untrusted = selection.skipped_bins();
-      let routes = selection.routes;
-      if routes.is_empty() {
-        trace_route("-", spec.lang, true);
-        return Ok((CheckReport {
-          skipped_files: 1, skipped_untrusted, server_status: collect_server_status(statuses),
-          ..mk_rep(&ws, 0, false, Vec::new())
-        }, false));
-      }
+      let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+        SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+        SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+          trace_route("-", spec.lang, true);
+          return Ok((CheckReport {
+            skipped_files: 1, skipped_untrusted, server_status: collect_server_status(statuses),
+            ..mk_rep(&ws, 0, false, Vec::new())
+          }, false));
+        }
+        SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+          trace_route("-", spec.lang, true);
+          return Ok((CheckReport {
+            skipped_inactive_files: 1, inactive_stacks, active_stacks, server_status: collect_server_status(statuses),
+            ..mk_rep(&ws, 0, false, Vec::new())
+          }, false));
+        }
+      };
       trace_route(if routes.len() > 1 { "multi" } else { routes[0].0.bin_name() }, spec.lang, true);
       let (ver, buf, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, &ws)?;
       let _pin = OverlayPinGuard { sess: self, uris: vec![vp.file_uri().to_owned()] };
@@ -1057,22 +1301,49 @@ impl WorkspaceSession {
     let (mut by_group, mut tset, mut lset) = (BTreeMap::<RouteKey, Vec<(Target, Vec<RouteKey>)>>::new(), BTreeSet::new(), BTreeSet::new());
     let (mut tool_cache, mut subroot_cache, trust) = (HashMap::new(), HashMap::new(), self.inner.trust_policy());
     let (mut skipped_tools, mut skipped_untrusted_files) = (BTreeSet::new(), 0usize);
+    let (mut skipped_inactive_files, mut inactive_stack_set) = (0usize, BTreeSet::new());
     for t in &targets {
-      let selection = self.active_routes_for_tools_cached(&ws, t.path.canonical(), t.spec.tools, &t.ext, &trust, &mut tool_cache, &mut subroot_cache)?;
+      let selection = self.active_routes_for_tools_cached(&ws, t.path.canonical(), t.spec.tools, &profile, &trust, &mut tool_cache, &mut subroot_cache);
       for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
       skipped_tools.extend(selection.skipped.iter().copied());
-      if selection.routes.is_empty() { skipped_untrusted_files += 1; continue; }
+      if selection.routes.is_empty() {
+        if !selection.skipped.is_empty() {
+          skipped_untrusted_files += 1;
+          continue;
+        }
+        if let Some(&tool) = selection.missing_required.first() {
+          return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: t.ext.clone() });
+        }
+        if !selection.missing_optional.is_empty() {
+          skipped_inactive_files += 1;
+          for &mt in &selection.missing_optional { inactive_stack_set.insert(mt.role().label()); }
+          continue;
+        }
+        if !selection.inactive_tools.is_empty() {
+          skipped_inactive_files += 1;
+          for &it in &selection.inactive_tools {
+            inactive_stack_set.insert(it.role().label());
+            record_server_status(&mut statuses, it, ServerState::StackInactive);
+          }
+          continue;
+        }
+        return Err(KvorError::ToolNotInstalled { tool: t.spec.tools[0].bin_name(), extension: t.ext.clone() });
+      }
       let routes = selection.routes;
       lset.insert(t.spec.lang);
       for (tool, sr) in &routes { tset.insert(*tool); by_group.entry((*tool, sr.clone())).or_default().push((t.clone(), routes.clone())); }
     }
     trace_route(match tset.len() { 0 => "-", 1 => tset.iter().next().map_or("-", |x| x.bin_name()), _ => "multi" }, match lset.len() { 0 => "-", 1 => lset.iter().next().copied().unwrap_or("-"), _ => "multi" }, true);
-    let checked_files = targets.len() - skipped_untrusted_files;
+    let checked_files = targets.len() - skipped_untrusted_files - skipped_inactive_files;
     let total_skipped_files = unsupported_skipped + skipped_untrusted_files;
     let skipped_untrusted = skipped_bin_names(&skipped_tools);
+    let inactive_stacks: Vec<&'static str> = inactive_stack_set.into_iter().collect();
+    let active_stacks = profile.active_stack_labels();
     if by_group.is_empty() {
       return Ok((CheckReport {
-        skipped_files: total_skipped_files, skipped_untrusted, server_status: collect_server_status(statuses),
+        skipped_files: total_skipped_files, skipped_untrusted,
+        skipped_inactive_files, inactive_stacks, active_stacks,
+        server_status: collect_server_status(statuses),
         ..mk_rep(&ws, checked_files, false, Vec::new())
       }, use_dir_default_sev));
     }
@@ -1117,7 +1388,9 @@ impl WorkspaceSession {
       if groups[idx].1.iter().all(|(t, _)| covered.contains(t.path.rel_slash())) { degraded = true; } else { return Err(e); }
     }
     Ok((CheckReport {
-      skipped_files: total_skipped_files, skipped_untrusted, server_status: collect_server_status(statuses),
+      skipped_files: total_skipped_files, skipped_untrusted,
+      skipped_inactive_files, inactive_stacks, active_stacks,
+      server_status: collect_server_status(statuses),
       ..mk_rep(&ws, checked_files, degraded, merge_and_dedup_diagnostics(all))
     }, use_dir_default_sev))
   }
@@ -1167,13 +1440,8 @@ impl WorkspaceSession {
     let Some((spec, ext)) = route_path(vp.canonical()) else {
       return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf()));
     };
-    let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
-    for &tool in &selection.skipped {
-      record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped);
-    }
-    let skipped_untrusted = selection.skipped_bins();
-    let routes = selection.routes;
-    let empty_outline = |supported: bool, sts: BTreeMap<ToolId, ServerState>, skip: Vec<&'static str>| FileOutlineReport {
+    let profile = self.inner.workspace_profile(&ws);
+    let empty_outline = |supported: bool, sts: BTreeMap<ToolId, ServerState>, skip: Vec<&'static str>, inactive: Vec<&'static str>, active: Vec<&'static str>| FileOutlineReport {
       workspace: ws.clone(),
       file: vp.rel_slash().to_owned(),
       symbols: Vec::new(),
@@ -1181,21 +1449,26 @@ impl WorkspaceSession {
       truncated: false,
       outline_supported: supported,
       skipped_untrusted: skip,
+      inactive_stacks: inactive,
+      active_stacks: active,
       server_status: collect_server_status(sts),
     };
-    if routes.is_empty() {
-      trace_route("-", spec.lang, true);
-      return Ok(empty_outline(false, statuses, skipped_untrusted));
-    }
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        trace_route("-", spec.lang, true);
+        return Ok(empty_outline(false, statuses, skipped_untrusted, Vec::new(), Vec::new()));
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        trace_route("-", spec.lang, true);
+        return Ok(empty_outline(false, statuses, Vec::new(), inactive_stacks, active_stacks));
+      }
+    };
     let (ver, buf, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, &ws)?;
     let _pin = OverlayPinGuard { sess: self, uris: vec![vp.file_uri().to_owned()] };
     trace_base(estimate_tokens_bytes(buf.as_str().as_bytes()));
 
-    let sem_sel = self.active_routes_for_tools(&ws, vp.canonical(), spec.semantic, &ext)?;
-    for &tool in &sem_sel.skipped {
-      record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped);
-    }
-    let cands = sem_sel.routes;
+    let cands = reorder_routes(&routes, spec.semantic);
     let (mut last_err, mut empty_fb, mut unsupported_fb) = (None, None, None);
     for (idx, (tool, subroot)) in cands.iter().enumerate() {
       let single = [(*tool, subroot.clone())];
@@ -1238,16 +1511,18 @@ impl WorkspaceSession {
         truncated,
         outline_supported: true,
         skipped_untrusted,
+        inactive_stacks: Vec::new(),
+        active_stacks: Vec::new(),
         server_status: collect_server_status(statuses),
       });
     }
     if let Some(tool) = empty_fb {
       trace_route(tool.bin_name(), spec.lang, true);
-      return Ok(empty_outline(true, statuses, skipped_untrusted));
+      return Ok(empty_outline(true, statuses, skipped_untrusted, Vec::new(), Vec::new()));
     }
     if let Some(tool) = unsupported_fb {
       trace_route(tool.bin_name(), spec.lang, true);
-      return Ok(empty_outline(false, statuses, skipped_untrusted));
+      return Ok(empty_outline(false, statuses, skipped_untrusted, Vec::new(), Vec::new()));
     }
     Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.semantic[0].bin_name(), extension: ext }))
   }
@@ -1270,25 +1545,34 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let vp = self.res_file(&ws, file)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
-    let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
-    for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-    let skipped_untrusted = selection.skipped_bins();
-    let routes = selection.routes;
-    if routes.is_empty() {
-      trace_route("-", spec.lang, true);
-      return Ok(InspectSymbolReport {
-        workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
-        prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
-        callers: Vec::new(), callers_supported: false, callers_truncated: false, skipped_untrusted,
-        server_status: collect_server_status(statuses),
-      });
-    }
+    let profile = self.inner.workspace_profile(&ws);
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        trace_route("-", spec.lang, true);
+        return Ok(InspectSymbolReport {
+          workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
+          prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
+          callers: Vec::new(), callers_supported: false, callers_truncated: false, skipped_untrusted,
+          inactive_stacks: Vec::new(), active_stacks: Vec::new(),
+          server_status: collect_server_status(statuses),
+        });
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        trace_route("-", spec.lang, true);
+        return Ok(InspectSymbolReport {
+          workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
+          prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
+          callers: Vec::new(), callers_supported: false, callers_truncated: false, skipped_untrusted: Vec::new(),
+          inactive_stacks, active_stacks,
+          server_status: collect_server_status(statuses),
+        });
+      }
+    };
     let (ver, buf, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, &ws)?;
     let _pin = OverlayPinGuard { sess: self, uris: vec![vp.file_uri().to_owned()] };
 
-    let sem_sel = self.active_routes_for_tools(&ws, vp.canonical(), spec.semantic, &ext)?;
-    for &tool in &sem_sel.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-    let cands = sem_sel.routes;
+    let cands = reorder_routes(&routes, spec.semantic);
     let (mut last_err, mut empty_fb) = (None, None);
     for (idx, (tool, subroot)) in cands.iter().enumerate() {
       let single = [(*tool, subroot.clone())];
@@ -1413,7 +1697,8 @@ impl WorkspaceSession {
       prod_references: prod, test_references: test, total_references: total,
       next_cursor: (end < total).then(|| end.to_string()),
       callers, callers_supported, callers_truncated,
-      skipped_untrusted: Vec::new(), server_status: Vec::new(),
+      skipped_untrusted: Vec::new(), inactive_stacks: Vec::new(), active_stacks: Vec::new(),
+      server_status: Vec::new(),
     }
   }
 
@@ -1444,24 +1729,35 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let (vp, exists) = self.res_allow_missing(&ws, file)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
-    let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
-    for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-    let skipped_untrusted = selection.skipped_bins();
-    let routes = selection.routes;
-    trace_route(match routes.as_slice() { [] => "-", [only] => only.0.bin_name(), _ => "multi" }, spec.lang, true);
+    let profile = self.inner.workspace_profile(&ws);
     if let Some(s) = fc {
       if s.len() as u64 > MAX_FILE_BYTES { return Err(KvorError::EditConflict("exceeds 10 MiB".into())); }
       if s.as_bytes().contains(&0) { return Err(KvorError::BinaryOrInvalidUtf8(vp.canonical().to_path_buf())); }
     } else if !exists {
       return Err(KvorError::EditConflict("new file; pass `full_content`".into()));
     }
-    if routes.is_empty() {
-      return Ok(ValidateEditReport {
-        workspace: ws, file: vp.rel_slash().to_owned(), clean: false, committed: false, degraded: false, introduced_error_count: 0,
-        resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted,
-        server_status: collect_server_status(statuses),
-      });
-    }
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        trace_route("-", spec.lang, true);
+        return Ok(ValidateEditReport {
+          workspace: ws, file: vp.rel_slash().to_owned(), clean: false, committed: false, degraded: false, introduced_error_count: 0,
+          resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted,
+          inactive_stacks: Vec::new(), active_stacks: Vec::new(),
+          server_status: collect_server_status(statuses),
+        });
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        trace_route("-", spec.lang, true);
+        return Ok(ValidateEditReport {
+          workspace: ws, file: vp.rel_slash().to_owned(), clean: false, committed: false, degraded: false, introduced_error_count: 0,
+          resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted: Vec::new(),
+          inactive_stacks, active_stacks,
+          server_status: collect_server_status(statuses),
+        });
+      }
+    };
+    trace_route(match routes.as_slice() { [only] => only.0.bin_name(), _ => "multi" }, spec.lang, true);
     let guard = self.inner.lock_uri(vp.file_uri())?;
     let mut lease = SpeculativeLease {
       sess: self, uri: vp.file_uri().to_owned(),
@@ -1638,6 +1934,7 @@ impl WorkspaceSession {
     Ok(ValidateEditReport {
       workspace: ws, file: vp.rel_slash().to_owned(), clean, committed, degraded, introduced_error_count,
       resolved_count, pre_existing_count, introduced_diagnostics: intro, validated_by, skipped_untrusted,
+      inactive_stacks: Vec::new(), active_stacks: Vec::new(),
       server_status: collect_server_status(statuses),
     })
   }
@@ -1700,9 +1997,31 @@ impl WorkspaceSession {
     if write_if_clean && self.is_read_only() {
       return Err(KvorError::ReadOnly);
     }
-    let PreparedMultiBatch { ws, items: prepared, mut statuses, skipped_tools } = self.prepare_multi_edit_items(changes, opts)?;
+    let PreparedMultiBatch { ws, items: prepared, mut statuses, skipped_tools, inactive_stacks, active_stacks } = self.prepare_multi_edit_items(changes, opts)?;
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
     let skipped_untrusted = skipped_bin_names(&skipped_tools);
+
+    let mut files: Vec<String> = prepared.iter().map(|it| it.vp.rel_slash().to_owned()).collect();
+    files.sort();
+    if !inactive_stacks.is_empty() {
+      trace_route("-", "multi", true);
+      return Ok(MultiValidateEditReport {
+        workspace: ws,
+        files,
+        clean: false,
+        committed: false,
+        degraded: false,
+        introduced_error_count: 0,
+        resolved_count: 0,
+        pre_existing_count: 0,
+        introduced_diagnostics: Vec::new(),
+        validated_by: Vec::new(),
+        skipped_untrusted,
+        inactive_stacks,
+        active_stacks,
+        server_status: collect_server_status(statuses),
+      });
+    }
 
     let mut route_groups: BTreeMap<RouteKey, Vec<usize>> = BTreeMap::new();
     for (idx, item) in prepared.iter().enumerate() {
@@ -1712,8 +2031,6 @@ impl WorkspaceSession {
     }
     let unique_routes: Vec<(RouteKey, Vec<usize>)> = route_groups.into_iter().collect();
 
-    let mut files: Vec<String> = prepared.iter().map(|it| it.vp.rel_slash().to_owned()).collect();
-    files.sort();
     let route_label = match unique_routes.as_slice() {
       [] => "-",
       [(only, _)] => only.0.bin_name(),
@@ -1737,6 +2054,8 @@ impl WorkspaceSession {
         introduced_diagnostics: Vec::new(),
         validated_by: Vec::new(),
         skipped_untrusted,
+        inactive_stacks: Vec::new(),
+        active_stacks: Vec::new(),
         server_status: collect_server_status(statuses),
       });
     }
@@ -1828,6 +2147,8 @@ impl WorkspaceSession {
       introduced_diagnostics: intro,
       validated_by,
       skipped_untrusted,
+      inactive_stacks: Vec::new(),
+      active_stacks: Vec::new(),
       server_status,
     })
   }
@@ -1859,7 +2180,9 @@ impl WorkspaceSession {
 
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let (mut tool_cache, mut subroot_cache, trust) = (HashMap::new(), HashMap::new(), self.inner.trust_policy());
+    let profile = self.inner.workspace_profile(&ws);
     let mut skipped_tools = BTreeSet::new();
+    let mut inactive_stack_set = BTreeSet::new();
     let mut seen_uris: HashSet<String> = HashSet::with_capacity(changes.len());
     let mut out = Vec::with_capacity(changes.len());
 
@@ -1889,15 +2212,27 @@ impl WorkspaceSession {
         &ws,
         vp.canonical(),
         spec.tools,
-        &ext,
+        &profile,
         &trust,
         &mut tool_cache,
         &mut subroot_cache,
-      )?;
+      );
       for &tool in &selection.skipped {
         record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped);
       }
-      skipped_tools.extend(selection.skipped);
+      skipped_tools.extend(selection.skipped.iter().copied());
+      if selection.routes.is_empty() && selection.skipped.is_empty() {
+        if let Some(&tool) = selection.missing_required.first() {
+          return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext });
+        }
+        if let Some(&tool) = selection.missing_optional.first() {
+          return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext });
+        }
+        for &it in &selection.inactive_tools {
+          record_server_status(&mut statuses, it, ServerState::StackInactive);
+          inactive_stack_set.insert(it.role().label());
+        }
+      }
       out.push(MultiPreparedItem {
         vp,
         lock_key,
@@ -1909,7 +2244,14 @@ impl WorkspaceSession {
       });
     }
     out.sort_by(|a, b| a.lock_key.cmp(&b.lock_key));
-    Ok(PreparedMultiBatch { ws, items: out, statuses, skipped_tools })
+    Ok(PreparedMultiBatch {
+      ws,
+      items: out,
+      statuses,
+      skipped_tools,
+      inactive_stacks: inactive_stack_set.into_iter().collect(),
+      active_stacks: profile.active_stack_labels(),
+    })
   }
 
   fn materialize_multi_items(
@@ -2566,6 +2908,9 @@ fn mk_rep(ws: &Path, n: usize, degraded: bool, diags: Vec<NormalizedDiagnostic>)
     diagnostics: diags,
     skipped_files: 0,
     skipped_untrusted: Vec::new(),
+    skipped_inactive_files: 0,
+    inactive_stacks: Vec::new(),
+    active_stacks: Vec::new(),
     server_status: Vec::new(),
   }
 }
@@ -4078,6 +4423,134 @@ mod tests {
     ));
     // Component-wise match: sibling prefix `state2/ok.json` is NOT blocked.
     assert!(sess.res_file(&sess.active_workspace(), Path::new("state2/ok.json")).is_ok());
+    sess.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn stack_inactive_single_multi_polyglot_and_set_workspace_refresh() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_json::{parse_json, rpc_response_ok};
+    use kvor_lsp::LspSpawnConfig;
+    use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+    use std::sync::mpsc;
+
+    struct ChR(mpsc::Receiver<Vec<u8>>, Cursor<Vec<u8>>);
+    impl Read for ChR {
+      fn read(&mut self, o: &mut [u8]) -> io::Result<usize> {
+        if self.1.position() >= self.1.get_ref().len() as u64 {
+          let Ok(v) = self.0.recv() else { return Ok(0) };
+          self.1 = Cursor::new(v);
+        }
+        self.1.read(o)
+      }
+    }
+    struct ChW(mpsc::SyncSender<Vec<u8>>);
+    impl Write for ChW {
+      fn write(&mut self, d: &[u8]) -> io::Result<usize> {
+        if d.is_empty() { return Ok(0); }
+        self.0.send(d.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+        Ok(d.len())
+      }
+      fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let spawns: Arc<Mutex<Vec<(ToolId, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawns_bg = Arc::clone(&spawns);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, root| {
+      lk(&spawns_bg).push((tool, subroot.to_path_buf()));
+      let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+      let (mut sr, mut sw) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)));
+      let sr_owned = subroot.to_path_buf();
+      thread::spawn(move || {
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        while let Ok(Some(m)) = kvor_json::framing::read_content_length_frame(&mut sr, &mut rb) {
+          let meth = m.get("method").and_then(kvor_json::JsonValue::as_str).unwrap_or("").to_owned();
+          let Some(id) = m.get("id").cloned() else { continue };
+          let res = match meth.as_str() {
+            "initialize" => parse_json(r#"{"capabilities":{"positionEncoding":"utf-8","diagnosticProvider":true}}"#).unwrap_or(kvor_json::JsonValue::Null),
+            "textDocument/diagnostic" => kvor_json::obj([("kind", "full".into()), ("items", kvor_json::JsonValue::Array(Vec::new()))]),
+            "shutdown" => {
+              let _ = kvor_json::framing::write_content_length_frame(&mut sw, &rpc_response_ok(id, kvor_json::JsonValue::Null), &mut wb);
+              break;
+            }
+            _ => kvor_json::JsonValue::Null,
+          };
+          let _ = kvor_json::framing::write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+        }
+      });
+      Ok(LspServerHandle::from_io(
+        LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root, sr_owned),
+        ChR(rx2, Cursor::new(Vec::new())),
+        ChW(tx1),
+      )?)
+    });
+
+    let tmp = Tmp::new("scope-vfs")?;
+    let ws_rust = tmp.0.join("ws_rust");
+    let ws_go = tmp.0.join("ws_go");
+    fs::create_dir_all(ws_rust.join("src"))?;
+    fs::create_dir_all(ws_rust.join("scripts"))?;
+    fs::create_dir_all(ws_rust.join("ml"))?;
+    fs::write(ws_rust.join("Cargo.toml"), "[package]\nname = \"r\"\nversion = \"0.1.0\"\n")?;
+    fs::write(ws_rust.join("src/lib.rs"), "pub fn f() {}\n")?;
+    fs::write(ws_rust.join("scripts/gen.py"), "x = 1\n")?;
+    fs::write(ws_rust.join("docs.svg"), "<svg/>\n")?;
+    fs::write(ws_rust.join("ml/pyproject.toml"), "[project]\nname = \"ml\"\n")?;
+    fs::write(ws_rust.join("ml/train.py"), "y = 2\n")?;
+
+    fs::create_dir_all(&ws_go)?;
+    fs::write(ws_go.join("go.mod"), "module example.com/g\n")?;
+    fs::write(ws_go.join("main.go"), "package main\nfunc main() {}\n")?;
+
+    let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws_rust, &ws_go])?, &ws_rust, spawner, 1 << 20)?
+      .with_trust_policy(TrustPolicy::for_cli_root(&ws_rust)?);
+
+    // 1. Stray unanchored Python script & SVG in polyglot Rust+ml/Python repo -> stack_inactive with 0 spawns, 0 writes.
+    let before_gen = fs::read_to_string(ws_rust.join("scripts/gen.py"))?;
+    let before_lib = fs::read_to_string(ws_rust.join("src/lib.rs"))?;
+
+    let (gd, _) = sess.get_diagnostics(Some(Path::new("scripts/gen.py")))?;
+    assert!(gd.is_stack_inactive() && gd.inactive_stacks == vec!["python"]);
+
+    let fo = sess.file_outline_with(Path::new("scripts/gen.py"), 10, CallOptions::default())?;
+    assert!(!fo.outline_supported && fo.inactive_stacks == vec!["python"]);
+
+    let isym = sess.inspect_symbol(Path::new("scripts/gen.py"), OneBasedLine::new(1).ok_or("l1")?, Some("x"), 0, None, false, 5, None)?;
+    assert!(isym.hover.is_none() && isym.inactive_stacks == vec!["python"]);
+
+    let fx = sess.apply_safe_fixes(Path::new("scripts/gen.py"), true)?;
+    assert!(!fx.changed && fx.inactive_stacks == vec!["python"]);
+
+    let ve = sess.validate_edit(Path::new("scripts/gen.py"), None, Some("x = 2\n"), true, false)?;
+    assert!(ve.is_stack_inactive() && !ve.committed && !ve.clean && ve.inactive_stacks == vec!["python"]);
+
+    // Mixed changes[] containing [src/lib.rs, scripts/gen.py] aborts BEFORE spawns or disk writes.
+    let mve = sess.validate_edits_with(&[
+      FileEditRequest { file: PathBuf::from("src/lib.rs"), edits: None, full_content: Some("pub fn f() { let _ = 1; }\n".into()) },
+      FileEditRequest { file: PathBuf::from("scripts/gen.py"), edits: None, full_content: Some("x = 9\n".into()) },
+    ], true, false, CallOptions::default())?;
+    assert!(mve.is_stack_inactive() && !mve.committed && !mve.clean && mve.inactive_stacks == vec!["python"]);
+    assert_eq!(fs::read_to_string(ws_rust.join("scripts/gen.py"))?, before_gen);
+    assert_eq!(fs::read_to_string(ws_rust.join("src/lib.rs"))?, before_lib);
+    assert!(lk(&spawns).is_empty(), "inactive checks must never spawn: {:?}", *lk(&spawns));
+
+    // 2. Anchored ml/train.py routes to Ruff + Ty anchored at ml/.
+    let (ml_diag, _) = sess.get_diagnostics(Some(Path::new("ml/train.py")))?;
+    assert_eq!(ml_diag.checked_files, 1);
+    let ml_canon = AllowedRoots::new([&ws_rust])?.validate_workspace_dir(&ws_rust.join("ml"))?;
+    let log = lk(&spawns).clone();
+    assert!(log.contains(&(ToolId::Ruff, ml_canon.clone())) && log.contains(&(ToolId::Ty, ml_canon)));
+
+    // 3. set_workspace refreshes cached WorkspaceProfile and WorkspaceSummary fields.
+    let sum_go = sess.set_workspace(&ws_go)?;
+    assert_eq!(sum_go.tool_scope, "auto");
+    assert_eq!(sum_go.detected_stacks, vec!["go"]);
+    assert_eq!(sum_go.active_tools, vec!["gopls"]);
+    assert_eq!(sum_go.detected_languages, vec!["go"]);
+    assert!(sum_go.inactive_languages.contains(&"rust"));
+    assert_eq!(sess.active_workspace_profile().detected_stack_labels(), vec!["go"]);
+
     sess.shutdown();
     Ok(())
   }

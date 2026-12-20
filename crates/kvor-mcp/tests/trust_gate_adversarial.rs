@@ -288,6 +288,7 @@ fn untrusted_mixed_workspace_never_reaches_spawner_for_gated_tools_and_returns_o
     fs::write(ws.join("go/go.mod"), "module example.com/qa\n\ngo 1.23\n")?;
     fs::write(ws.join("go/main.go"), "package main\nfunc BAD() {}\n")?;
     fs::create_dir_all(ws.join("py"))?;
+    fs::write(ws.join("py/requirements.txt"), "pytest\n")?;
     fs::write(ws.join("py/a.py"), "import os\nBAD = 1\n")?;
     fs::write(ws.join("cfg.json"), "{\"ok\": true}\n")?;
     fs::create_dir_all(tmp.0.join("home"))?;

@@ -5,6 +5,7 @@ pub mod check;
 pub mod diagnostics;
 pub mod fixes;
 pub mod path;
+pub mod profile;
 pub mod routing;
 pub mod scanner;
 pub mod state;
@@ -15,7 +16,7 @@ pub mod vfs;
 
 pub use check::{
     CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, ServerState, ServerStatus,
-    route_extension, run_check, run_check_with_limit, run_check_with_trust,
+    route_extension, run_check, run_check_with_filter, run_check_with_limit, run_check_with_trust,
 };
 pub use diagnostics::{
     DiagFingerprint, DiagnosticKey, classify_diagnostic_delta, classify_diagnostic_delta_multi,
@@ -28,7 +29,16 @@ pub use path::{
     file_uri_to_path_with_roots, has_reserved_device_name, is_safe_cli_rel_probe,
     path_to_file_uri, strip_windows_verbatim_prefix,
 };
-pub use routing::{ROUTABLE_LANG_COUNT, RouteSpec, resolve_subroot, root_markers, route_path};
+pub use profile::{
+    CompanionKind, LangSpec, MAX_CSV_BYTES, MAX_CSV_ITEMS, MAX_MARKER_SCAN_DEPTH,
+    MAX_MARKER_SCAN_DIRS, MAX_MARKER_SCAN_ENTRIES, StackId, ToolActivation, ToolFilter, ToolRole,
+    ToolScope, WorkspaceProfile, parse_lang_csv, parse_tools_csv, scan_workspace_profile,
+    stack_inactive_hint,
+};
+pub use routing::{
+    ROUTABLE_LANG_COUNT, RouteSpec, SubrootResolution, resolve_subroot, resolve_subroot_cached,
+    resolve_subroot_detailed, resolve_subroot_detailed_cached, root_markers, route_path,
+};
 pub use scanner::{
     DEFAULT_SCAN_INTERVAL, IgnoreStack, MAX_IGNORE_FILE_BYTES, MAX_PATTERN_BYTES,
     MAX_PATTERN_STARS, MAX_RULES_PER_FILE, MAX_SCAN_STATS, MAX_TOTAL_RULES, MAX_TRACKED_STAMPS,
@@ -44,7 +54,7 @@ pub use telemetry::{
 };
 pub use toolchain::{
     DoctorToolReport, ResolvedTool, ToolHealth, ToolId, ToolSource, resolve_tool,
-    resolve_tool_in_dirs, run_doctor,
+    resolve_tool_in_dirs, resolve_tools_batch, run_doctor, run_doctor_for_profile,
 };
 pub use trust::{
     MAX_CLI_TRUST_ROOTS, MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES,

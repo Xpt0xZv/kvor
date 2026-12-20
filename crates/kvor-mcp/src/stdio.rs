@@ -1,6 +1,6 @@
 use crate::schema::tools_list_result_with_read_only;
 use crate::tools::dispatch_tool_call_with_read_only;
-use kvor_core::{Trace, WorkspaceSession, with_call_trace};
+use kvor_core::{Trace, WorkspaceSession, resolve_tools_batch, with_call_trace};
 use kvor_json::framing::MAX_HEADER_BYTES;
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_response_err, rpc_response_ok, write_json};
 use std::fmt;
@@ -9,23 +9,91 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MCP_INSTRUCTIONS_BYTES: usize = 900;
 
 const MCP_INSTRUCTIONS_BASE: &str = "\
-kvor provides compiler/LSP intelligence over stdio (JSON/JSONC, XML/SVG, Python, Rust, Go):\n\
-- Use file_outline for symbols and inspect_symbol (+include_callers) for types, defs, refs, and callers.\n\
-- Use validate_edit (single file or `changes` up to 8 files) before disk writes to verify edits atomically.\n\
-- Use get_diagnostics with `paths` (1..=64) for diff/changed-file checks; omit for directory/workspace checks.\n\
-- Pass `workspace` or absolute paths under --allowed-root for stateless, race-free multi-agent calls.\n\
-- Check `server_status`: if `indexing`, retry with `wait_ready_ms` (<=5000); if `untrusted_skipped`, check `hint`.";
-const MCP_INSTRUCTIONS_RO_SUFFIX: &str = "\nRead-only mode active: mutating operations (`apply_safe_fixes`, `validate_edit` with `write_if_clean: true`) are disabled.";
+kvor provides LSP intelligence over stdio:\n\
+- file_outline: symbols; inspect_symbol (+include_callers): defs, refs, callers.\n\
+- validate_edit (file or `changes`<=8) verifies edits atomically.\n\
+- get_diagnostics: `paths` (1..=64) or omit for dir.\n\
+- Pass `workspace` or abs paths (--allowed-root) for stateless calls.\n\
+- `server_status`: `indexing`->wait_ready_ms<=5000; `untrusted_skipped`/`stack_inactive`->`hint`.";
+const MCP_INSTRUCTIONS_RO_SUFFIX: &str = "\nRead-only mode: apply_safe_fixes and validate_edit(write_if_clean:true) disabled.";
 
 #[must_use]
 pub fn mcp_instructions(read_only: bool) -> String {
-  if read_only {
+  let raw = if read_only {
     format!("{MCP_INSTRUCTIONS_BASE}{MCP_INSTRUCTIONS_RO_SUFFIX}")
   } else {
     MCP_INSTRUCTIONS_BASE.to_owned()
+  };
+  truncate_utf8_bytes(raw, MAX_MCP_INSTRUCTIONS_BYTES)
+}
+
+#[must_use]
+pub fn mcp_instructions_for_session(session: &WorkspaceSession, read_only: bool) -> String {
+  let profile = session.active_workspace_profile();
+  let trust = session.trust_policy();
+  let ws = session.active_workspace();
+
+  let workspace_line = if profile.markerless_fallback {
+    "Active stacks: auto(markerless).".to_owned()
+  } else {
+    let plan_tools: Vec<_> = profile
+      .active_tools
+      .iter()
+      .filter(|(_, act)| act.is_plan_active())
+      .map(|(&tool, _)| tool)
+      .collect();
+    let to_resolve: Vec<_> = plan_tools
+      .iter()
+      .copied()
+      .filter(|&tool| trust.allows(tool, &ws))
+      .collect();
+    let resolved = resolve_tools_batch(&to_resolve);
+    let mut tool_statuses = Vec::with_capacity(plan_tools.len());
+    for tool in plan_tools {
+      let status = if !trust.allows(tool, &ws) {
+        "untrusted"
+      } else if resolved.iter().any(|(t, r)| *t == tool && r.is_some()) {
+        "ready"
+      } else {
+        "missing"
+      };
+      tool_statuses.push(format!("{}({status})", tool.bin_name()));
+    }
+    if tool_statuses.is_empty() {
+      "Active stacks: none (strict).".to_owned()
+    } else {
+      let stacks = if profile.active_stacks.is_empty() {
+        "none".to_owned()
+      } else {
+        profile.active_stack_labels().join(", ")
+      };
+      format!(
+        "Active stacks: {stacks}. Tools: {}. Only use kvor for active stacks; use normal file tools for others.",
+        tool_statuses.join(", ")
+      )
+    }
+  };
+
+  let mut out = format!("{MCP_INSTRUCTIONS_BASE}\n{workspace_line}");
+  if read_only {
+    out.push_str(MCP_INSTRUCTIONS_RO_SUFFIX);
   }
+  truncate_utf8_bytes(out, MAX_MCP_INSTRUCTIONS_BYTES)
+}
+
+fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+  if s.len() <= max_bytes {
+    return s;
+  }
+  let mut end = max_bytes;
+  while end > 0 && !s.is_char_boundary(end) {
+    end -= 1;
+  }
+  s.truncate(end);
+  s
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -95,7 +163,7 @@ impl McpDispatcher {
         Some((rpc_response_ok(id, obj([
           ("protocolVersion", pv.into()), ("capabilities", obj([("tools", obj([("listChanged", false.into())]))])),
           ("serverInfo", obj([("name", "kvor".into()), ("version", env!("CARGO_PKG_VERSION").into())])),
-          ("instructions", mcp_instructions(ro).into()),
+          ("instructions", mcp_instructions_for_session(&self.session, ro).into()),
         ])), None))
       }
       "ping" => Some((rpc_response_ok(id, obj(Vec::<(&str, JsonValue)>::new())), None)),
@@ -293,6 +361,92 @@ mod tests {
     let totals = store.query(None)?.totals;
     assert_eq!(totals.0[6], req_line.trim_ascii().len() as u64);
     assert_eq!(totals.0[7], out_trimmed.len() as u64);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+  }
+
+  #[test]
+  fn dynamic_initialize_instructions_bounded_and_reflect_stacks() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = std::env::temp_dir().join(format!("km-instr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let ws_markerless = temp_dir.join("markerless");
+    let ws_rust = temp_dir.join("rust_repo");
+    let ws_all = temp_dir.join("all_stacks");
+    std::fs::create_dir_all(&ws_markerless)?;
+    std::fs::create_dir_all(&ws_rust)?;
+    std::fs::create_dir_all(&ws_all)?;
+
+    std::fs::write(ws_rust.join("Cargo.toml"), "[package]\nname = \"x\"\n")?;
+
+    for f in [
+      "Cargo.toml",
+      "go.mod",
+      "pyproject.toml",
+      "package.json",
+      "svelte.config.js",
+      "astro.config.mjs",
+      "pom.xml",
+      ".taplo.toml",
+      ".tvek.toml",
+    ] {
+      std::fs::write(ws_all.join(f), b"")?;
+    }
+
+    let allowed = kvor_core::AllowedRoots::new([&ws_markerless, &ws_rust, &ws_all])?;
+
+    // Markerless -> auto(markerless)
+    let s_ml = Arc::new(WorkspaceSession::new(allowed.clone(), &ws_markerless)?);
+    for ro in [false, true] {
+      let ins = mcp_instructions_for_session(&s_ml, ro);
+      assert!(ins.len() <= MAX_MCP_INSTRUCTIONS_BYTES);
+      assert!(ins.contains("auto(markerless)"));
+    }
+    s_ml.shutdown();
+
+    // Strict empty -> none (strict)
+    let s_strict = Arc::new(
+      WorkspaceSession::new(allowed.clone(), &ws_markerless)?
+        .with_tool_filter(kvor_core::ToolFilter::strict()),
+    );
+    let ins_strict = mcp_instructions_for_session(&s_strict, false);
+    assert!(ins_strict.len() <= MAX_MCP_INSTRUCTIONS_BYTES && ins_strict.contains("none (strict)"));
+    s_strict.shutdown();
+
+    // Single Rust stack (untrusted) -> rust-analyzer(untrusted) & taplo, zero raw paths
+    let s_rust = Arc::new(
+      WorkspaceSession::new(allowed.clone(), &ws_rust)?
+        .with_trust_policy(kvor_core::TrustPolicy::untrusted()),
+    );
+    let ins_rust = mcp_instructions_for_session(&s_rust, true);
+    assert!(ins_rust.len() <= MAX_MCP_INSTRUCTIONS_BYTES);
+    assert!(ins_rust.contains("Active stacks: rust."));
+    assert!(ins_rust.contains("rust-analyzer(untrusted)"));
+    assert!(ins_rust.contains("taplo("));
+    assert!(!ins_rust.contains("rust_repo"));
+    s_rust.shutdown();
+
+    // All 6 stacks + companions + --read-only MUST still fit <= 900 bytes with all required keywords
+    let s_all = Arc::new(
+      WorkspaceSession::new(allowed, &ws_all)?
+        .with_trust_policy(kvor_core::TrustPolicy::untrusted()),
+    );
+    let ins_all = mcp_instructions_for_session(&s_all, true);
+    assert!(ins_all.len() <= MAX_MCP_INSTRUCTIONS_BYTES, "len={}: {ins_all}", ins_all.len());
+    for kw in [
+      "file_outline",
+      "include_callers",
+      "changes",
+      "get_diagnostics",
+      "validate_edit",
+      "server_status",
+      "indexing",
+      "wait_ready_ms",
+      "untrusted_skipped",
+      "stack_inactive",
+    ] {
+      assert!(ins_all.contains(kw), "missing keyword {kw}");
+    }
+    s_all.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
   }

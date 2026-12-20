@@ -2,8 +2,8 @@
 
 use kvor_core::{
   AllowedRoots, CallOptions, CustomSpawner, DEFAULT_MAX_LSP_PROCS, FileEditRequest, KvorError,
-  ROUTABLE_LANG_COUNT, ResolvedTool, ServerState, ServerStatus, StatsStore, ToolId, ToolSource,
-  TrustPolicy, WorkspaceSession, resolve_subroot, route_path, run_check_with_trust,
+  ROUTABLE_LANG_COUNT, ResolvedTool, ServerState, ServerStatus, StatsStore, ToolFilter, ToolId, ToolSource,
+  TrustPolicy, WorkspaceSession, resolve_subroot, route_path, run_check_with_filter,
   with_call_trace,
 };
 use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
@@ -255,6 +255,7 @@ fn routing_subroot_confinement_tool_metadata_and_telemetry_buckets() -> TestResu
 
   let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, mock, 1 << 20)?
     .with_stats_store(store.clone())
+    .with_tool_filter(ToolFilter::all())
     .with_trust_policy(TrustPolicy::for_cli_root(&ws)?);
   let summary = sess.set_workspace(&ws)?;
   assert_eq!(summary.detected_languages.len(), ROUTABLE_LANG_COUNT, "{:?}", summary.detected_languages);
@@ -545,8 +546,8 @@ fn check_rs_real_binaries_partial_trust_cmd_shims_and_astro_tsdk() -> TestResult
   let ws = PathBuf::from(std::env::var_os("KVOR_QA_WS").ok_or("missing ws")?);
   let log_dir = PathBuf::from(std::env::var_os("KVOR_QA_BIN_LOG_DIR").ok_or("missing log_dir")?);
 
-  // Phase A: Untrusted run_check_with_trust
-  let ut_rep = run_check_with_trust(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::untrusted())?;
+  // Phase A: Untrusted run_check_with_filter (ToolScope::All)
+  let ut_rep = run_check_with_filter(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::untrusted(), &ToolFilter::all())?;
   assert_eq!((ut_rep.checked_files, ut_rep.skipped_files), (12, 3), "rep={ut_rep:?}");
   assert_eq!(ut_rep.skipped_untrusted, vec!["typescript-language-server", "svelteserver", "astro-ls"]);
   assert_eq!(
@@ -573,11 +574,11 @@ fn check_rs_real_binaries_partial_trust_cmd_shims_and_astro_tsdk() -> TestResult
   assert!(ut_logs.contains("OPEN|bin=biome|lang=css|"));
   assert!(ut_logs.contains("OPEN|bin=taplo|lang=toml|"));
 
-  // Phase B: Trusted run_check_with_trust (clears logs first)
+  // Phase B: Trusted run_check_with_filter (ToolScope::All, clears logs first)
   for entry in fs::read_dir(&log_dir)? {
     let _ = fs::remove_file(entry?.path());
   }
-  let tr_rep = run_check_with_trust(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::for_cli_root(&ws)?)?;
+  let tr_rep = run_check_with_filter(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::for_cli_root(&ws)?, &ToolFilter::all())?;
   assert_eq!((tr_rep.checked_files, tr_rep.skipped_files), (15, 0));
   assert_eq!(tr_rep.skipped_untrusted, [] as [&str; 0]);
 
@@ -741,6 +742,7 @@ fn vfs_partial_trust_all_5_ops_mixed_subroots_weighted_eviction_and_fallbacks() 
   kvor_core::write_store(&kvor_dir, &[trusted_sub_c.to_str().ok_or("utf8")?.to_owned()])?;
 
   let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&spawner), 1 << 20)?
+    .with_tool_filter(ToolFilter::all())
     .with_trust_store_dir(kvor_dir);
 
   // Untrusted subroot b.ts across all 5 ops -> Biome runs, TSLS is untrusted_skipped
@@ -816,6 +818,7 @@ fn vfs_partial_trust_all_5_ops_mixed_subroots_weighted_eviction_and_fallbacks() 
   node_indexing.store(true, Ordering::Relaxed);
   let idx_sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&spawner), 1 << 20)?
     .with_max_lsp_procs(2)
+    .with_tool_filter(ToolFilter::all())
     .with_trust_policy(TrustPolicy::for_cli_root(&ws)?);
   let (rep_idx, _) = idx_sess.get_diagnostics_with(
     Some(&[PathBuf::from("apps/trusted/a.ts"), PathBuf::from("apps/untrusted/App.svelte"), PathBuf::from("apps/untrusted/Page.astro"), PathBuf::from("apps/untrusted/k.toml")]),

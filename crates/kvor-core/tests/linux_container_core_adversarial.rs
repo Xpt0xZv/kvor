@@ -338,6 +338,7 @@ fn resolve_tool_ignores_staging_dirs_and_doctor_json_reports_exec_failed() -> Te
     version: None,
     lsp_args: ToolId::Ruff.default_lsp_args(),
     languages: ToolId::Ruff.languages_label(),
+    workspace_active: None,
   };
   let j = rep.to_json();
   assert_eq!(j.get("status").and_then(JsonValue::as_str), Some("exec_failed"));

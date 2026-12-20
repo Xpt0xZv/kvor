@@ -3,7 +3,10 @@ use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
   is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
-use crate::routing::{ROUTABLE_LANG_COUNT, RouteSpec, resolve_subroot_cached, route_path};
+use crate::profile::{ToolActivation, ToolFilter, scan_workspace_profile};
+use crate::routing::{
+  ROUTABLE_LANG_COUNT, RouteSpec, SubrootResolution, resolve_subroot_detailed_cached, route_path,
+};
 use crate::scanner::{IgnoreStack, MAX_WALK_DEPTH, is_pruned_dir_name};
 use crate::telemetry::trace_hit;
 use crate::toolchain::{ResolvedTool, ToolId, resolve_tool};
@@ -99,6 +102,7 @@ impl NormalizedDiagnostic {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ServerState {
+  StackInactive,
   Ready,
   Indexing,
   UntrustedSkipped,
@@ -108,6 +112,7 @@ impl ServerState {
   #[must_use]
   pub const fn as_str(self) -> &'static str {
     match self {
+      Self::StackInactive => "stack_inactive",
       Self::Ready => "ready",
       Self::Indexing => "indexing",
       Self::UntrustedSkipped => "untrusted_skipped",
@@ -145,6 +150,12 @@ pub struct CheckReport {
   pub skipped_files: usize,
   /// Binary names of trust-gated servers skipped for this report, in canonical `ToolId` order.
   pub skipped_untrusted: Vec<&'static str>,
+  /// Files skipped because their stack/companion is inactive in this workspace (strictly separate from `skipped_files`).
+  pub skipped_inactive_files: usize,
+  /// Stack/companion labels for files skipped as inactive.
+  pub inactive_stacks: Vec<&'static str>,
+  /// Active code-stack labels for this workspace.
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 impl CheckReport {
@@ -156,6 +167,7 @@ impl CheckReport {
     ];
     if self.degraded { fields.push(("degraded".into(), true.into())); }
     fields.extend(self.untrusted_json_fields());
+    fields.extend(self.inactive_json_fields());
     fields.push(("diagnostics".into(), JsonValue::Array(self.diagnostics.iter().map(NormalizedDiagnostic::to_json).collect())));
     JsonValue::Object(fields)
   }
@@ -168,6 +180,25 @@ impl CheckReport {
       ("skipped_files".into(), self.skipped_files.into()),
       ("skipped_untrusted".into(), JsonValue::Array(self.skipped_untrusted.iter().map(|&b| JsonValue::from(b)).collect())),
     ]
+  }
+
+  /// `skipped_inactive_files` / `inactive_stacks` fields, omitted when `skipped_inactive_files == 0`.
+  #[must_use]
+  pub fn inactive_json_fields(&self) -> Vec<(String, JsonValue)> {
+    if self.skipped_inactive_files == 0 { return Vec::new(); }
+    let mut out = vec![
+      ("skipped_inactive_files".into(), self.skipped_inactive_files.into()),
+      ("inactive_stacks".into(), JsonValue::Array(self.inactive_stacks.iter().map(|&s| JsonValue::from(s)).collect())),
+    ];
+    if self.is_stack_inactive() {
+      out.push(("active_stacks".into(), JsonValue::Array(self.active_stacks.iter().map(|&s| JsonValue::from(s)).collect())));
+    }
+    out
+  }
+
+  #[must_use]
+  pub fn is_stack_inactive(&self) -> bool {
+    self.checked_files == 0 && self.skipped_files == 0 && self.skipped_inactive_files > 0
   }
 }
 
@@ -200,46 +231,121 @@ pub fn run_check_with_limit(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_proc
 ///
 /// # Errors
 /// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
-#[allow(clippy::too_many_lines)]
 pub fn run_check_with_trust(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_procs: usize, trust: &TrustPolicy) -> Result<CheckReport, KvorError> {
+  run_check_with_filter(ws_dir, raw_targets, max_lsp_procs, trust, &ToolFilter::default())
+}
+
+/// Runs a one-shot check with an explicit [`ToolFilter`] (`--tool-scope`, `--lang`, `--tools`, `--exclude-tools`).
+///
+/// # Errors
+/// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
+#[allow(clippy::too_many_lines)]
+pub fn run_check_with_filter(
+  ws_dir: &Path,
+  raw_targets: &[PathBuf],
+  max_lsp_procs: usize,
+  trust: &TrustPolicy,
+  filter: &ToolFilter,
+) -> Result<CheckReport, KvorError> {
   let allowed = AllowedRoots::new([ws_dir])?;
   let ws = allowed.validate_workspace_dir(ws_dir)?;
+  for raw in raw_targets {
+    validate_raw_path_with_roots(raw, Some(&allowed))?;
+    if !raw.is_absolute() {
+      check_rel_escape(raw)?;
+    }
+  }
   let protected = crate::state::protected_state_dirs(None, None);
-  let targets = collect_targets_with_protected(&allowed, &ws, raw_targets, &protected)?;
+  let (targets, _, has_dir) = collect_targets_impl(&allowed, &ws, raw_targets, false, &protected)?;
+  let is_single_file = raw_targets.len() == 1 && !has_dir && targets.len() == 1;
   let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
-  let empty_report = |skipped_files: usize, skipped: &BTreeSet<ToolId>, status: Vec<ServerStatus>| CheckReport {
+  if targets.is_empty() {
+    return Ok(CheckReport {
+      workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0,
+      info_count: 0, hint_count: 0, degraded: false,
+      diagnostics: Vec::new(), skipped_files: 0, skipped_untrusted: Vec::new(),
+      skipped_inactive_files: 0, inactive_stacks: Vec::new(), active_stacks: Vec::new(),
+      server_status: Vec::new(),
+    });
+  }
+  let profile = scan_workspace_profile(&ws, filter, &protected);
+  let active_stacks = profile.active_stack_labels();
+  let empty_report = |skipped_files: usize, skipped: &BTreeSet<ToolId>, skipped_inactive: usize, inactive: Vec<&'static str>, status: Vec<ServerStatus>| CheckReport {
     workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0,
     info_count: 0, hint_count: 0, degraded: false,
     diagnostics: Vec::new(), skipped_files, skipped_untrusted: skipped_bin_names(skipped),
+    skipped_inactive_files: skipped_inactive, inactive_stacks: inactive, active_stacks: active_stacks.clone(),
     server_status: status,
   };
-  if targets.is_empty() { return Ok(empty_report(0, &BTreeSet::new(), Vec::new())); }
 
   let mut resolved_cache: HashMap<ToolId, Option<ResolvedTool>> = HashMap::new();
-  let mut subroot_cache: HashMap<(PathBuf, ToolId), PathBuf> = HashMap::new();
+  let mut subroot_cache: HashMap<(PathBuf, ToolId), SubrootResolution> = HashMap::new();
   let mut by_group: BTreeMap<(ToolId, PathBuf), Vec<Target>> = BTreeMap::new();
   let (mut skipped_tools, mut skipped_files) = (BTreeSet::new(), 0usize);
+  let (mut skipped_inactive_files, mut inactive_stack_set) = (0usize, BTreeSet::new());
   for t in &targets {
-    let (mut resolved_any, mut skipped_any) = (false, false);
+    let mut resolved_any = false;
+    let mut skipped_any = false;
+    let mut missing_required: Vec<ToolId> = Vec::new();
+    let mut missing_optional: Vec<ToolId> = Vec::new();
+    let mut inactive_tools: Vec<ToolId> = Vec::new();
     for &tool in t.spec.tools {
-      let subroot = resolve_subroot_cached(&allowed, &ws, t.path.canonical(), tool, &mut subroot_cache);
+      let Some(&activation) = profile.active_tools.get(&tool) else {
+        inactive_tools.push(tool);
+        continue;
+      };
+      let subroot_res = resolve_subroot_detailed_cached(&allowed, &ws, t.path.canonical(), tool, &mut subroot_cache);
+      if profile.require_subroot_anchor.contains(&tool) && !subroot_res.is_anchored() {
+        inactive_tools.push(tool);
+        continue;
+      }
+      let subroot = subroot_res.into_path();
       if !trust.allows(tool, &subroot) {
         skipped_tools.insert(tool);
         record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped);
         skipped_any = true;
         continue;
       }
-      if resolved_cache.entry(tool).or_insert_with(|| resolve_tool(tool)).is_some() {
+      let available = resolved_cache.entry(tool).or_insert_with(|| resolve_tool(tool)).is_some();
+      if available {
         resolved_any = true;
         by_group.entry((tool, subroot)).or_default().push(t.clone());
+      } else {
+        match activation {
+          ToolActivation::OpportunisticIfInstalled => inactive_tools.push(tool),
+          ToolActivation::CompanionActive => missing_optional.push(tool),
+          ToolActivation::Required => missing_required.push(tool),
+        }
       }
     }
     if !resolved_any {
       if skipped_any { skipped_files += 1; continue; }
+      if let Some(&tool) = missing_required.first() {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: t.ext.clone() });
+      }
+      if let Some(&tool) = missing_optional.first() {
+        if is_single_file {
+          return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: t.ext.clone() });
+        }
+        skipped_inactive_files += 1;
+        for &mt in &missing_optional { inactive_stack_set.insert(mt.role().label()); }
+        continue;
+      }
+      if !inactive_tools.is_empty() {
+        skipped_inactive_files += 1;
+        for &it in &inactive_tools {
+          inactive_stack_set.insert(it.role().label());
+          record_server_status(&mut statuses, it, ServerState::StackInactive);
+        }
+        continue;
+      }
       return Err(KvorError::ToolNotInstalled { tool: t.spec.tools[0].bin_name(), extension: t.ext.clone() });
     }
   }
-  if by_group.is_empty() { return Ok(empty_report(skipped_files, &skipped_tools, collect_server_status(statuses))); }
+  let inactive_stacks: Vec<&'static str> = inactive_stack_set.into_iter().collect();
+  if by_group.is_empty() {
+    return Ok(empty_report(skipped_files, &skipped_tools, skipped_inactive_files, inactive_stacks, collect_server_status(statuses)));
+  }
 
   let mut work_items = Vec::with_capacity(by_group.len());
   for ((tool, subroot), grp) in by_group {
@@ -296,9 +402,13 @@ pub fn run_check_with_trust(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_proc
   let info_count = diags.iter().filter(|d| d.severity == DiagSeverity::Information).count();
   let hint_count = diags.iter().filter(|d| d.severity == DiagSeverity::Hint).count();
   Ok(CheckReport {
-    workspace: ws.display().to_string(), checked_files: targets.len() - skipped_files, error_count, warning_count,
+    workspace: ws.display().to_string(), checked_files: targets.len() - skipped_files - skipped_inactive_files, error_count, warning_count,
     info_count, hint_count, degraded, diagnostics: diags, skipped_files,
-    skipped_untrusted: skipped_bin_names(&skipped_tools), server_status: collect_server_status(statuses),
+    skipped_untrusted: skipped_bin_names(&skipped_tools),
+    skipped_inactive_files,
+    inactive_stacks,
+    active_stacks,
+    server_status: collect_server_status(statuses),
   })
 }
 
@@ -531,6 +641,69 @@ mod tests {
         ServerStatus { tool: "astro-ls", state: ServerState::UntrustedSkipped },
       ]
     );
+    let _ = fs::remove_dir_all(&ws);
+    Ok(())
+  }
+
+  #[test]
+  fn repo_scoped_check_skips_stray_files_cleanly_and_keeps_untrusted_separate() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let ws = std::env::temp_dir().join(format!("kv-chk-scope-{}-{}", std::process::id(), nonce));
+    fs::create_dir_all(ws.join("src"))?;
+    fs::create_dir_all(ws.join("docs"))?;
+    fs::create_dir_all(ws.join("scripts"))?;
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n")?;
+    fs::write(ws.join("src/lib.rs"), "pub fn f() {}\n")?;
+    fs::write(ws.join("docs/logo.svg"), "<svg/>\n")?;
+    fs::write(ws.join("scripts/gen.py"), "x = 1\n")?;
+    fs::write(ws.join("docs/snippet.js"), "export const a = 1;\n")?;
+
+    // Directory check in untrusted Rust repo skips src/lib.rs (trust) and 3 stray files (inactive),
+    // and never fails with ToolNotInstalled even if taplo/svol/ruff/biome are absent.
+    let rep = run_check_with_filter(&ws, &[], DEFAULT_MAX_LSP_PROCS, &TrustPolicy::untrusted(), &ToolFilter::default())?;
+    let has_taplo = resolve_tool(ToolId::Taplo).is_some();
+    assert_eq!(rep.checked_files, usize::from(has_taplo));
+    assert_eq!(rep.skipped_files, 1);
+    assert_eq!(rep.skipped_untrusted, vec!["rust-analyzer"]);
+    assert_eq!(rep.skipped_inactive_files, if has_taplo { 3 } else { 4 });
+    for expected in ["js_ts", "python", "xml"] {
+      assert!(rep.inactive_stacks.contains(&expected), "missing {expected} in {:?}", rep.inactive_stacks);
+    }
+    if !has_taplo {
+      assert!(rep.inactive_stacks.contains(&"toml"));
+    }
+
+    // Single-file check on stray script returns clean stack_inactive without touching skipped_files.
+    let single = run_check_with_filter(
+      &ws,
+      &[PathBuf::from("scripts/gen.py")],
+      DEFAULT_MAX_LSP_PROCS,
+      &TrustPolicy::untrusted(),
+      &ToolFilter::default(),
+    )?;
+    assert!(single.is_stack_inactive());
+    assert_eq!((single.checked_files, single.skipped_files, single.skipped_inactive_files), (0, 0, 1));
+    assert_eq!(single.inactive_stacks, vec!["python"]);
+    assert_eq!(single.active_stacks, vec!["rust"]);
+    assert_eq!(
+      single.server_status,
+      vec![
+        ServerStatus { tool: "ruff", state: ServerState::StackInactive },
+        ServerStatus { tool: "ty", state: ServerState::StackInactive },
+      ]
+    );
+
+    // Single-file check on Cargo.toml when taplo is absent raises ToolNotInstalled, while dir check does not.
+    if resolve_tool(ToolId::Taplo).is_none() {
+      let err = run_check_with_filter(
+        &ws,
+        &[PathBuf::from("Cargo.toml")],
+        DEFAULT_MAX_LSP_PROCS,
+        &TrustPolicy::untrusted(),
+        &ToolFilter::default(),
+      );
+      assert!(matches!(err, Err(KvorError::ToolNotInstalled { tool: "taplo", .. })));
+    }
     let _ = fs::remove_dir_all(&ws);
     Ok(())
   }

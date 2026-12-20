@@ -2,7 +2,7 @@ use kvor_core::{
   CallOptions, CallerLocation, DEFAULT_OUTLINE_SYMBOLS, DiagSeverity, FileEditRequest, HunkEdit,
   KvorError, MAX_DIAG_PATHS, MAX_HUNK_EDITS, MAX_MULTI_EDIT_FILES, MAX_OUTLINE_SYMBOLS,
   MAX_WAIT_READY_MS, NormalizedDiagnostic, OutlineSymbol, ServerStatus, SymbolLocation,
-  WorkspaceSession, estimate_tokens, trace_base, untrusted_hint,
+  WorkspaceSession, estimate_tokens, stack_inactive_hint, trace_base, untrusted_hint,
 };
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
@@ -93,6 +93,22 @@ fn untrusted_fields(ws: &Path, skipped: &[&str]) -> Vec<(String, JsonValue)> {
   vec![("skipped_untrusted".into(), str_array(skipped)), ("hint".into(), hint.into())]
 }
 
+fn push_inactive_fields(
+  fields: &mut Vec<(String, JsonValue)>,
+  inactive_stacks: &[&str],
+  active_stacks: &[&str],
+  skipped_untrusted: &[&str],
+) {
+  if inactive_stacks.is_empty() {
+    return;
+  }
+  fields.push(("inactive_stacks".into(), str_array(inactive_stacks)));
+  fields.push(("active_stacks".into(), str_array(active_stacks)));
+  if skipped_untrusted.is_empty() {
+    fields.push(("hint".into(), stack_inactive_hint(inactive_stacks, active_stacks).into()));
+  }
+}
+
 fn with_fields(mut value: JsonValue, extra: Vec<(String, JsonValue)>) -> JsonValue {
   if let JsonValue::Object(fields) = &mut value { fields.extend(extra); }
   value
@@ -105,6 +121,12 @@ fn set_ws(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
     ("workspace", w.workspace.display().to_string().into()),
     ("detected_languages", JsonValue::Array(w.detected_languages.into_iter().map(JsonValue::from).collect())),
     ("available_tools", JsonValue::Array(w.available_tools.into_iter().map(JsonValue::from).collect())),
+    ("tool_scope", w.tool_scope.into()),
+    ("detected_stacks", str_array(&w.detected_stacks)),
+    ("active_tools", str_array(&w.active_tools)),
+    ("missing_active_tools", str_array(&w.missing_active_tools)),
+    ("untrusted_active_tools", str_array(&w.untrusted_active_tools)),
+    ("inactive_languages", str_array(&w.inactive_languages)),
   ]))
 }
 
@@ -138,10 +160,21 @@ fn get_diags(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> 
   let (rep, is_dir) = s.get_diagnostics_with(paths.as_deref(), path.map(Path::new), CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
   trace_base(estimate_diag_array_tokens(&rep.diagnostics));
   let min_s = sev.unwrap_or(if is_dir { DiagSeverity::Error } else { DiagSeverity::Warning });
+  let stack_inactive = !is_dir && rep.is_stack_inactive();
   let flt: Vec<_> = rep.diagnostics.into_iter().filter(|d| d.severity <= min_s).map(cap_msg).collect();
   let mut extra = vec![("server_status".to_owned(), server_status_json(&rep.server_status))];
   if rep.skipped_files > 0 { extra.push(("skipped_files".to_owned(), rep.skipped_files.into())); }
   extra.extend(untrusted_fields(Path::new(&rep.workspace), &rep.skipped_untrusted));
+  if rep.skipped_inactive_files > 0 {
+    extra.push(("skipped_inactive_files".to_owned(), rep.skipped_inactive_files.into()));
+    extra.push(("inactive_stacks".to_owned(), str_array(&rep.inactive_stacks)));
+    if stack_inactive {
+      extra.push(("active_stacks".to_owned(), str_array(&rep.active_stacks)));
+      if rep.skipped_untrusted.is_empty() {
+        extra.push(("hint".to_owned(), stack_inactive_hint(&rep.inactive_stacks, &rep.active_stacks).into()));
+      }
+    }
+  }
   Ok(budget(rep.checked_files, rep.error_count, rep.warning_count, rep.info_count, rep.hint_count, rep.degraded, &flt, max_n, &extra))
 }
 
@@ -152,6 +185,13 @@ fn safe_fixes(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr>
   let errs = fx.remaining_diagnostics.iter().filter(|d| d.severity == DiagSeverity::Error).count();
   let mut extra = vec![("server_status".to_owned(), server_status_json(&fx.server_status))];
   extra.extend(untrusted_fields(&fx.workspace, &fx.skipped_untrusted));
+  if !fx.inactive_stacks.is_empty() {
+    extra.push(("inactive_stacks".to_owned(), str_array(&fx.inactive_stacks)));
+    extra.push(("active_stacks".to_owned(), str_array(&fx.active_stacks)));
+    if fx.skipped_untrusted.is_empty() {
+      extra.push(("hint".to_owned(), stack_inactive_hint(&fx.inactive_stacks, &fx.active_stacks).into()));
+    }
+  }
   Ok(with_fields(
     obj([("path", fx.path.into()), ("changed", fx.changed.into()), ("edits_applied", fx.edits_applied.into()), ("remaining_error_count", errs.into()), ("diagnostics", JsonValue::Array(cap_list(&fx.remaining_diagnostics, 25)))]),
     extra,
@@ -188,6 +228,13 @@ fn inspect_sym(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr
     extra.push(("callers_truncated".to_owned(), r.callers_truncated.into()));
   }
   extra.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
+  if !r.inactive_stacks.is_empty() {
+    extra.push(("inactive_stacks".to_owned(), str_array(&r.inactive_stacks)));
+    extra.push(("active_stacks".to_owned(), str_array(&r.active_stacks)));
+    if r.skipped_untrusted.is_empty() {
+      extra.push(("hint".to_owned(), stack_inactive_hint(&r.inactive_stacks, &r.active_stacks).into()));
+    }
+  }
   Ok(with_fields(obj([
     ("file", r.file.into()), ("matched_line", r.matched_line.into()), ("hover", r.hover.map_or(JsonValue::Null, JsonValue::from)),
     ("definitions", JsonValue::Array(r.definitions.iter().map(lj).collect())),
@@ -229,6 +276,13 @@ fn file_outline_call(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, C
     ("server_status".to_owned(), server_status_json(&r.server_status)),
   ];
   fields.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
+  if !r.inactive_stacks.is_empty() {
+    fields.push(("inactive_stacks".to_owned(), str_array(&r.inactive_stacks)));
+    fields.push(("active_stacks".to_owned(), str_array(&r.active_stacks)));
+    if r.skipped_untrusted.is_empty() {
+      fields.push(("hint".to_owned(), stack_inactive_hint(&r.inactive_stacks, &r.active_stacks).into()));
+    }
+  }
   Ok(JsonValue::Object(fields))
 }
 
@@ -262,56 +316,7 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   let present = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
 
   if present("changes") {
-    if present("file") || present("edits") || present("full_content") {
-      return Err(InvalidParams("`changes` is mutually exclusive with `file`, `edits`, and `full_content`").into());
-    }
-    let Some(arr) = a.get("changes").and_then(JsonValue::as_array) else {
-      return Err(InvalidParams("changes must be array").into());
-    };
-    if arr.is_empty() || arr.len() > MAX_MULTI_EDIT_FILES {
-      return Err(InvalidParams("changes must have 1..=8 items").into());
-    }
-    let mut changes = Vec::with_capacity(arr.len());
-    let mut total_hunks = 0usize;
-    for it in arr {
-      keys(it, &["file", "edits", "full_content"])?;
-      let f = req_s(it, "file")?;
-      let fc = opt_s(it, "full_content")?.map(str::to_owned);
-      let ed = parse_edits_opt(it.get("edits"))?;
-      if let Some(ref v) = ed {
-        total_hunks = total_hunks.saturating_add(v.len());
-        if total_hunks > MAX_HUNK_EDITS {
-          return Err(InvalidParams("total edits across changes exceeds 128").into());
-        }
-      }
-      changes.push(FileEditRequest { file: PathBuf::from(f), edits: ed, full_content: fc });
-    }
-    if read_only && wic {
-      return Err(CallErr::Domain(KvorError::ReadOnly));
-    }
-    let r = s.validate_edits_with(&changes, wic, cf, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
-    let unvalidated_untrusted = r.is_unvalidated_untrusted();
-    let mut fields: Vec<(String, JsonValue)> = vec![
-      ("files".into(), JsonValue::Array(r.files.iter().map(|f| JsonValue::from(f.as_str())).collect())),
-      ("clean".into(), r.clean.into()),
-      ("committed".into(), r.committed.into()),
-    ];
-    if r.degraded {
-      fields.push(("degraded".into(), true.into()));
-    }
-    if unvalidated_untrusted {
-      fields.push(("status".into(), "unvalidated_untrusted".into()));
-    }
-    fields.push(("validated_by".into(), str_array(&r.validated_by)));
-    fields.extend([
-      ("introduced_error_count".into(), r.introduced_error_count.into()),
-      ("resolved_count".into(), r.resolved_count.into()),
-      ("pre_existing_count".into(), r.pre_existing_count.into()),
-      ("introduced_diagnostics".into(), JsonValue::Array(cap_list(&r.introduced_diagnostics, 25))),
-      ("server_status".into(), server_status_json(&r.server_status)),
-    ]);
-    fields.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
-    return Ok(JsonValue::Object(fields));
+    return val_edit_multi(s, a, read_only, wic, cf, ws_opt, wait_ms);
   }
 
   let (file, fc) = (req_s(a, "file")?, opt_s(a, "full_content")?);
@@ -321,6 +326,7 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   }
   let r = s.validate_edit_with(Path::new(file), edits.as_deref(), fc, wic, cf, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
   let unvalidated_untrusted = r.is_unvalidated_untrusted();
+  let stack_inactive = r.is_stack_inactive();
   let mut fields: Vec<(String, JsonValue)> = vec![
     ("file".into(), r.file.into()),
     ("clean".into(), r.clean.into()),
@@ -329,10 +335,12 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
   if r.degraded {
     fields.push(("degraded".into(), true.into()));
   }
-  if unvalidated_untrusted {
+  if stack_inactive {
+    fields.push(("status".into(), "stack_inactive".into()));
+  } else if unvalidated_untrusted {
     fields.push(("status".into(), "unvalidated_untrusted".into()));
   }
-  if !r.skipped_untrusted.is_empty() {
+  if stack_inactive || !r.skipped_untrusted.is_empty() {
     fields.push(("validated_by".into(), str_array(&r.validated_by)));
   }
   fields.extend([
@@ -343,6 +351,80 @@ fn val_edit(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<Json
     ("server_status".into(), server_status_json(&r.server_status)),
   ]);
   fields.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
+  if stack_inactive {
+    push_inactive_fields(&mut fields, &r.inactive_stacks, &r.active_stacks, &r.skipped_untrusted);
+  }
+  Ok(JsonValue::Object(fields))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn val_edit_multi(
+  s: &WorkspaceSession,
+  a: &JsonValue,
+  read_only: bool,
+  wic: bool,
+  cf: bool,
+  ws_opt: Option<&Path>,
+  wait_ms: Option<u64>,
+) -> Result<JsonValue, CallErr> {
+  let has_single_args = ["file", "edits", "full_content"]
+    .iter()
+    .any(|k| a.get(k).is_some_and(|v| !v.is_null()));
+  if has_single_args {
+    return Err(InvalidParams("`changes` is mutually exclusive with `file`, `edits`, and `full_content`").into());
+  }
+  let Some(arr) = a.get("changes").and_then(JsonValue::as_array) else {
+    return Err(InvalidParams("changes must be array").into());
+  };
+  if arr.is_empty() || arr.len() > MAX_MULTI_EDIT_FILES {
+    return Err(InvalidParams("changes must have 1..=8 items").into());
+  }
+  let mut changes = Vec::with_capacity(arr.len());
+  let mut total_hunks = 0usize;
+  for it in arr {
+    keys(it, &["file", "edits", "full_content"])?;
+    let f = req_s(it, "file")?;
+    let fc = opt_s(it, "full_content")?.map(str::to_owned);
+    let ed = parse_edits_opt(it.get("edits"))?;
+    if let Some(ref v) = ed {
+      total_hunks = total_hunks.saturating_add(v.len());
+      if total_hunks > MAX_HUNK_EDITS {
+        return Err(InvalidParams("total edits across changes exceeds 128").into());
+      }
+    }
+    changes.push(FileEditRequest { file: PathBuf::from(f), edits: ed, full_content: fc });
+  }
+  if read_only && wic {
+    return Err(CallErr::Domain(KvorError::ReadOnly));
+  }
+  let r = s.validate_edits_with(&changes, wic, cf, CallOptions { workspace: ws_opt, wait_ready_ms: wait_ms })?;
+  let unvalidated_untrusted = r.is_unvalidated_untrusted();
+  let stack_inactive = r.is_stack_inactive();
+  let mut fields: Vec<(String, JsonValue)> = vec![
+    ("files".into(), JsonValue::Array(r.files.iter().map(|f| JsonValue::from(f.as_str())).collect())),
+    ("clean".into(), r.clean.into()),
+    ("committed".into(), r.committed.into()),
+  ];
+  if r.degraded {
+    fields.push(("degraded".into(), true.into()));
+  }
+  if stack_inactive {
+    fields.push(("status".into(), "stack_inactive".into()));
+  } else if unvalidated_untrusted {
+    fields.push(("status".into(), "unvalidated_untrusted".into()));
+  }
+  fields.push(("validated_by".into(), str_array(&r.validated_by)));
+  fields.extend([
+    ("introduced_error_count".into(), r.introduced_error_count.into()),
+    ("resolved_count".into(), r.resolved_count.into()),
+    ("pre_existing_count".into(), r.pre_existing_count.into()),
+    ("introduced_diagnostics".into(), JsonValue::Array(cap_list(&r.introduced_diagnostics, 25))),
+    ("server_status".into(), server_status_json(&r.server_status)),
+  ]);
+  fields.extend(untrusted_fields(&r.workspace, &r.skipped_untrusted));
+  if stack_inactive {
+    push_inactive_fields(&mut fields, &r.inactive_stacks, &r.active_stacks, &r.skipped_untrusted);
+  }
   Ok(JsonValue::Object(fields))
 }
 
@@ -678,6 +760,108 @@ mod tests {
     assert_eq!(fs::read_to_string(ws.join("a.py"))?, "def Top(): return 2\n");
     assert_eq!(fs::read_to_string(ws.join("b.py"))?, "Top()\n# ok\n");
     sess.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn stack_inactive_mcp_tools_and_set_workspace_additive_fields() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::McpDispatcher;
+    use kvor_core::{AllowedRoots, CustomSpawner, TrustPolicy};
+    use kvor_json::rpc_request;
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!("kv-mcp-si-{}-{nanos}", std::process::id()));
+    let ws = tmp.join("rust_ws");
+    let ws_go = tmp.join("go_ws");
+    fs::create_dir_all(ws.join("src"))?;
+    fs::create_dir_all(ws.join("scripts"))?;
+    fs::create_dir_all(&ws_go)?;
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n")?;
+    fs::write(ws.join("src/lib.rs"), "pub fn f() {}\n")?;
+    fs::write(ws.join("scripts/gen.py"), "x = 1\n")?;
+    fs::write(ws_go.join("go.mod"), "module example.com/g\n")?;
+    fs::write(ws_go.join("main.go"), "package main\nfunc main() {}\n")?;
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let sp_bg = Arc::clone(&spawns);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, _| {
+      sp_bg.fetch_add(1, Ordering::SeqCst);
+      Err(KvorError::Io(subroot.to_path_buf(), std::io::Error::other(format!("unexpected spawn {}", tool.bin_name()))))
+    });
+    let sess = Arc::new(
+      WorkspaceSession::with_spawner(AllowedRoots::new([&ws, &ws_go])?, &ws, spawner, 1 << 20)?
+        .with_trust_policy(TrustPolicy::for_cli_root(&ws)?),
+    );
+    let disp = McpDispatcher::new(Arc::clone(&sess));
+    let unwrap_call = |name: &str, args: JsonValue| -> Result<(bool, JsonValue), Box<dyn std::error::Error>> {
+      let rep = disp
+        .handle_value(&rpc_request(1, "tools/call", obj([("name", name.into()), ("arguments", args)])))
+        .ok_or("missing reply")?;
+      let r = rep.get("result").ok_or("missing result")?;
+      let txt = r
+        .get("content")
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("text"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing text")?;
+      Ok((r.get("isError").and_then(JsonValue::as_bool).unwrap_or(false), kvor_json::parse_json(txt)?))
+    };
+
+    // Single-file stack_inactive across all 5 file tools: isError == false, 0 spawns, 0 disk writes
+    let (e_gd, gd) = unwrap_call("get_diagnostics", obj([("path", "scripts/gen.py".into())]))?;
+    assert!(!e_gd && gd.get("skipped_inactive_files").and_then(JsonValue::as_u64) == Some(1));
+    assert!(gd.get("skipped_files").is_none() && gd.get("hint").is_some());
+
+    let (e_fo, fo) = unwrap_call("file_outline", obj([("file", "scripts/gen.py".into())]))?;
+    assert!(!e_fo && fo.get("outline_supported").and_then(JsonValue::as_bool) == Some(false) && fo.get("hint").is_some());
+
+    let (e_is, isym) = unwrap_call("inspect_symbol", obj([("file", "scripts/gen.py".into()), ("line", 1.into())]))?;
+    assert!(!e_is && isym.get("inactive_stacks").is_some() && isym.get("hint").is_some());
+
+    let (fix_err, fx) = unwrap_call("apply_safe_fixes", obj([("path", "scripts/gen.py".into())]))?;
+    assert!(!fix_err && fx.get("changed").and_then(JsonValue::as_bool) == Some(false) && fx.get("hint").is_some());
+
+    let (e_ve, ve) = unwrap_call("validate_edit", obj([
+      ("file", "scripts/gen.py".into()),
+      ("full_content", "x = 2\n".into()),
+      ("write_if_clean", true.into()),
+    ]))?;
+    assert!(!e_ve && ve.get("status").and_then(JsonValue::as_str) == Some("stack_inactive"));
+    assert_eq!(ve.get("clean").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(ve.get("committed").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(ve.get("validated_by").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(0));
+
+    let (multi_err, mve) = unwrap_call("validate_edit", obj([
+      ("changes", JsonValue::Array(vec![
+        obj([("file", "src/lib.rs".into()), ("full_content", "pub fn f() { let _ = 1; }\n".into())]),
+        obj([("file", "scripts/gen.py".into()), ("full_content", "x = 2\n".into())]),
+      ])),
+      ("write_if_clean", true.into()),
+    ]))?;
+    assert!(!multi_err && mve.get("status").and_then(JsonValue::as_str) == Some("stack_inactive"));
+    assert_eq!(mve.get("committed").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(fs::read_to_string(ws.join("scripts/gen.py"))?, "x = 1\n");
+    assert_eq!(fs::read_to_string(ws.join("src/lib.rs"))?, "pub fn f() {}\n");
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    // set_workspace returns additive fields & refreshes profile
+    let (e_sw, sw) = unwrap_call("set_workspace", obj([("path", ws_go.display().to_string().into())]))?;
+    assert!(!e_sw);
+    assert_eq!(sw.get("tool_scope").and_then(JsonValue::as_str), Some("auto"));
+    assert_eq!(sw.get("detected_stacks"), Some(&JsonValue::Array(vec!["go".into()])));
+    assert_eq!(sw.get("active_tools"), Some(&JsonValue::Array(vec!["gopls".into()])));
+    assert!(sw.get("missing_active_tools").is_some());
+    assert!(sw.get("untrusted_active_tools").is_some());
+    assert!(sw.get("inactive_languages").is_some());
+    assert!(sw.get("server_status").is_none());
+
+    sess.shutdown();
+    let _ = fs::remove_dir_all(&tmp);
     Ok(())
   }
 }

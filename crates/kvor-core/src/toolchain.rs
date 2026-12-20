@@ -1,4 +1,5 @@
 use crate::path::strip_windows_verbatim_prefix;
+use crate::profile::{CompanionKind, StackId, ToolRole, WorkspaceProfile};
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{LspSpawnConfig, apply_env_overrides, scrub_command_env};
 use std::fs;
@@ -126,6 +127,51 @@ impl ToolId {
       Self::Tvek | Self::Svol | Self::Ruff | Self::Ty | Self::RustAnalyzer | Self::Biome | Self::Taplo => (&[], &[]),
     }
   }
+
+  #[must_use]
+  pub const fn role(self) -> ToolRole {
+    match self {
+      Self::RustAnalyzer => ToolRole::CodeStack(StackId::Rust),
+      Self::Gopls => ToolRole::CodeStack(StackId::Go),
+      Self::Ruff | Self::Ty => ToolRole::CodeStack(StackId::Python),
+      Self::Biome | Self::TypeScriptLanguageServer => ToolRole::CodeStack(StackId::JsTs),
+      Self::SvelteServer => ToolRole::CodeStack(StackId::Svelte),
+      Self::AstroLs => ToolRole::CodeStack(StackId::Astro),
+      Self::Taplo => ToolRole::Companion(CompanionKind::Toml),
+      Self::Tvek => ToolRole::Companion(CompanionKind::Json),
+      Self::Svol => ToolRole::Companion(CompanionKind::Xml),
+    }
+  }
+
+  #[must_use]
+  pub fn parse_bin_name(raw: &str) -> Option<Self> {
+    match raw {
+      "tvek" => Some(Self::Tvek),
+      "svol" => Some(Self::Svol),
+      "ruff" => Some(Self::Ruff),
+      "ty" => Some(Self::Ty),
+      "rust-analyzer" => Some(Self::RustAnalyzer),
+      "gopls" => Some(Self::Gopls),
+      "biome" => Some(Self::Biome),
+      "taplo" => Some(Self::Taplo),
+      "typescript-language-server" => Some(Self::TypeScriptLanguageServer),
+      "svelteserver" => Some(Self::SvelteServer),
+      "astro-ls" => Some(Self::AstroLs),
+      _ => None,
+    }
+  }
+
+  #[must_use]
+  pub const fn external_install_hint(self) -> Option<&'static str> {
+    match self {
+      Self::RustAnalyzer => Some("rustup component add rust-analyzer"),
+      Self::Gopls => Some("go install golang.org/x/tools/gopls@latest"),
+      Self::TypeScriptLanguageServer => Some("npm install -g typescript typescript-language-server"),
+      Self::SvelteServer => Some("npm install -g svelte-language-server"),
+      Self::AstroLs => Some("npm install -g @astrojs/language-server"),
+      Self::Tvek | Self::Svol | Self::Ruff | Self::Ty | Self::Biome | Self::Taplo => None,
+    }
+  }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -204,22 +250,27 @@ pub struct DoctorToolReport {
   pub version: Option<String>,
   pub lsp_args: &'static [&'static str],
   pub languages: &'static str,
+  pub workspace_active: Option<bool>,
 }
 impl DoctorToolReport {
   #[must_use]
   pub fn to_json(&self) -> JsonValue {
     let cmd_a = std::iter::once(self.tool.bin_name()).chain(self.lsp_args.iter().copied()).map(JsonValue::from).collect();
-    obj([
-      ("tool", self.tool.bin_name().into()),
-      ("installed", self.installed.into()),
-      ("status", self.status.as_str().into()),
-      ("exec_error", self.exec_error.as_deref().map_or(JsonValue::Null, JsonValue::from)),
-      ("executable", self.executable.as_ref().map_or(JsonValue::Null, |p| p.display().to_string().into())),
-      ("source", self.source.map_or(JsonValue::Null, |s| s.as_str().into())),
-      ("version", self.version.as_deref().map_or(JsonValue::Null, JsonValue::from)),
-      ("lsp_command", JsonValue::Array(cmd_a)),
-      ("languages", self.languages.into()),
-    ])
+    let mut fields = vec![
+      ("tool".to_owned(), self.tool.bin_name().into()),
+      ("installed".to_owned(), self.installed.into()),
+      ("status".to_owned(), self.status.as_str().into()),
+      ("exec_error".to_owned(), self.exec_error.as_deref().map_or(JsonValue::Null, JsonValue::from)),
+      ("executable".to_owned(), self.executable.as_ref().map_or(JsonValue::Null, |p| p.display().to_string().into())),
+      ("source".to_owned(), self.source.map_or(JsonValue::Null, |s| s.as_str().into())),
+      ("version".to_owned(), self.version.as_deref().map_or(JsonValue::Null, JsonValue::from)),
+      ("lsp_command".to_owned(), JsonValue::Array(cmd_a)),
+      ("languages".to_owned(), self.languages.into()),
+    ];
+    if let Some(active) = self.workspace_active {
+      fields.push(("workspace_active".to_owned(), active.into()));
+    }
+    JsonValue::Object(fields)
   }
 }
 
@@ -238,14 +289,41 @@ pub fn resolve_tool_in_dirs(tool: ToolId, kvor_bin: Option<&Path>, dirs: &[PathB
   dirs.iter().find_map(|d| probe_dir(d, tool.bin_name()).map(|exe| ResolvedTool { tool, executable: exe, source: ToolSource::SystemPath }))
 }
 
-const MAX_DOCTOR_WORKERS: usize = 4;
-
-#[must_use]
-pub fn run_doctor() -> Vec<DoctorToolReport> {
+fn canonical_search_dirs() -> (Option<PathBuf>, Vec<PathBuf>) {
   let kvor_bin = kvor_bin_dir().and_then(|d| canonicalize_clean_dir(&d));
   let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
     .map(|r| std::env::split_paths(&r).filter_map(|d| canonicalize_clean_dir(&d)).collect())
     .unwrap_or_default();
+  (kvor_bin, path_dirs)
+}
+
+/// Resolves every tool in `tools` while canonicalizing `~/.kvor/bin` and `$PATH` directories once per call.
+#[must_use]
+pub fn resolve_tools_batch(tools: &[ToolId]) -> Vec<(ToolId, Option<ResolvedTool>)> {
+  if tools.is_empty() {
+    return Vec::new();
+  }
+  let (kvor_bin, path_dirs) = canonical_search_dirs();
+  tools
+    .iter()
+    .map(|&t| (t, resolve_tool_in_canonical_dirs(t, kvor_bin.as_deref(), &path_dirs)))
+    .collect()
+}
+
+const MAX_DOCTOR_WORKERS: usize = 4;
+
+#[must_use]
+pub fn run_doctor() -> Vec<DoctorToolReport> {
+  run_doctor_impl(None)
+}
+
+#[must_use]
+pub fn run_doctor_for_profile(profile: &WorkspaceProfile) -> Vec<DoctorToolReport> {
+  run_doctor_impl(Some(profile))
+}
+
+fn run_doctor_impl(profile: Option<&WorkspaceProfile>) -> Vec<DoctorToolReport> {
+  let (kvor_bin, path_dirs) = canonical_search_dirs();
   let tools = ToolId::ALL;
   let worker_count = MAX_DOCTOR_WORKERS.min(tools.len()).max(1);
   let next_idx = AtomicUsize::new(0);
@@ -261,6 +339,7 @@ pub fn run_doctor() -> Vec<DoctorToolReport> {
             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
             if idx >= tools.len() { break; }
             let t = tools[idx];
+            let workspace_active = profile.map(|p| p.active_tools.get(&t).is_some_and(|a| a.is_plan_active()));
             let report = match resolve_tool_in_canonical_dirs(t, kb_ref, dirs_ref) {
               None => DoctorToolReport {
                 tool: t,
@@ -272,6 +351,7 @@ pub fn run_doctor() -> Vec<DoctorToolReport> {
                 version: None,
                 lsp_args: t.default_lsp_args(),
                 languages: t.languages_label(),
+                workspace_active,
               },
               Some(r) => {
                 let (status, version, exec_error) = match probe_tool_version(t, &r.executable) {
@@ -288,6 +368,7 @@ pub fn run_doctor() -> Vec<DoctorToolReport> {
                   version,
                   lsp_args: t.default_lsp_args(),
                   languages: t.languages_label(),
+                  workspace_active,
                 }
               }
             };
@@ -769,8 +850,10 @@ mod tests {
       version: None,
       lsp_args: ToolId::Ruff.default_lsp_args(),
       languages: ToolId::Ruff.languages_label(),
+      workspace_active: None,
     };
     let json = rep.to_json();
+    assert!(json.get("workspace_active").is_none());
     assert_eq!(json.get("status").and_then(JsonValue::as_str), Some("exec_failed"));
     assert_eq!(json.get("exec_error").and_then(JsonValue::as_str), Some("spawn failed: not found"));
     assert_eq!(json.get("installed").and_then(JsonValue::as_bool), Some(true));
@@ -862,6 +945,39 @@ mod tests {
     ] {
       assert!(!is_clean_abs_path(Path::new(bad)), "must reject {bad}");
       assert!(home_dir_from(Some(std::ffi::OsString::from(bad))).is_none(), "home_dir must reject {bad}");
+    }
+  }
+
+  #[test]
+  fn role_parse_hints_and_doctor_for_profile() {
+    for t in ToolId::ALL {
+      assert_eq!(ToolId::parse_bin_name(t.bin_name()), Some(t));
+      let is_managed = matches!(
+        t,
+        ToolId::Tvek | ToolId::Svol | ToolId::Ruff | ToolId::Ty | ToolId::Biome | ToolId::Taplo
+      );
+      assert_eq!(t.external_install_hint().is_none(), is_managed);
+    }
+    assert_eq!(ToolId::RustAnalyzer.role(), ToolRole::CodeStack(StackId::Rust));
+    assert_eq!(ToolId::Taplo.role(), ToolRole::Companion(CompanionKind::Toml));
+
+    let prof = WorkspaceProfile::from_scan(
+      PathBuf::from("/tmp/rust_ws"),
+      &crate::profile::ToolFilter::default(),
+      crate::profile::MarkerScan {
+        detected_stacks: [StackId::Rust].into_iter().collect(),
+        ..crate::profile::MarkerScan::default()
+      },
+    );
+    let reps = run_doctor_for_profile(&prof);
+    assert_eq!(reps.len(), ToolId::ALL.len());
+    for r in &reps {
+      let expected_active = matches!(r.tool, ToolId::RustAnalyzer | ToolId::Taplo);
+      assert_eq!(r.workspace_active, Some(expected_active), "tool={:?}", r.tool);
+      assert_eq!(
+        r.to_json().get("workspace_active").and_then(JsonValue::as_bool),
+        Some(expected_active)
+      );
     }
   }
 }

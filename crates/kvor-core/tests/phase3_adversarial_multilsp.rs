@@ -2,7 +2,7 @@
 
 use kvor_core::{
     AllowedRoots, CustomSpawner, DiagSeverity, HunkEdit, IgnoreStack, KvorError, PathError,
-    StatsStore, ToolId, TrustPolicy, WorkspaceSession, resolve_subroot, resolve_tool, run_check,
+    StatsStore, ToolFilter, ToolId, TrustPolicy, WorkspaceSession, resolve_subroot, resolve_tool, run_check,
     with_call_trace,
 };
 use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
@@ -1054,6 +1054,7 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
         1 << 20,
     )?
     .with_trust_policy(TrustPolicy::for_cli_root(&tmp.0)?)
+    .with_tool_filter(ToolFilter::all())
     .with_max_lsp_procs(3);
 
     // 1a. Fill 3 slots with Ruff (weight 1), Ty (weight 1), and RustAnalyzer (weight 2).
@@ -1110,6 +1111,7 @@ fn weighted_lru_eviction_respawn_replay_and_scanner_lease_deferral() -> TestResu
         build_mock_spawner(Arc::clone(&bus_w2), Arc::clone(&faults)),
         1 << 20,
     )?
+    .with_tool_filter(ToolFilter::all())
     .with_max_lsp_procs(2);
     let t_tv_start = Instant::now();
     let _ = sess_w2.get_diagnostics(Some(Path::new("leased.json")))?;

@@ -3,8 +3,9 @@ use crate::routing::route_path;
 use crate::telemetry::{estimate_tokens_bytes, trace_base, trace_route, trace_ws};
 use crate::toolchain::ToolId;
 use crate::vfs::{
-  CallOptions, RollbackMode, SharedWaitDeadline, SpeculativeLease, WorkspaceSession, apply_lsp_text_edits, atomic_write_file,
-  combine_fanout_outcomes_with_status, map_diags_raw, stat_stamp, sync_or_open,
+  CallOptions, RollbackMode, SharedWaitDeadline, SingleFileRoutes, SpeculativeLease, WorkspaceSession,
+  apply_lsp_text_edits, atomic_write_file, combine_fanout_outcomes_with_status, map_diags_raw,
+  reorder_routes, stat_stamp, sync_or_open,
 };
 use kvor_lsp::{LspError, LspPosition, LspRange, TextBuffer};
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ pub struct SafeFixReport {
   pub remaining_diagnostics: Vec<NormalizedDiagnostic>,
   /// Trust-gated servers skipped for this file.
   pub skipped_untrusted: Vec<&'static str>,
+  pub inactive_stacks: Vec<&'static str>,
+  pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
 }
 
@@ -42,22 +45,38 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let vp = self.res_file(&ws, candidate)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
-    let selection = self.active_routes_for_tools(&ws, vp.canonical(), spec.tools, &ext)?;
-    for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-    let skipped_untrusted = selection.skipped_bins();
-    let routes = selection.routes;
-    if routes.is_empty() {
-      trace_route("-", spec.lang, true);
-      return Ok(SafeFixReport {
-        workspace: ws,
-        path: vp.rel_slash().to_owned(),
-        changed: false,
-        edits_applied: 0,
-        remaining_diagnostics: Vec::new(),
-        skipped_untrusted,
-        server_status: collect_server_status(statuses),
-      });
-    }
+    let profile = self.inner.workspace_profile(&ws);
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        trace_route("-", spec.lang, true);
+        return Ok(SafeFixReport {
+          workspace: ws,
+          path: vp.rel_slash().to_owned(),
+          changed: false,
+          edits_applied: 0,
+          remaining_diagnostics: Vec::new(),
+          skipped_untrusted,
+          inactive_stacks: Vec::new(),
+          active_stacks: Vec::new(),
+          server_status: collect_server_status(statuses),
+        });
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        trace_route("-", spec.lang, true);
+        return Ok(SafeFixReport {
+          workspace: ws,
+          path: vp.rel_slash().to_owned(),
+          changed: false,
+          edits_applied: 0,
+          remaining_diagnostics: Vec::new(),
+          skipped_untrusted: Vec::new(),
+          inactive_stacks,
+          active_stacks,
+          server_status: collect_server_status(statuses),
+        });
+      }
+    };
     let guard = self.inner.lock_uri(vp.file_uri())?;
     let mut lease = SpeculativeLease {
       sess: self, uri: vp.file_uri().to_owned(),
@@ -66,9 +85,7 @@ impl WorkspaceSession {
     let (mut ver, dt, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, &ws)?;
     lease.pinned = true;
 
-    let fixer_sel = self.active_routes_for_tools(&ws, vp.canonical(), spec.fixer, &ext)?;
-    for &tool in &fixer_sel.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
-    let fixer_cands = fixer_sel.routes;
+    let fixer_cands = reorder_routes(&routes, spec.fixer);
     let skip_replay = updated.then_some(vp.file_uri());
     let (mut chosen, mut last_err) = (None, None);
     for fk in &fixer_cands {
@@ -170,6 +187,8 @@ impl WorkspaceSession {
       edits_applied: n_ed,
       remaining_diagnostics,
       skipped_untrusted,
+      inactive_stacks: Vec::new(),
+      active_stacks: Vec::new(),
       server_status: collect_server_status(statuses),
     })
   }

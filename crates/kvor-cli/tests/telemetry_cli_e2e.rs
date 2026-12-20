@@ -168,7 +168,20 @@ fn mcp_dispatcher_and_stdio_zero_wire_tax_and_token_accounting() -> TestResult {
   let sw_ok = dispatcher
     .handle_value(&tool_call_req(4, "set_workspace", obj([("path", ws_b.display().to_string().into())])))
     .ok_or("sw ok")?;
-  let (sw_err_flag, _) = unwrap_tool_reply(&sw_ok, &["workspace", "detected_languages", "available_tools"])?;
+  let (sw_err_flag, _) = unwrap_tool_reply(
+    &sw_ok,
+    &[
+      "workspace",
+      "detected_languages",
+      "available_tools",
+      "tool_scope",
+      "detected_stacks",
+      "active_tools",
+      "missing_active_tools",
+      "untrusted_active_tools",
+      "inactive_languages",
+    ],
+  )?;
   assert!(!sw_err_flag);
 
   let sw_bad = dispatcher

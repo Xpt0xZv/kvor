@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
 //! `kvor` zero-dependency CLI (`doctor`, `check`, `mcp`, `install`, `update`, `list`, `remove`, `stats`, `trust`).
 
-use kvor_core::{AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError, MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, StatsReport, StatsStore, ToolHealth, TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe, load_store, remove_trusted_root, run_check_with_trust, run_doctor, untrusted_hint};
+use kvor_core::{
+  AllowedRoots, CheckReport, DEFAULT_MAX_LSP_PROCS, DoctorToolReport, KvorError,
+  MAX_CLI_TRUST_ROOTS, MAX_MAX_LSP_PROCS, MIN_MAX_LSP_PROCS, PathError, StatsReport, StatsStore,
+  ToolFilter, ToolHealth, ToolId, ToolScope, TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId,
+  WorkspaceProfile, WorkspaceSession, add_trusted_root, default_kvor_dir, is_safe_cli_rel_probe,
+  load_store, parse_lang_csv, parse_tools_csv, remove_trusted_root, resolve_tool,
+  run_check_with_filter, run_doctor, run_doctor_for_profile, scan_workspace_profile, untrusted_hint,
+};
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
 use kvor_registry::{InstallResult, ManagedTool, OsCurlFetcher, RegistryError, RemoveResult, TargetTriple, ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_all_for_target, install_tool, install_tool_for_target, list_tools, remove_tool, update_all, update_tool};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -14,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor doctor [--json]\n    kvor check <path...> [--workspace <dir>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all> [--target <triple>] [--force] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
@@ -22,17 +30,38 @@ const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
 #[derive(Debug, PartialEq, Eq)]
 enum TrustCmd { Grant(PathBuf), List, Remove(PathBuf) }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum InstallTarget { All, One(ManagedTool) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstallTarget {
+  All,
+  One(ManagedTool),
+  ForWorkspace(Option<PathBuf>),
+  Langs(BTreeSet<kvor_core::LangSpec>),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
   Help,
   Version,
-  Doctor(bool),
-  Check(Vec<PathBuf>, Option<PathBuf>, usize, bool, bool, Vec<PathBuf>),
-  Mcp(Option<PathBuf>, Vec<PathBuf>, usize, bool, bool, Vec<PathBuf>),
-  Install(InstallTarget, Option<TargetTriple>, bool, bool),
+  Doctor { json: bool, workspace: Option<PathBuf>, filter: ToolFilter },
+  Check {
+    paths: Vec<PathBuf>,
+    workspace: Option<PathBuf>,
+    max_procs: usize,
+    json: bool,
+    trust_workspace: bool,
+    trust_roots: Vec<PathBuf>,
+    filter: ToolFilter,
+  },
+  Mcp {
+    workspace: Option<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
+    max_procs: usize,
+    trust_workspace: bool,
+    read_only: bool,
+    trust_roots: Vec<PathBuf>,
+    filter: ToolFilter,
+  },
+  Install(InstallTarget, Option<TargetTriple>, bool, bool, bool),
   Update(Option<ManagedTool>, bool),
   List(bool),
   Remove(ManagedTool, bool),
@@ -49,14 +78,8 @@ fn main() -> ExitCode {
   match cmd {
     Cmd::Help => { print_help(); ExitCode::SUCCESS }
     Cmd::Version => { print_version(); ExitCode::SUCCESS }
-    Cmd::Doctor(json) => {
-      let reps = run_doctor();
-      if json {
-        if write_json_out(&obj([("kvor_version", VERSION.into()), ("tools", JsonValue::Array(reps.iter().map(DoctorToolReport::to_json).collect()))])).is_err() { return ExitCode::from(2); }
-      } else { print_doctor(&reps); }
-      ExitCode::SUCCESS
-    }
-    Cmd::Check(paths, ws_opt, max_procs, json, trust_workspace, trust_roots) => {
+    Cmd::Doctor { json, workspace, filter } => run_doctor_cmd(json, workspace.as_deref(), &filter),
+    Cmd::Check { paths, workspace: ws_opt, max_procs, json, trust_workspace, trust_roots, filter } => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or_else(|| cwd.clone());
       let targets: Vec<PathBuf> = paths.into_iter().map(|p| {
@@ -76,7 +99,7 @@ fn main() -> ExitCode {
         Ok(roots) => roots,
         Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
       };
-      match run_check_with_trust(&ws, &targets, max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust)) {
+      match run_check_with_filter(&ws, &targets, max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust), &filter) {
         Ok(rep) => {
           let hint = untrusted_hint(&rep.skipped_untrusted, Path::new(&rep.workspace));
           if json {
@@ -94,13 +117,13 @@ fn main() -> ExitCode {
         Err(e) => {
           if json {
             let c = match e { KvorError::ToolNotInstalled { .. } => "tool_not_installed", KvorError::Path(_) => "path_error", _ => "check_error" };
-            let _ = write_json_out(&obj([("status", "error".into()), ("code", c.into()), ("message", e.to_string().into())]));
+            let _ = write_json_out(&obj([("status", "error".into()), ("code", c.into()), ("message", clean_term(&e.to_string()).into())]));
           } else { eprintln!("error: {}", clean_term(&e.to_string())); }
           ExitCode::from(2)
         }
       }
     }
-    Cmd::Mcp(ws_opt, roots, max_procs, trust_workspace, read_only, trust_roots) => {
+    Cmd::Mcp { workspace: ws_opt, allowed_roots: roots, max_procs, trust_workspace, read_only, trust_roots, filter } => {
       let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
       let ws = ws_opt.unwrap_or(cwd);
       let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
@@ -109,7 +132,7 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
       let session = match WorkspaceSession::new(allowed, &ws) {
-        Ok(s) => s.with_max_lsp_procs(max_procs).with_read_only(read_only),
+        Ok(s) => s.with_max_lsp_procs(max_procs).with_read_only(read_only).with_tool_filter(filter),
         Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
       };
       let active_ws = session.active_workspace();
@@ -126,7 +149,7 @@ fn main() -> ExitCode {
       }
       ExitCode::SUCCESS
     }
-    Cmd::Install(target, target_triple, force, json) => run_install(target, target_triple, force, json),
+    Cmd::Install(target, target_triple, force, dry_run, json) => run_install(&target, target_triple, force, dry_run, json),
     Cmd::Update(tool, json) => run_update(tool, json),
     Cmd::List(json) => run_list(json),
     Cmd::Remove(tool, json) => run_remove(tool, json),
@@ -202,21 +225,278 @@ fn emit_install_results(results: &[InstallResult], json: bool, empty_msg: &str) 
   ExitCode::SUCCESS
 }
 
-fn run_install(target: InstallTarget, target_triple: Option<TargetTriple>, force: bool, json: bool) -> ExitCode {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalToolPlan {
+  tool: ToolId,
+  installed: bool,
+  install_hint: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstallPlan {
+  workspace: Option<PathBuf>,
+  detected_stacks: Option<Vec<&'static str>>,
+  planned_managed: Vec<ManagedTool>,
+  external_tools: Vec<ExternalToolPlan>,
+}
+
+fn tool_id_to_managed(tool: ToolId) -> Option<ManagedTool> {
+  match tool {
+    ToolId::Tvek => Some(ManagedTool::Tvek),
+    ToolId::Svol => Some(ManagedTool::Svol),
+    ToolId::Ruff => Some(ManagedTool::Ruff),
+    ToolId::Ty => Some(ManagedTool::Ty),
+    ToolId::Biome => Some(ManagedTool::Biome),
+    ToolId::Taplo => Some(ManagedTool::Taplo),
+    ToolId::RustAnalyzer
+    | ToolId::Gopls
+    | ToolId::TypeScriptLanguageServer
+    | ToolId::SvelteServer
+    | ToolId::AstroLs => None,
+  }
+}
+
+fn validate_cli_workspace_dir(raw: &Path) -> Result<(PathBuf, Vec<PathBuf>), KvorError> {
+  let allowed = AllowedRoots::new([raw])?;
+  let ws = allowed.validate_workspace_dir(raw)?;
+  let protected = kvor_core::state::protected_state_dirs(None, None);
+  if kvor_core::state::is_inside_protected_state_dir(&ws, &protected) {
+    return Err(KvorError::Path(PathError::DeniedSecretPath(ws)));
+  }
+  Ok((ws, protected))
+}
+
+fn plan_from_profile(profile: &WorkspaceProfile, include_ws: bool) -> InstallPlan {
+  let mut planned_managed = Vec::new();
+  let mut external_tools = Vec::new();
+  for (&tool, &act) in &profile.active_tools {
+    if !act.is_plan_active() {
+      continue;
+    }
+    if let Some(m) = tool_id_to_managed(tool) {
+      planned_managed.push(m);
+    } else {
+      external_tools.push(ExternalToolPlan {
+        tool,
+        installed: resolve_tool(tool).is_some(),
+        install_hint: tool.external_install_hint().unwrap_or(""),
+      });
+    }
+  }
+  InstallPlan {
+    workspace: include_ws.then(|| profile.workspace.clone()),
+    detected_stacks: include_ws.then(|| profile.detected_stack_labels()),
+    planned_managed,
+    external_tools,
+  }
+}
+
+fn build_install_plan(target: &InstallTarget) -> Result<InstallPlan, KvorError> {
+  match target {
+    InstallTarget::All => Ok(InstallPlan {
+      workspace: None,
+      detected_stacks: None,
+      planned_managed: ManagedTool::ALL.to_vec(),
+      external_tools: Vec::new(),
+    }),
+    InstallTarget::One(tool) => Ok(InstallPlan {
+      workspace: None,
+      detected_stacks: None,
+      planned_managed: vec![*tool],
+      external_tools: Vec::new(),
+    }),
+    InstallTarget::ForWorkspace(dir_opt) => {
+      let raw_dir = dir_opt.as_deref().unwrap_or_else(|| Path::new("."));
+      let (ws, protected) = validate_cli_workspace_dir(raw_dir)?;
+      let profile = scan_workspace_profile(&ws, &ToolFilter::strict(), &protected);
+      Ok(plan_from_profile(&profile, true))
+    }
+    InstallTarget::Langs(langs) => {
+      let profile = WorkspaceProfile::from_filter_only(PathBuf::new(), &ToolFilter::for_langs(langs.iter().copied()));
+      Ok(plan_from_profile(&profile, false))
+    }
+  }
+}
+
+fn emit_install_plan_output(
+  plan: &InstallPlan,
+  results: &[InstallResult],
+  dry_run: bool,
+  json: bool,
+) -> ExitCode {
+  if json {
+    let mut fields: Vec<(String, JsonValue)> = vec![
+      ("status".into(), "ok".into()),
+      ("dry_run".into(), dry_run.into()),
+    ];
+    if let Some(ref ws) = plan.workspace {
+      fields.push(("workspace".into(), clean_term(&ws.display().to_string()).into()));
+    }
+    if let Some(ref stacks) = plan.detected_stacks {
+      fields.push(("detected_stacks".into(), JsonValue::Array(stacks.iter().map(|&s| JsonValue::from(s)).collect())));
+    }
+    fields.push((
+      "planned_managed".into(),
+      JsonValue::Array(plan.planned_managed.iter().map(|m| JsonValue::from(m.bin_name())).collect()),
+    ));
+    fields.push((
+      "external_tools".into(),
+      JsonValue::Array(
+        plan
+          .external_tools
+          .iter()
+          .map(|ext| {
+            obj([
+              ("tool", ext.tool.bin_name().into()),
+              ("installed", ext.installed.into()),
+              ("install_hint", ext.install_hint.into()),
+            ])
+          })
+          .collect(),
+      ),
+    ));
+    fields.push(("results".into(), JsonValue::Array(results.iter().map(install_result_to_json).collect())));
+    if write_json_out(&JsonValue::Object(fields)).is_err() {
+      return ExitCode::from(2);
+    }
+    return ExitCode::SUCCESS;
+  }
+  print_install_plan_human(plan, results, dry_run);
+  ExitCode::SUCCESS
+}
+
+#[allow(clippy::print_stdout)]
+fn print_install_plan_human(plan: &InstallPlan, results: &[InstallResult], dry_run: bool) {
+  if let Some(ref ws) = plan.workspace {
+    let stacks = plan.detected_stacks.as_deref().unwrap_or(&[]);
+    let stack_lbl = if stacks.is_empty() { "none".to_owned() } else { stacks.join(", ") };
+    println!("workspace: {} (detected stacks: {stack_lbl})", clean_term(&ws.display().to_string()));
+  }
+  if dry_run {
+    if plan.planned_managed.is_empty() {
+      println!("planned managed tools: none");
+    } else {
+      let names: Vec<&str> = plan.planned_managed.iter().map(|m| m.bin_name()).collect();
+      println!("planned managed tools (dry-run): {}", names.join(", "));
+    }
+  } else if results.is_empty() {
+    println!("nothing installed");
+  } else {
+    for r in results {
+      println!(
+        "[{:<10}] {:<6} {:<8} -> {}",
+        r.outcome.as_str(),
+        r.tool.bin_name(),
+        clean_term(r.version),
+        clean_term(&r.executable.display().to_string()),
+      );
+    }
+  }
+  for ext in &plan.external_tools {
+    let st = if ext.installed { "installed" } else { "missing" };
+    println!("external [{st}]: {} ({})", ext.tool.bin_name(), ext.install_hint);
+  }
+}
+
+fn run_install(
+  target: &InstallTarget,
+  target_triple: Option<TargetTriple>,
+  force: bool,
+  dry_run: bool,
+  json: bool,
+) -> ExitCode {
+  if !dry_run && matches!(target, InstallTarget::All | InstallTarget::One(_)) {
+    let Some(kvor_dir) = registry_kvor_dir() else {
+      return report_registry_error(&RegistryError::HomeUnavailable, json);
+    };
+    let fetcher = OsCurlFetcher;
+    let res = match (target, target_triple) {
+      (InstallTarget::All, Some(triple)) => install_all_for_target(&kvor_dir, triple, force, &fetcher),
+      (InstallTarget::All, None) => install_all(&kvor_dir, force, &fetcher),
+      (InstallTarget::One(tool), Some(triple)) => install_tool_for_target(&kvor_dir, *tool, triple, force, &fetcher).map(|r| vec![r]),
+      (InstallTarget::One(tool), None) => install_tool(&kvor_dir, *tool, force, &fetcher).map(|r| vec![r]),
+      (InstallTarget::ForWorkspace(_) | InstallTarget::Langs(_), _) => Ok(Vec::new()),
+    };
+    return match res {
+      Ok(results) => emit_install_results(&results, json, "nothing installed"),
+      Err(err) => report_registry_error(&err, json),
+    };
+  }
+
+  let plan = match build_install_plan(target) {
+    Ok(p) => p,
+    Err(err) => {
+      let msg = clean_term(&err.to_string());
+      if json {
+        let _ = write_json_out(&obj([("status", "error".into()), ("code", "path_error".into()), ("message", msg.into())]));
+      } else {
+        eprintln!("error: {msg}");
+      }
+      return ExitCode::from(2);
+    }
+  };
+  if dry_run || plan.planned_managed.is_empty() {
+    return emit_install_plan_output(&plan, &[], dry_run, json);
+  }
   let Some(kvor_dir) = registry_kvor_dir() else {
     return report_registry_error(&RegistryError::HomeUnavailable, json);
   };
   let fetcher = OsCurlFetcher;
-  let res = match (target, target_triple) {
-    (InstallTarget::All, Some(triple)) => install_all_for_target(&kvor_dir, triple, force, &fetcher),
-    (InstallTarget::All, None) => install_all(&kvor_dir, force, &fetcher),
-    (InstallTarget::One(tool), Some(triple)) => install_tool_for_target(&kvor_dir, tool, triple, force, &fetcher).map(|r| vec![r]),
-    (InstallTarget::One(tool), None) => install_tool(&kvor_dir, tool, force, &fetcher).map(|r| vec![r]),
-  };
-  match res {
-    Ok(results) => emit_install_results(&results, json, "nothing installed"),
-    Err(err) => report_registry_error(&err, json),
+  let mut results = Vec::with_capacity(plan.planned_managed.len());
+  for &tool in &plan.planned_managed {
+    let res = match target_triple {
+      Some(triple) => install_tool_for_target(&kvor_dir, tool, triple, force, &fetcher),
+      None => install_tool(&kvor_dir, tool, force, &fetcher),
+    };
+    match res {
+      Ok(r) => results.push(r),
+      Err(err) => return report_registry_error(&err, json),
+    }
   }
+  emit_install_plan_output(&plan, &results, false, json)
+}
+
+fn run_doctor_cmd(json: bool, workspace: Option<&Path>, filter: &ToolFilter) -> ExitCode {
+  let Some(raw_ws) = workspace else {
+    let reps = run_doctor();
+    if json {
+      if write_json_out(&obj([("kvor_version", VERSION.into()), ("tools", JsonValue::Array(reps.iter().map(DoctorToolReport::to_json).collect()))])).is_err() {
+        return ExitCode::from(2);
+      }
+    } else {
+      print_doctor(&reps);
+    }
+    return ExitCode::SUCCESS;
+  };
+  let (ws, protected) = match validate_cli_workspace_dir(raw_ws) {
+    Ok(v) => v,
+    Err(err) => {
+      let msg = clean_term(&err.to_string());
+      if json {
+        let _ = write_json_out(&obj([("status", "error".into()), ("code", "path_error".into()), ("message", msg.into())]));
+      } else {
+        eprintln!("error: {msg}");
+      }
+      return ExitCode::from(2);
+    }
+  };
+  let profile = scan_workspace_profile(&ws, filter, &protected);
+  let reps = run_doctor_for_profile(&profile);
+  if json {
+    let stacks: Vec<JsonValue> = profile.detected_stack_labels().into_iter().map(JsonValue::from).collect();
+    if write_json_out(&obj([
+      ("kvor_version", VERSION.into()),
+      ("workspace", clean_term(&ws.display().to_string()).into()),
+      ("detected_stacks", JsonValue::Array(stacks)),
+      ("tool_scope", profile.scope.as_str().into()),
+      ("tools", JsonValue::Array(reps.iter().map(DoctorToolReport::to_json).collect())),
+    ])).is_err() {
+      return ExitCode::from(2);
+    }
+  } else {
+    print_doctor_for_workspace(&ws, &profile, &reps);
+  }
+  ExitCode::SUCCESS
 }
 
 fn run_update(tool: Option<ManagedTool>, json: bool) -> ExitCode {
@@ -415,76 +695,198 @@ fn parse_max_lsp_procs(raw: &str) -> Result<usize, String> {
   (MIN_MAX_LSP_PROCS..=MAX_MAX_LSP_PROCS).contains(&val).then_some(val).ok_or_else(|| format!("--max-lsp-procs `{val}` out of range"))
 }
 
+#[derive(Default)]
+struct FilterAcc {
+  scope_seen: bool,
+  filter: ToolFilter,
+}
+
+impl FilterAcc {
+  fn has_any(&self) -> bool {
+    self.scope_seen
+      || !self.filter.langs.is_empty()
+      || !self.filter.include_tools.is_empty()
+      || !self.filter.exclude_tools.is_empty()
+  }
+
+  fn try_consume(&mut self, args: &[OsString], i: &mut usize) -> Result<bool, String> {
+    let s = args[*i].to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "--tool-scope" => {
+        if self.scope_seen { return Err("duplicate `--tool-scope` flag".into()); }
+        let raw = args.get(*i + 1).ok_or("missing --tool-scope value")?.to_str().ok_or("invalid UTF-8")?;
+        self.filter.scope = ToolScope::parse(raw)?;
+        self.scope_seen = true;
+        *i += 2;
+        Ok(true)
+      }
+      "--lang" => {
+        let raw = args.get(*i + 1).ok_or("missing --lang value")?.to_str().ok_or("invalid UTF-8")?;
+        self.filter.langs.extend(parse_lang_csv(raw)?);
+        *i += 2;
+        Ok(true)
+      }
+      "--tools" => {
+        let raw = args.get(*i + 1).ok_or("missing --tools value")?.to_str().ok_or("invalid UTF-8")?;
+        self.filter.include_tools.extend(parse_tools_csv(raw, "--tools")?);
+        *i += 2;
+        Ok(true)
+      }
+      "--exclude-tools" => {
+        let raw = args.get(*i + 1).ok_or("missing --exclude-tools value")?.to_str().ok_or("invalid UTF-8")?;
+        self.filter.exclude_tools.extend(parse_tools_csv(raw, "--exclude-tools")?);
+        *i += 2;
+        Ok(true)
+      }
+      _ if s.starts_with("--tool-scope=") => {
+        if self.scope_seen { return Err("duplicate `--tool-scope` flag".into()); }
+        let raw = &s["--tool-scope=".len()..];
+        if raw.is_empty() { return Err("empty --tool-scope=".into()); }
+        self.filter.scope = ToolScope::parse(raw)?;
+        self.scope_seen = true;
+        *i += 1;
+        Ok(true)
+      }
+      _ if s.starts_with("--lang=") => {
+        let raw = &s["--lang=".len()..];
+        if raw.is_empty() { return Err("empty --lang=".into()); }
+        self.filter.langs.extend(parse_lang_csv(raw)?);
+        *i += 1;
+        Ok(true)
+      }
+      _ if s.starts_with("--tools=") => {
+        let raw = &s["--tools=".len()..];
+        if raw.is_empty() { return Err("empty --tools=".into()); }
+        self.filter.include_tools.extend(parse_tools_csv(raw, "--tools")?);
+        *i += 1;
+        Ok(true)
+      }
+      _ if s.starts_with("--exclude-tools=") => {
+        let raw = &s["--exclude-tools=".len()..];
+        if raw.is_empty() { return Err("empty --exclude-tools=".into()); }
+        self.filter.exclude_tools.extend(parse_tools_csv(raw, "--exclude-tools")?);
+        *i += 1;
+        Ok(true)
+      }
+      _ => Ok(false),
+    }
+  }
+
+  fn finish(self) -> Result<ToolFilter, String> {
+    self.filter.validate()?;
+    Ok(self.filter)
+  }
+}
+
+fn parse_doctor(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut json, mut ws, mut filter_acc, mut i) = (false, None, FilterAcc::default(), 0);
+  while i < args.len() {
+    if filter_acc.try_consume(args, &mut i)? { continue; }
+    let s = args[i].to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "--json" => { json = true; i += 1; }
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
+      _ if s.starts_with("--workspace=") => {
+        let d = &s["--workspace=".len()..];
+        if d.is_empty() { return Err("empty --workspace=".into()); }
+        ws = Some(PathBuf::from(d));
+        i += 1;
+      }
+      x => return Err(format!("unknown flag `{x}`")),
+    }
+  }
+  if ws.is_none() && filter_acc.has_any() {
+    return Err("`--tool-scope`, `--lang`, `--tools`, and `--exclude-tools` require `--workspace`".into());
+  }
+  Ok(Cmd::Doctor { json, workspace: ws, filter: filter_acc.finish()? })
+}
+
+fn parse_check(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut paths, mut ws, mut max_procs, mut json, mut raw_only, mut i) = (Vec::new(), None, DEFAULT_MAX_LSP_PROCS, false, false, 0);
+  let (mut trust_workspace, mut trust_roots, mut filter_acc) = (false, Vec::new(), FilterAcc::default());
+  while i < args.len() {
+    if !raw_only && args[i].to_str().is_some() {
+      if filter_acc.try_consume(args, &mut i)? { continue; }
+      if let Some(s) = args[i].to_str() {
+        match s {
+          "--" => { raw_only = true; i += 1; continue; }
+          "-h" | "--help" => return Ok(Cmd::Help),
+          "--json" => { json = true; i += 1; continue; }
+          "--trust-workspace" => { trust_workspace = true; i += 1; continue; }
+          "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; continue; }
+          "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; continue; }
+          "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; continue; }
+          _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; continue; }
+          _ if s.starts_with("--workspace=") => {
+            let d = &s["--workspace=".len()..];
+            if d.is_empty() { return Err("empty --workspace=".into()); }
+            ws = Some(PathBuf::from(d)); i += 1; continue;
+          }
+          _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; continue; }
+          _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+          _ => {}
+        }
+      }
+    }
+    paths.push(PathBuf::from(&args[i])); i += 1;
+  }
+  let filter = filter_acc.finish()?;
+  if paths.is_empty() {
+    Err("`kvor check` requires <path...>".into())
+  } else {
+    Ok(Cmd::Check { paths, workspace: ws, max_procs, json, trust_workspace, trust_roots, filter })
+  }
+}
+
+fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, 0);
+  let (mut trust_roots, mut filter_acc) = (Vec::new(), FilterAcc::default());
+  while i < args.len() {
+    if filter_acc.try_consume(args, &mut i)? { continue; }
+    let s = args[i].to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--trust-workspace" => { trust_workspace = true; i += 1; }
+      "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; }
+      "--read-only" => { read_only = true; i += 1; }
+      "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
+      "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
+      "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; }
+      _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; }
+      _ if s.starts_with("--workspace=") => {
+        let d = &s["--workspace=".len()..];
+        if d.is_empty() { return Err("empty --workspace=".into()); }
+        ws = Some(PathBuf::from(d)); i += 1;
+      }
+      _ if s.starts_with("--allowed-root=") || s.starts_with("--allowed-roots=") => {
+        let (_, d) = s.split_once('=').unwrap_or(("", ""));
+        if d.is_empty() { return Err("empty --allowed-root=".into()); }
+        roots.push(PathBuf::from(d)); i += 1;
+      }
+      _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; }
+      _ => return Err(format!("unknown argument `{s}`")),
+    }
+  }
+  Ok(Cmd::Mcp {
+    workspace: ws,
+    allowed_roots: roots,
+    max_procs,
+    trust_workspace,
+    read_only,
+    trust_roots,
+    filter: filter_acc.finish()?,
+  })
+}
+
 fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
   let subcmd = args.first().ok_or("missing subcommand")?.to_str().ok_or("invalid UTF-8")?;
   match subcmd {
     "-h" | "--help" | "help" => Ok(Cmd::Help),
     "-V" | "-v" | "--version" | "version" => Ok(Cmd::Version),
-    "doctor" => {
-      let mut json = false;
-      for a in &args[1..] {
-        match a.to_str().unwrap_or("") { "--json" => json = true, "-h" | "--help" => return Ok(Cmd::Help), x => return Err(format!("unknown flag `{x}`")) }
-      }
-      Ok(Cmd::Doctor(json))
-    }
-    "check" => {
-      let (mut paths, mut ws, mut max_procs, mut json, mut raw_only, mut i) = (Vec::new(), None, DEFAULT_MAX_LSP_PROCS, false, false, 1);
-      let (mut trust_workspace, mut trust_roots) = (false, Vec::new());
-      while i < args.len() {
-        if !raw_only && let Some(s) = args[i].to_str() {
-          match s {
-            "--" => { raw_only = true; i += 1; continue; }
-            "-h" | "--help" => return Ok(Cmd::Help),
-            "--json" => { json = true; i += 1; continue; }
-            "--trust-workspace" => { trust_workspace = true; i += 1; continue; }
-            "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; continue; }
-            "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; continue; }
-            "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; continue; }
-            _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; continue; }
-            _ if s.starts_with("--workspace=") => {
-              let d = &s["--workspace=".len()..];
-              if d.is_empty() { return Err("empty --workspace=".into()); }
-              ws = Some(PathBuf::from(d)); i += 1; continue;
-            }
-            _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; continue; }
-            _ if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
-            _ => {}
-          }
-        }
-        paths.push(PathBuf::from(&args[i])); i += 1;
-      }
-      if paths.is_empty() { Err("`kvor check` requires <path...>".into()) } else { Ok(Cmd::Check(paths, ws, max_procs, json, trust_workspace, trust_roots)) }
-    }
-    "mcp" => {
-      let (mut ws, mut roots, mut max_procs, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, 1);
-      let mut trust_roots = Vec::new();
-      while i < args.len() {
-        let s = args[i].to_str().ok_or("invalid UTF-8")?;
-        match s {
-          "-h" | "--help" => return Ok(Cmd::Help),
-          "--trust-workspace" => { trust_workspace = true; i += 1; }
-          "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; }
-          "--read-only" => { read_only = true; i += 1; }
-          "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
-          "--allowed-root" | "--allowed-roots" => { roots.push(PathBuf::from(args.get(i + 1).ok_or("missing --allowed-root dir")?)); i += 2; }
-          "--max-lsp-procs" => { max_procs = parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?; i += 2; }
-          _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; }
-          _ if s.starts_with("--workspace=") => {
-            let d = &s["--workspace=".len()..];
-            if d.is_empty() { return Err("empty --workspace=".into()); }
-            ws = Some(PathBuf::from(d)); i += 1;
-          }
-          _ if s.starts_with("--allowed-root=") || s.starts_with("--allowed-roots=") => {
-            let (_, d) = s.split_once('=').unwrap_or(("", ""));
-            if d.is_empty() { return Err("empty --allowed-root=".into()); }
-            roots.push(PathBuf::from(d)); i += 1;
-          }
-          _ if s.starts_with("--max-lsp-procs=") => { max_procs = parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?; i += 1; }
-          _ => return Err(format!("unknown argument `{s}`")),
-        }
-      }
-      Ok(Cmd::Mcp(ws, roots, max_procs, trust_workspace, read_only, trust_roots))
-    }
+    "doctor" => parse_doctor(&args[1..]),
+    "check" => parse_check(&args[1..]),
+    "mcp" => parse_mcp(&args[1..]),
     "install" => parse_install(&args[1..]),
     "update" => parse_update(&args[1..]),
     "list" => parse_list(&args[1..]),
@@ -513,16 +915,49 @@ fn parse_managed_tool(raw: &str) -> Result<ManagedTool, String> {
 }
 
 fn parse_install(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut target, mut target_triple, mut force, mut json, mut i) = (None, None, false, false, 0);
+  let (mut target, mut target_triple, mut force, mut dry_run, mut json, mut i) = (None, None, false, false, false, 0);
   while i < args.len() {
     let s = args[i].to_str().ok_or("invalid UTF-8")?;
     match s {
       "-h" | "--help" => return Ok(Cmd::Help),
       "--force" => { force = true; i += 1; }
+      "--dry-run" => { dry_run = true; i += 1; }
       "--json" => { json = true; i += 1; }
       "--all" => {
         if target.is_some() { return Err("cannot combine `--all` with another target".into()); }
         target = Some(InstallTarget::All);
+        i += 1;
+      }
+      "--for-workspace" => {
+        if target.is_some() { return Err("cannot combine `--for-workspace` with another target".into()); }
+        if let Some(next) = args.get(i + 1)
+          && next.to_str().is_some_and(|ns| !ns.starts_with('-'))
+        {
+          target = Some(InstallTarget::ForWorkspace(Some(PathBuf::from(next))));
+          i += 2;
+        } else {
+          target = Some(InstallTarget::ForWorkspace(None));
+          i += 1;
+        }
+      }
+      _ if s.starts_with("--for-workspace=") => {
+        if target.is_some() { return Err("cannot combine `--for-workspace` with another target".into()); }
+        let raw = &s["--for-workspace=".len()..];
+        if raw.is_empty() { return Err("empty --for-workspace=".into()); }
+        target = Some(InstallTarget::ForWorkspace(Some(PathBuf::from(raw))));
+        i += 1;
+      }
+      "--lang" => {
+        if target.is_some() { return Err("cannot combine `--lang` with another target".into()); }
+        let raw = args.get(i + 1).ok_or("missing --lang value")?.to_str().ok_or("invalid UTF-8")?;
+        target = Some(InstallTarget::Langs(parse_lang_csv(raw)?));
+        i += 2;
+      }
+      _ if s.starts_with("--lang=") => {
+        if target.is_some() { return Err("cannot combine `--lang` with another target".into()); }
+        let raw = &s["--lang=".len()..];
+        if raw.is_empty() { return Err("empty --lang=".into()); }
+        target = Some(InstallTarget::Langs(parse_lang_csv(raw)?));
         i += 1;
       }
       "--target" => {
@@ -546,7 +981,9 @@ fn parse_install(args: &[OsString]) -> Result<Cmd, String> {
       }
     }
   }
-  target.map(|t| Cmd::Install(t, target_triple, force, json)).ok_or_else(|| "`kvor install` requires <tool> or --all".into())
+  target
+    .map(|t| Cmd::Install(t, target_triple, force, dry_run, json))
+    .ok_or_else(|| "`kvor install` requires <tool>, --all, --for-workspace, or --lang".into())
 }
 
 fn parse_update(args: &[OsString]) -> Result<Cmd, String> {
@@ -649,22 +1086,51 @@ fn fmt_stats(rep: &StatsReport) -> String {
 }
 
 #[allow(clippy::print_stdout)]
+fn print_doctor_tool(r: &DoctorToolReport, indent: &str) {
+  match r.status {
+    ToolHealth::Ok => {
+      let args_lbl = if r.lsp_args.is_empty() { r.tool.bin_name().to_owned() } else { format!("{} {}", r.tool.bin_name(), r.lsp_args.join(" ")) };
+      println!("{indent}[ok]      {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), clean_term(r.version.as_deref().unwrap_or("?")), r.languages, r.source.map_or("?", |s| s.as_str()), args_lbl, clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())));
+    }
+    ToolHealth::ExecFailed => {
+      let err_msg = clean_term(r.exec_error.as_deref().unwrap_or("exec failed"));
+      println!("{indent}[broken]  {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), "exec_failed", r.languages, r.source.map_or("?", |s| s.as_str()), clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())), err_msg);
+    }
+    ToolHealth::Missing => {
+      println!("{indent}[missing] {:<26} not installed  ({})", r.tool.bin_name(), r.languages);
+    }
+  }
+}
+
+#[allow(clippy::print_stdout)]
 fn print_doctor(reps: &[DoctorToolReport]) {
   println!("kvor {VERSION} toolchain:");
   for r in reps {
-    match r.status {
-      ToolHealth::Ok => {
-        let args_lbl = if r.lsp_args.is_empty() { r.tool.bin_name().to_owned() } else { format!("{} {}", r.tool.bin_name(), r.lsp_args.join(" ")) };
-        println!("  [ok]      {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), clean_term(r.version.as_deref().unwrap_or("?")), r.languages, r.source.map_or("?", |s| s.as_str()), args_lbl, clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())));
-      }
-      ToolHealth::ExecFailed => {
-        let err_msg = clean_term(r.exec_error.as_deref().unwrap_or("exec failed"));
-        println!("  [broken]  {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), "exec_failed", r.languages, r.source.map_or("?", |s| s.as_str()), clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())), err_msg);
-      }
-      ToolHealth::Missing => {
-        println!("  [missing] {:<26} not installed  ({})", r.tool.bin_name(), r.languages);
-      }
-    }
+    print_doctor_tool(r, "  ");
+  }
+}
+
+#[allow(clippy::print_stdout)]
+fn print_doctor_for_workspace(ws: &Path, profile: &WorkspaceProfile, reps: &[DoctorToolReport]) {
+  let stacks = profile.detected_stack_labels();
+  let stack_lbl = if stacks.is_empty() { "none".to_owned() } else { stacks.join(", ") };
+  println!(
+    "kvor {VERSION} toolchain (workspace: {}, stacks: {stack_lbl}, scope: {}):",
+    clean_term(&ws.display().to_string()),
+    profile.scope.as_str()
+  );
+  println!("  Active for this workspace:");
+  let mut any_active = false;
+  for r in reps.iter().filter(|r| r.workspace_active == Some(true)) {
+    any_active = true;
+    print_doctor_tool(r, "    ");
+  }
+  if !any_active {
+    println!("    (none)");
+  }
+  println!("  Inactive for this workspace:");
+  for r in reps.iter().filter(|r| r.workspace_active != Some(true)) {
+    print_doctor_tool(r, "    ");
   }
 }
 
@@ -674,6 +1140,9 @@ fn print_check(rep: &CheckReport) {
   println!("checked {} file(s): {} error(s), {} warning(s)", rep.checked_files, rep.error_count, rep.warning_count);
   if !rep.skipped_untrusted.is_empty() {
     println!("skipped {} file(s); untrusted workspace for: {}", rep.skipped_files, rep.skipped_untrusted.join(", "));
+  }
+  if rep.skipped_inactive_files > 0 {
+    println!("skipped {} file(s) from inactive stack(s): {}", rep.skipped_inactive_files, rep.inactive_stacks.join(", "));
   }
 }
 
@@ -694,27 +1163,126 @@ mod tests {
   impl Drop for Tmp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
   #[test]
+  #[allow(clippy::too_many_lines)]
   fn cli_and_live_tvek_smoke() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(parse_cli(&["doctor".into(), "--json".into()])?, Cmd::Doctor(true));
-    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?, Cmd::Check(vec!["a.py".into()], None, 1, false, false, Vec::new()));
-    assert_eq!(parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?, Cmd::Mcp(None, Vec::new(), 32, false, false, Vec::new()));
-    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-workspace".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, true, Vec::new()));
-    assert_eq!(parse_cli(&["check".into(), "a.py".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?, Cmd::Check(vec!["a.py".into()], None, DEFAULT_MAX_LSP_PROCS, false, false, vec!["r1".into(), "r2".into()]));
-    assert_eq!(parse_cli(&["mcp".into(), "--trust-workspace".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, true, false, Vec::new()));
-    assert_eq!(parse_cli(&["mcp".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, false, vec!["r1".into(), "r2".into()]));
-    assert_eq!(parse_cli(&["mcp".into(), "--read-only".into()])?, Cmd::Mcp(None, Vec::new(), DEFAULT_MAX_LSP_PROCS, false, true, Vec::new()));
+    assert_eq!(
+      parse_cli(&["doctor".into(), "--json".into()])?,
+      Cmd::Doctor { json: true, workspace: None, filter: ToolFilter::default() }
+    );
+    assert_eq!(
+      parse_cli(&["check".into(), "a.py".into(), "--max-lsp-procs=1".into()])?,
+      Cmd::Check {
+        paths: vec!["a.py".into()],
+        workspace: None,
+        max_procs: 1,
+        json: false,
+        trust_workspace: false,
+        trust_roots: Vec::new(),
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["mcp".into(), "--max-lsp-procs".into(), "32".into()])?,
+      Cmd::Mcp {
+        workspace: None,
+        allowed_roots: Vec::new(),
+        max_procs: 32,
+        trust_workspace: false,
+        read_only: false,
+        trust_roots: Vec::new(),
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["check".into(), "a.py".into(), "--trust-workspace".into()])?,
+      Cmd::Check {
+        paths: vec!["a.py".into()],
+        workspace: None,
+        max_procs: DEFAULT_MAX_LSP_PROCS,
+        json: false,
+        trust_workspace: true,
+        trust_roots: Vec::new(),
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["check".into(), "a.py".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?,
+      Cmd::Check {
+        paths: vec!["a.py".into()],
+        workspace: None,
+        max_procs: DEFAULT_MAX_LSP_PROCS,
+        json: false,
+        trust_workspace: false,
+        trust_roots: vec!["r1".into(), "r2".into()],
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["mcp".into(), "--trust-workspace".into()])?,
+      Cmd::Mcp {
+        workspace: None,
+        allowed_roots: Vec::new(),
+        max_procs: DEFAULT_MAX_LSP_PROCS,
+        trust_workspace: true,
+        read_only: false,
+        trust_roots: Vec::new(),
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["mcp".into(), "--trust-root".into(), "r1".into(), "--trust-root=r2".into()])?,
+      Cmd::Mcp {
+        workspace: None,
+        allowed_roots: Vec::new(),
+        max_procs: DEFAULT_MAX_LSP_PROCS,
+        trust_workspace: false,
+        read_only: false,
+        trust_roots: vec!["r1".into(), "r2".into()],
+        filter: ToolFilter::default(),
+      }
+    );
+    assert_eq!(
+      parse_cli(&["mcp".into(), "--read-only".into()])?,
+      Cmd::Mcp {
+        workspace: None,
+        allowed_roots: Vec::new(),
+        max_procs: DEFAULT_MAX_LSP_PROCS,
+        trust_workspace: false,
+        read_only: true,
+        trust_roots: Vec::new(),
+        filter: ToolFilter::default(),
+      }
+    );
     assert_eq!(parse_cli(&["trust".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Grant("repo".into())));
     assert_eq!(parse_cli(&["trust".into(), "--list".into()])?, Cmd::Trust(TrustCmd::List));
     assert_eq!(parse_cli(&["trust".into(), "--remove".into(), "repo".into()])?, Cmd::Trust(TrustCmd::Remove("repo".into())));
-    for bad in [&["trust"][..], &["trust", "--yes", "repo"], &["trust", "repo", "--yes"], &["trust", "a", "b"], &["trust", "--remove"], &["trust", "--list", "x"], &["check", "a.py", "--trust-root"], &["check", "a.py", "--trust-root="], &["mcp", "--trust-root"], &["mcp", "--trust-root="]] {
+    for bad in [
+      &["trust"][..],
+      &["trust", "--yes", "repo"],
+      &["trust", "repo", "--yes"],
+      &["trust", "a", "b"],
+      &["trust", "--remove"],
+      &["trust", "--list", "x"],
+      &["check", "a.py", "--trust-root"],
+      &["check", "a.py", "--trust-root="],
+      &["mcp", "--trust-root"],
+      &["mcp", "--trust-root="],
+      &["check", "a.py", "--tool-scope", "auto", "--tool-scope", "all"],
+      &["check", "a.py", "--tool-scope=bogus"],
+      &["check", "a.py", "--lang=cobol"],
+      &["check", "a.py", "--tools=ruff", "--exclude-tools=ruff"],
+      &["doctor", "--tool-scope=all"],
+    ] {
       assert!(parse_cli(&bad.iter().map(OsString::from).collect::<Vec<_>>()).is_err(), "accepted {bad:?}");
     }
-    assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), None, false, false));
-    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target".into(), "x86_64-unknown-linux-gnu".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxGnu), false, false));
-    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target=x86_64-unknown-linux-musl".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxMusl), false, false));
-    assert_eq!(parse_cli(&["install".into(), "biome".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Biome), None, false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), None, false, false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target".into(), "x86_64-unknown-linux-gnu".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxGnu), false, false, false));
+    assert_eq!(parse_cli(&["install".into(), "ruff".into(), "--target=x86_64-unknown-linux-musl".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Ruff), Some(TargetTriple::X86_64UnknownLinuxMusl), false, false, false));
+    assert_eq!(parse_cli(&["install".into(), "biome".into()])?, Cmd::Install(InstallTarget::One(ManagedTool::Biome), None, false, false, false));
     assert_eq!(parse_cli(&["update".into(), "taplo".into()])?, Cmd::Update(Some(ManagedTool::Taplo), false));
-    assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, None, true, true));
+    assert_eq!(parse_cli(&["install".into(), "--all".into(), "--force".into(), "--json".into()])?, Cmd::Install(InstallTarget::All, None, true, false, true));
+    assert_eq!(parse_cli(&["install".into(), "--for-workspace".into(), "--dry-run".into(), "--json".into()])?, Cmd::Install(InstallTarget::ForWorkspace(None), None, false, true, true));
+    assert_eq!(parse_cli(&["install".into(), "--for-workspace".into(), "repo".into(), "--dry-run".into()])?, Cmd::Install(InstallTarget::ForWorkspace(Some("repo".into())), None, false, true, false));
     assert_eq!(parse_cli(&["update".into()])?, Cmd::Update(None, false));
     assert_eq!(parse_cli(&["update".into(), "ty".into(), "--json".into()])?, Cmd::Update(Some(ManagedTool::Ty), true));
     assert_eq!(parse_cli(&["list".into(), "--json".into()])?, Cmd::List(true));
@@ -898,5 +1466,57 @@ mod tests {
         kvor_registry::parse_proc_status_ids(sample),
       );
     }
+  }
+
+  #[test]
+  fn workspace_scoped_install_plan_and_doctor_for_profile() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_core::LangSpec;
+    let t = Tmp::new()?;
+    let rust_ws = t.0.join("rust_ws");
+    let empty_ws = t.0.join("empty_ws");
+    fs::create_dir_all(&rust_ws)?;
+    fs::create_dir_all(&empty_ws)?;
+    fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"r\"\nversion = \"0.1.0\"\n")?;
+
+    // --for-workspace on Rust repo plans taplo + reports rust-analyzer external
+    let rust_plan = build_install_plan(&InstallTarget::ForWorkspace(Some(rust_ws.clone())))?;
+    assert_eq!(rust_plan.detected_stacks.as_deref(), Some(&["rust"][..]));
+    assert_eq!(rust_plan.planned_managed, vec![ManagedTool::Taplo]);
+    assert_eq!(rust_plan.external_tools.len(), 1);
+    assert_eq!(rust_plan.external_tools[0].tool, ToolId::RustAnalyzer);
+    assert_ne!(rust_plan.external_tools[0].install_hint, "");
+
+    // --for-workspace on empty dir uses Strict -> 0 managed, 0 external
+    let empty_plan = build_install_plan(&InstallTarget::ForWorkspace(Some(empty_ws)))?;
+    assert_eq!(empty_plan.detected_stacks.as_deref(), Some(&[][..]));
+    assert_eq!(empty_plan.planned_managed, [] as [ManagedTool; 0]);
+    assert_eq!(empty_plan.external_tools, [] as [ExternalToolPlan; 0]);
+
+    // --lang python plans ruff + ty
+    let py_plan = build_install_plan(&InstallTarget::Langs(
+      [LangSpec::Stack(kvor_core::StackId::Python)].into_iter().collect(),
+    ))?;
+    assert_eq!(py_plan.planned_managed, vec![ManagedTool::Ruff, ManagedTool::Ty]);
+    assert_eq!(py_plan.external_tools, [] as [ExternalToolPlan; 0]);
+
+    // doctor --workspace on Rust repo sets workspace_active=true only on rust-analyzer & taplo
+    let (ws_canon, protected) = validate_cli_workspace_dir(&rust_ws)?;
+    let prof = scan_workspace_profile(&ws_canon, &ToolFilter::default(), &protected);
+    let doc_reps = run_doctor_for_profile(&prof);
+    let active_names: Vec<&str> = doc_reps
+      .iter()
+      .filter(|r| r.workspace_active == Some(true))
+      .map(|r| r.tool.bin_name())
+      .collect();
+    assert_eq!(active_names, vec!["rust-analyzer", "taplo"]);
+
+    // Relocated protected state dir rejected by validate_cli_workspace_dir
+    let protected_dirs = kvor_core::state::protected_state_dirs(None, None);
+    if let Some(pdir) = protected_dirs.first()
+      && pdir.exists()
+    {
+      assert!(validate_cli_workspace_dir(pdir).is_err());
+    }
+    Ok(())
   }
 }
