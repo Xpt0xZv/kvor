@@ -98,8 +98,8 @@ pub struct ArtifactSpec {
   pub sha256: &'static str,
 }
 
-/// Compiled-in pinned manifest for all 6 managed tools across 6 targets.
-pub const MANIFEST: [ArtifactSpec; 36] = [
+/// Compiled-in pinned manifest for all 6 managed tools across 6 core targets plus 9 verified musl targets.
+pub const MANIFEST: [ArtifactSpec; 45] = [
   // tvek 0.1.6
   ArtifactSpec {
     tool: ManagedTool::Tvek,
@@ -148,6 +148,14 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
     format: ArchiveFormat::Zip,
     url: "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/tvek-aarch64-pc-windows-msvc.zip",
     sha256: "a7941ffdd625309150316fcd931116d2a96387896700afb97ee323f7aafd4c8d",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Tvek,
+    version: "0.1.6",
+    target: "x86_64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/tvek-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "477afc0bdac03941a4a0f5b9db840075eb6bcfe2ca3079dc0cc7f3174854e7a4",
   },
   // svol 0.1.0
   ArtifactSpec {
@@ -198,6 +206,22 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
     url: "https://github.com/Xpt0xZv/svol/releases/download/v0.1.0/svol-v0.1.0-aarch64-pc-windows-msvc.zip",
     sha256: "e537c817bc2f9b1ab9ff8a832ca663bd6c41f5cd7e0411a0ab5b9b93478ddbbc",
   },
+  ArtifactSpec {
+    tool: ManagedTool::Svol,
+    version: "0.1.0",
+    target: "aarch64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/Xpt0xZv/svol/releases/download/v0.1.0/svol-v0.1.0-aarch64-unknown-linux-musl.tar.gz",
+    sha256: "674d2c6887e63ae3ca03a67b987242d65ea81b957473fc4242bdd341c03df111",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Svol,
+    version: "0.1.0",
+    target: "x86_64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/Xpt0xZv/svol/releases/download/v0.1.0/svol-v0.1.0-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "a2359c3d868386c2d13fabb3ee0f6ed802dba91af2d08377e7e99910ca1ac7d1",
+  },
   // ruff 0.17.7
   ArtifactSpec {
     tool: ManagedTool::Ruff,
@@ -246,6 +270,22 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
     format: ArchiveFormat::Zip,
     url: "https://github.com/astral-sh/ruff/releases/download/0.17.7/ruff-aarch64-pc-windows-msvc.zip",
     sha256: "291b2b6f17d5e539e105bf617e9aa19a232b4df2eed7e0d9365a67a02bf3864f",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Ruff,
+    version: "0.17.7",
+    target: "aarch64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/astral-sh/ruff/releases/download/0.17.7/ruff-aarch64-unknown-linux-musl.tar.gz",
+    sha256: "884bfa9e9b31a667ae92354a9ed8726db026202dd7e4acc8796c705c288793e9",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Ruff,
+    version: "0.17.7",
+    target: "x86_64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/astral-sh/ruff/releases/download/0.17.7/ruff-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "f1be1196d663ca7cb4809fdb9fa1739987e6b4bde5a34b3b699d489199cdc212",
   },
   // ty 1.4.0
   ArtifactSpec {
@@ -296,6 +336,22 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
     url: "https://github.com/astral-sh/ty/releases/download/1.4.0/ty-aarch64-pc-windows-msvc.zip",
     sha256: "99171d1e1176c5ccca7e35e54f8af5697b8a8b9e38da467ab6bb5b09fef60a0e",
   },
+  ArtifactSpec {
+    tool: ManagedTool::Ty,
+    version: "1.4.0",
+    target: "aarch64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/astral-sh/ty/releases/download/1.4.0/ty-aarch64-unknown-linux-musl.tar.gz",
+    sha256: "ed89cfcc99dad10d147f4c5213232ceff1a8a4add2186dbde65ff560a16f27ac",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Ty,
+    version: "1.4.0",
+    target: "x86_64-unknown-linux-musl",
+    format: ArchiveFormat::TarGz,
+    url: "https://github.com/astral-sh/ty/releases/download/1.4.0/ty-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "80ec879076c2c97f33c19f22600ea3a60bc9bf631703beb4d17bfbb8fea7cb01",
+  },
   // biome 2.6.11
   ArtifactSpec {
     tool: ManagedTool::Biome,
@@ -344,6 +400,22 @@ pub const MANIFEST: [ArtifactSpec; 36] = [
     format: ArchiveFormat::RawBinary,
     url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-win32-x64.exe",
     sha256: "e9d5bfdb7fbcad553b1b3633b2001c6bba7d0c231c59618aaca8e749d3b7eb07",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "aarch64-unknown-linux-musl",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-arm64-musl",
+    sha256: "05e787e03ae6fab32f20da72cecfd46f9791ae5794358e7aafd2c3af8c21a770",
+  },
+  ArtifactSpec {
+    tool: ManagedTool::Biome,
+    version: "2.6.11",
+    target: "x86_64-unknown-linux-musl",
+    format: ArchiveFormat::RawBinary,
+    url: "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64-musl",
+    sha256: "79a2aa4263eaea099f36d54718476eb419aea23baffc3b9bbcad157497c8a893",
   },
   // taplo 0.10.0
   ArtifactSpec {
@@ -905,13 +977,32 @@ mod tests {
       assert_eq!(TargetTriple::parse(triple.as_str()), Some(triple));
     }
     assert_eq!(TargetTriple::parse("x86_64-unknown-evil"), None);
-    assert!(matches!(
-      lookup_artifact_for_target(ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl),
-      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Ruff, target: "x86_64-unknown-linux-musl" })
-    ));
+    let pinned_musl = [
+      (ManagedTool::Tvek, TargetTriple::X86_64UnknownLinuxMusl),
+      (ManagedTool::Svol, TargetTriple::Aarch64UnknownLinuxMusl),
+      (ManagedTool::Svol, TargetTriple::X86_64UnknownLinuxMusl),
+      (ManagedTool::Ruff, TargetTriple::Aarch64UnknownLinuxMusl),
+      (ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl),
+      (ManagedTool::Ty, TargetTriple::Aarch64UnknownLinuxMusl),
+      (ManagedTool::Ty, TargetTriple::X86_64UnknownLinuxMusl),
+      (ManagedTool::Biome, TargetTriple::Aarch64UnknownLinuxMusl),
+      (ManagedTool::Biome, TargetTriple::X86_64UnknownLinuxMusl),
+    ];
+    for (tool, target) in pinned_musl {
+      let spec = lookup_artifact_for_target(tool, target);
+      assert!(spec.is_ok(), "expected verified musl pin for ({tool:?}, {target:?})");
+    }
     assert!(matches!(
       lookup_artifact_for_target(ManagedTool::Tvek, TargetTriple::Aarch64UnknownLinuxMusl),
       Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Tvek, target: "aarch64-unknown-linux-musl" })
+    ));
+    assert!(matches!(
+      lookup_artifact_for_target(ManagedTool::Taplo, TargetTriple::X86_64UnknownLinuxMusl),
+      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Taplo, target: "x86_64-unknown-linux-musl" })
+    ));
+    assert!(matches!(
+      lookup_artifact_for_target(ManagedTool::Taplo, TargetTriple::Aarch64UnknownLinuxMusl),
+      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Taplo, target: "aarch64-unknown-linux-musl" })
     ));
     assert!(lookup_artifact_for_target(ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxGnu).is_ok());
   }

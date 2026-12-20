@@ -461,6 +461,21 @@ pub struct InstallResult {
   pub bin_sha256: String,
 }
 
+/// Managed tool skipped during a batch install because no verified artifact pin exists for the target libc.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedArtifact {
+  pub tool: ManagedTool,
+  pub target: &'static str,
+  pub reason: &'static str,
+}
+
+/// Outcome of a batch install (`install_all` / `install_all_for_target`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchInstallReport {
+  pub results: Vec<InstallResult>,
+  pub skipped: Vec<SkippedArtifact>,
+}
+
 /// Local verification status reported by [`list_tools`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -598,34 +613,58 @@ pub fn install_tool_for_target(
   install_spec(kvor_dir, spec, force, fetcher)
 }
 
-/// Installs all 6 managed tools for the current host target into `<kvor_dir>/bin`.
+/// Installs all 6 managed tools for the current host target into `<kvor_dir>/bin`,
+/// skipping tools with no verified pin for the target libc.
 ///
 /// # Errors
-/// Returns [`RegistryError`] on the first tool installation failure.
+/// Returns [`RegistryError::UnsupportedTargetLibc`] only if every tool was skipped for the target libc,
+/// or [`RegistryError`] on the first non-skip installation failure.
 pub fn install_all(
   kvor_dir: &Path,
   force: bool,
   fetcher: &dyn Fetcher,
-) -> Result<Vec<InstallResult>, RegistryError> {
+) -> Result<BatchInstallReport, RegistryError> {
   let target = current_target_triple().ok_or(RegistryError::UnsupportedTarget)?;
   install_all_for_target(kvor_dir, target, force, fetcher)
 }
 
-/// Installs all 6 managed tools for an explicit validated [`TargetTriple`] into `<kvor_dir>/bin`.
+/// Installs all 6 managed tools for an explicit validated [`TargetTriple`] into `<kvor_dir>/bin`,
+/// skipping tools with no verified pin for the target libc.
 ///
 /// # Errors
-/// Returns [`RegistryError`] on the first tool installation failure.
+/// Returns [`RegistryError::UnsupportedTargetLibc`] only if every tool was skipped for the target libc,
+/// or [`RegistryError`] on the first non-skip installation failure.
 pub fn install_all_for_target(
   kvor_dir: &Path,
   target: TargetTriple,
   force: bool,
   fetcher: &dyn Fetcher,
-) -> Result<Vec<InstallResult>, RegistryError> {
-  let mut out = Vec::with_capacity(ManagedTool::ALL.len());
+) -> Result<BatchInstallReport, RegistryError> {
+  let mut results = Vec::with_capacity(ManagedTool::ALL.len());
+  let mut skipped = Vec::new();
+  let mut first_unsupported: Option<RegistryError> = None;
   for tool in ManagedTool::ALL {
-    out.push(install_tool_for_target(kvor_dir, tool, target, force, fetcher)?);
+    match install_tool_for_target(kvor_dir, tool, target, force, fetcher) {
+      Ok(res) => results.push(res),
+      Err(err @ RegistryError::UnsupportedTargetLibc { target: skipped_target, .. }) => {
+        skipped.push(SkippedArtifact {
+          tool,
+          target: skipped_target,
+          reason: "unsupported_target_libc",
+        });
+        if first_unsupported.is_none() {
+          first_unsupported = Some(err);
+        }
+      }
+      Err(err) => return Err(err),
+    }
   }
-  Ok(out)
+  if results.is_empty()
+    && let Some(err) = first_unsupported
+  {
+    return Err(err);
+  }
+  Ok(BatchInstallReport { results, skipped })
 }
 
 /// Updates an already-installed `tool` to the compiled-in pinned version.
@@ -2354,9 +2393,67 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
     assert!(!ephemeral_bin.exists(), "newly created empty bin dir must be removed on failure");
 
     let fetcher = SpyFetcher { payload: Vec::new(), calls: Cell::new(0) };
-    let err = install_tool_for_target(&tmp.kvor_dir(), ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl, false, &fetcher);
-    assert!(matches!(err, Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Ruff, target: "x86_64-unknown-linux-musl" })));
-    assert_eq!(fetcher.calls.get(), 0, "musl without verified pin must never fetch");
+    for (tool, target, triple_str) in [
+      (ManagedTool::Tvek, TargetTriple::Aarch64UnknownLinuxMusl, "aarch64-unknown-linux-musl"),
+      (ManagedTool::Taplo, TargetTriple::X86_64UnknownLinuxMusl, "x86_64-unknown-linux-musl"),
+      (ManagedTool::Taplo, TargetTriple::Aarch64UnknownLinuxMusl, "aarch64-unknown-linux-musl"),
+    ] {
+      let err = install_tool_for_target(&tmp.kvor_dir(), tool, target, false, &fetcher);
+      assert!(matches!(err, Err(RegistryError::UnsupportedTargetLibc { tool: t, target: tgt }) if t == tool && tgt == triple_str));
+    }
+    assert_eq!(fetcher.calls.get(), 0, "unpinned musl tools must never fetch");
+    Ok(())
+  }
+
+  #[test]
+  fn install_all_for_target_skips_unpinned_musl_and_fails_on_real_errors() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempEnv::new("batch-musl")?;
+    let kvor = tmp.kvor_dir();
+    let bin_dir = kvor.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let mut store = crate::store::ReceiptStore::default();
+    let pinned_aarch64 = [ManagedTool::Svol, ManagedTool::Ruff, ManagedTool::Ty, ManagedTool::Biome];
+    for tool in pinned_aarch64 {
+      let spec = lookup_artifact_for_target(tool, TargetTriple::Aarch64UnknownLinuxMusl)?;
+      let payload = format!("stub-{}-musl", tool.bin_name());
+      fs::write(bin_dir.join(tool.exe_name()), payload.as_bytes())?;
+      store.tools.insert(
+        tool,
+        InstalledRecord {
+          version: spec.version.into(),
+          target: spec.target.into(),
+          archive_sha256: spec.sha256.into(),
+          bin_sha256: to_hex(&crate::sha256::sha256_bytes(payload.as_bytes())),
+          installed_at: 1,
+        },
+      );
+    }
+    save_receipts(&kvor, &store)?;
+
+    let fetcher = SpyFetcher { payload: b"bad-bytes".to_vec(), calls: Cell::new(0) };
+    let report = install_all_for_target(&kvor, TargetTriple::Aarch64UnknownLinuxMusl, false, &fetcher)?;
+    assert_eq!(fetcher.calls.get(), 0);
+    let installed_tools: Vec<ManagedTool> = report.results.iter().map(|r| r.tool).collect();
+    assert_eq!(installed_tools, pinned_aarch64);
+    assert_eq!(
+      report.skipped,
+      vec![
+        SkippedArtifact {
+          tool: ManagedTool::Tvek,
+          target: "aarch64-unknown-linux-musl",
+          reason: "unsupported_target_libc",
+        },
+        SkippedArtifact {
+          tool: ManagedTool::Taplo,
+          target: "aarch64-unknown-linux-musl",
+          reason: "unsupported_target_libc",
+        },
+      ]
+    );
+
+    // Non-UnsupportedTargetLibc error (DigestMismatch on force reinstall) must abort instead of skipping.
+    let err = install_all_for_target(&kvor, TargetTriple::Aarch64UnknownLinuxMusl, true, &fetcher);
+    assert!(matches!(err, Err(RegistryError::DigestMismatch { .. })));
     Ok(())
   }
 

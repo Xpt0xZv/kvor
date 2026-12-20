@@ -7,11 +7,12 @@ pub mod sha256;
 pub mod store;
 
 pub use installer::{
-  CaEnvRejection, Fetcher, InstallOutcome, InstallResult, LocalDirFetcher, MAX_ARCHIVE_BYTES,
-  MAX_BIN_BYTES, MAX_TAR_ENTRIES, MAX_TAR_LIST_BYTES, MAX_TAR_UNCOMPRESSED_BYTES, OsCurlFetcher,
-  OsToolProbe, OsToolsReport, RemoveResult, ToolEntry, ToolStatus, install_all,
-  install_all_for_target, install_spec, install_tool, install_tool_for_target, list_tools,
-  probe_os_tools, remove_tool, update_all, update_spec, update_tool, validate_ca_env_path,
+  BatchInstallReport, CaEnvRejection, Fetcher, InstallOutcome, InstallResult, LocalDirFetcher,
+  MAX_ARCHIVE_BYTES, MAX_BIN_BYTES, MAX_TAR_ENTRIES, MAX_TAR_LIST_BYTES,
+  MAX_TAR_UNCOMPRESSED_BYTES, OsCurlFetcher, OsToolProbe, OsToolsReport, RemoveResult,
+  SkippedArtifact, ToolEntry, ToolStatus, install_all, install_all_for_target, install_spec,
+  install_tool, install_tool_for_target, list_tools, probe_os_tools, remove_tool, update_all,
+  update_spec, update_tool, validate_ca_env_path,
 };
 pub use manifest::{
   ArchiveFormat, ArtifactSpec, LinuxLibc, MANIFEST, ManagedTool, TargetTriple, current_target,

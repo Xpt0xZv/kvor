@@ -646,9 +646,9 @@ fn cross_artifact_distribution_parity_and_workflow_hardening() -> TestResult {
   let root = repo_root();
   let ws_toml = fs::read_to_string(root.join("Cargo.toml"))?;
   let cli_toml = fs::read_to_string(root.join("crates/kvor-cli/Cargo.toml"))?;
-  let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))?;
-  let install_sh = fs::read_to_string(root.join("scripts/install.sh"))?;
-  let install_ps1 = fs::read_to_string(root.join("scripts/install.ps1"))?;
+  let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))?.replace("\r\n", "\n");
+  let install_sh = fs::read_to_string(root.join("scripts/install.sh"))?.replace("\r\n", "\n");
+  let install_ps1 = fs::read_to_string(root.join("scripts/install.ps1"))?.replace("\r\n", "\n");
 
   // 0. License files exist at repo root and are non-empty.
   for lic in ["LICENSE-MIT", "LICENSE-APACHE"] {

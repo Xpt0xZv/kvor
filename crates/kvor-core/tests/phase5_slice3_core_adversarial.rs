@@ -302,7 +302,7 @@ fn astro_tsdk_confinement_rejects_all_escape_shapes_and_allows_internal_pnpm() -
   fs::write(outside.join("node_modules/typescript/lib/typescript.js"), b"// evil")?;
   fs::write(outside.join("node_modules/typescript/lib/tsserverlibrary.js"), b"// evil")?;
 
-  let astro_tool = ResolvedTool { tool: ToolId::AstroLs, executable: PathBuf::from("/opt/astro-ls"), source: ToolSource::SystemPath };
+  let astro_tool = ResolvedTool { tool: ToolId::AstroLs, executable: PathBuf::from("/opt/astro-ls"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
 
   // 1. Escaped `node_modules` directory itself
   let esc_nm = tmp.0.join("esc_nm");
@@ -356,7 +356,7 @@ fn astro_tsdk_confinement_rejects_all_escape_shapes_and_allows_internal_pnpm() -
 
   // 6. Other tools never emit initializationOptions
   for other in [ToolId::Biome, ToolId::Taplo, ToolId::TypeScriptLanguageServer, ToolId::SvelteServer] {
-    let res = ResolvedTool { tool: other, executable: PathBuf::from("/opt/bin"), source: ToolSource::SystemPath };
+    let res = ResolvedTool { tool: other, executable: PathBuf::from("/opt/bin"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     assert!(res.spawn_config("file:///w".into(), tmp.0.join("pnpm_ok")).initialization_options.is_none());
   }
   Ok(())

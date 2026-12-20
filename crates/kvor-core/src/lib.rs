@@ -62,8 +62,9 @@ pub use telemetry::{
     estimate_tokens_bytes, trace_base, with_call_trace,
 };
 pub use toolchain::{
-    DoctorToolReport, ResolvedTool, ToolHealth, ToolId, ToolSource, resolve_tool,
-    resolve_tool_in_dirs, resolve_tools_batch, run_doctor, run_doctor_for_profile,
+    DoctorToolReport, MAX_CMD_SHIM_BYTES, ResolvedTool, ToolHealth, ToolId, ToolSource,
+    parse_npm_cmd_shim, resolve_tool, resolve_tool_in_dirs, resolve_tools_batch, run_doctor,
+    run_doctor_for_profile,
 };
 pub use trust::{
     MAX_CLI_TRUST_ROOTS, MAX_TRUST_HINT_BYTES, MAX_TRUST_ROOTS, MAX_TRUST_STORE_BYTES,

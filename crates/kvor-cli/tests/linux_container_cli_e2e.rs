@@ -362,12 +362,16 @@ fn cli_install_target_musl_and_invalid_triples() -> TestResult {
   let tmp = Tmp::new("target")?;
   let kvor_home = tmp.0.join("kvor_home");
 
-  for musl in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+  for (tool, musl) in [
+    ("taplo", "x86_64-unknown-linux-musl"),
+    ("taplo", "aarch64-unknown-linux-musl"),
+    ("tvek", "aarch64-unknown-linux-musl"),
+  ] {
     let out = clean_env_cmd(bin)
       .env("KVOR_HOME", &kvor_home)
-      .args(["install", "ruff", "--target", musl, "--json"])
+      .args(["install", tool, "--target", musl, "--json"])
       .output()?;
-    assert_eq!(out.status.code(), Some(2), "musl={musl}");
+    assert_eq!(out.status.code(), Some(2), "tool={tool} musl={musl}");
     let j = parse_json_bytes(&out.stdout)?;
     assert_eq!(j.get("code").and_then(JsonValue::as_str), Some("unsupported_target_libc"));
     let msg = j.get("message").and_then(JsonValue::as_str).unwrap_or("");

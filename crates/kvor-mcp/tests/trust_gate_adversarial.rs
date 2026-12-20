@@ -886,7 +886,7 @@ fn validate_edit_and_apply_safe_fixes_refuse_every_spelling_of_kvor_state_paths(
 // ---------------------------------------------------------------------------------------------------------------
 
 fn hardened_cfg(tool: ToolId, exe: &Path) -> LspSpawnConfig {
-    ResolvedTool { tool, executable: exe.to_path_buf(), source: ToolSource::SystemPath }
+    ResolvedTool { tool, executable: exe.to_path_buf(), prefix_args: Vec::new(), source: ToolSource::SystemPath }
         .spawn_config("file:///qa".to_owned(), std::env::temp_dir())
 }
 

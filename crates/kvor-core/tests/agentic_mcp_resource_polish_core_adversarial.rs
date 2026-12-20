@@ -406,7 +406,7 @@ fn cooperative_lsp_config_and_tiered_rpc_timeouts() -> TestResult {
     let ws = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
 
     // rust-analyzer default: numThreads + cargo.targetDir=true, heavy_rpc_timeout=15s
-    let ra = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), source: ToolSource::SystemPath };
+    let ra = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     let ra_cfg = ra.spawn_config("file:///w".into(), ws.clone());
     assert_eq!(ra_cfg.rpc_timeout, Duration::from_secs(5));
     assert_eq!(ra_cfg.heavy_rpc_timeout, Duration::from_secs(15));
@@ -415,7 +415,7 @@ fn cooperative_lsp_config_and_tiered_rpc_timeouts() -> TestResult {
     assert_eq!(opts.get("cargo").and_then(|c| c.get("targetDir")).and_then(JsonValue::as_bool), Some(true));
 
     // gopls when GOMAXPROCS is unset -> sets GOMAXPROCS, heavy_rpc_timeout=15s
-    let go = ResolvedTool { tool: ToolId::Gopls, executable: PathBuf::from("/opt/gopls"), source: ToolSource::SystemPath };
+    let go = ResolvedTool { tool: ToolId::Gopls, executable: PathBuf::from("/opt/gopls"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     let go_cfg = go.spawn_config("file:///w".into(), ws.clone());
     assert_eq!(go_cfg.heavy_rpc_timeout, Duration::from_secs(15));
     assert!(
@@ -424,18 +424,18 @@ fn cooperative_lsp_config_and_tiered_rpc_timeouts() -> TestResult {
     );
 
     // weight-1 keeps 5s heavy_rpc_timeout
-    let tv = ResolvedTool { tool: ToolId::Tvek, executable: PathBuf::from("/opt/tvek"), source: ToolSource::SystemPath };
+    let tv = ResolvedTool { tool: ToolId::Tvek, executable: PathBuf::from("/opt/tvek"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     assert_eq!(tv.spawn_config("file:///w".into(), ws).heavy_rpc_timeout, Duration::from_secs(5));
     return Ok(());
   }
   if std::env::var_os(ENV_SPAWN_CFG_CHILD).as_deref() == Some(std::ffi::OsStr::new("2")) {
     let ws = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let ra = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), source: ToolSource::SystemPath };
+    let ra = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     let opts = ra.spawn_config("file:///w".into(), ws.clone()).initialization_options.ok_or("missing opts")?;
     assert!(opts.get("numThreads").is_some());
     assert!(opts.get("cargo").is_none(), "KVOR_RA_SHARED_TARGET_DIR=1 must omit cargo.targetDir");
 
-    let go = ResolvedTool { tool: ToolId::Gopls, executable: PathBuf::from("/opt/gopls"), source: ToolSource::SystemPath };
+    let go = ResolvedTool { tool: ToolId::Gopls, executable: PathBuf::from("/opt/gopls"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     let go_cfg = go.spawn_config("file:///w".into(), ws);
     assert!(!go_cfg.env_set.iter().any(|(k, _)| k == "GOMAXPROCS"), "existing GOMAXPROCS must be respected");
     return Ok(());

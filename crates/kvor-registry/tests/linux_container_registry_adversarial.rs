@@ -250,17 +250,36 @@ fn target_triples_and_all_musl_tools_fail_closed() -> TestResult {
     assert_eq!(TargetTriple::parse(bad), None, "must reject target {bad:?}");
   }
 
-  for tool in ManagedTool::ALL {
-    for musl in [TargetTriple::X86_64UnknownLinuxMusl, TargetTriple::Aarch64UnknownLinuxMusl] {
-      assert!(matches!(
-        lookup_artifact_for_target(tool, musl),
-        Err(RegistryError::UnsupportedTargetLibc { tool: t, target }) if t == tool && target == musl.as_str()
-      ));
-      assert!(matches!(
-        install_tool_for_target(&kvor, tool, musl, false, &fetcher),
-        Err(RegistryError::UnsupportedTargetLibc { tool: t, target }) if t == tool && target == musl.as_str()
-      ));
-    }
+  let pinned_musl = [
+    (ManagedTool::Tvek, TargetTriple::X86_64UnknownLinuxMusl),
+    (ManagedTool::Svol, TargetTriple::Aarch64UnknownLinuxMusl),
+    (ManagedTool::Svol, TargetTriple::X86_64UnknownLinuxMusl),
+    (ManagedTool::Ruff, TargetTriple::Aarch64UnknownLinuxMusl),
+    (ManagedTool::Ruff, TargetTriple::X86_64UnknownLinuxMusl),
+    (ManagedTool::Ty, TargetTriple::Aarch64UnknownLinuxMusl),
+    (ManagedTool::Ty, TargetTriple::X86_64UnknownLinuxMusl),
+    (ManagedTool::Biome, TargetTriple::Aarch64UnknownLinuxMusl),
+    (ManagedTool::Biome, TargetTriple::X86_64UnknownLinuxMusl),
+  ];
+  for (tool, musl) in pinned_musl {
+    assert!(
+      lookup_artifact_for_target(tool, musl).is_ok(),
+      "expected verified musl pin for ({tool:?}, {musl:?})"
+    );
+  }
+  for (tool, musl) in [
+    (ManagedTool::Tvek, TargetTriple::Aarch64UnknownLinuxMusl),
+    (ManagedTool::Taplo, TargetTriple::X86_64UnknownLinuxMusl),
+    (ManagedTool::Taplo, TargetTriple::Aarch64UnknownLinuxMusl),
+  ] {
+    assert!(matches!(
+      lookup_artifact_for_target(tool, musl),
+      Err(RegistryError::UnsupportedTargetLibc { tool: t, target }) if t == tool && target == musl.as_str()
+    ));
+    assert!(matches!(
+      install_tool_for_target(&kvor, tool, musl, false, &fetcher),
+      Err(RegistryError::UnsupportedTargetLibc { tool: t, target }) if t == tool && target == musl.as_str()
+    ));
   }
   assert_eq!(fetcher.calls.get(), 0, "musl fail-closed must never invoke fetcher");
   Ok(())

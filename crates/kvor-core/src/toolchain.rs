@@ -148,6 +148,12 @@ impl ToolId {
     }
   }
 
+  /// Returns `true` for the Node.js-based language servers (`typescript-language-server`, `svelteserver`, `astro-ls`).
+  #[must_use]
+  pub const fn is_node_lsp(self) -> bool {
+    matches!(self, Self::TypeScriptLanguageServer | Self::SvelteServer | Self::AstroLs)
+  }
+
   /// Environment hardening applied to every spawn of this server, regardless of trust: `(set, remove)`.
   #[must_use]
   pub const fn spawn_env(self) -> (&'static [(&'static str, &'static str)], &'static [&'static str]) {
@@ -209,11 +215,31 @@ pub enum ToolSource { KvorBin, SystemPath }
 impl ToolSource { #[must_use] pub const fn as_str(self) -> &'static str { match self { Self::KvorBin => "~/.kvor/bin", Self::SystemPath => "$PATH" } } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedTool { pub tool: ToolId, pub executable: PathBuf, pub source: ToolSource }
+pub struct ResolvedTool {
+  pub tool: ToolId,
+  pub executable: PathBuf,
+  pub prefix_args: Vec<String>,
+  pub source: ToolSource,
+}
 impl ResolvedTool {
   #[must_use]
   pub fn lsp_args(&self) -> Vec<String> {
-    self.tool.default_lsp_args().iter().map(|&a| a.to_owned()).collect()
+    self
+      .prefix_args
+      .iter()
+      .cloned()
+      .chain(self.tool.default_lsp_args().iter().map(|&a| a.to_owned()))
+      .collect()
+  }
+
+  #[must_use]
+  pub fn version_args(&self) -> Vec<String> {
+    self
+      .prefix_args
+      .iter()
+      .cloned()
+      .chain(self.tool.version_args().iter().map(|&a| a.to_owned()))
+      .collect()
   }
 
   /// Spawn configuration for this tool rooted at `subroot`, with [`ToolId::spawn_env`],
@@ -305,14 +331,22 @@ pub struct DoctorToolReport {
   pub executable: Option<PathBuf>,
   pub source: Option<ToolSource>,
   pub version: Option<String>,
-  pub lsp_args: &'static [&'static str],
+  pub lsp_args: Vec<String>,
   pub languages: &'static str,
   pub workspace_active: Option<bool>,
 }
 impl DoctorToolReport {
   #[must_use]
   pub fn to_json(&self) -> JsonValue {
-    let cmd_a = std::iter::once(self.tool.bin_name()).chain(self.lsp_args.iter().copied()).map(JsonValue::from).collect();
+    let head = if self.lsp_args.len() > self.tool.default_lsp_args().len() {
+      self.executable.as_ref().map_or_else(|| self.tool.bin_name().to_owned(), |p| p.display().to_string())
+    } else {
+      self.tool.bin_name().to_owned()
+    };
+    let cmd_a = std::iter::once(head)
+      .chain(self.lsp_args.iter().cloned())
+      .map(JsonValue::from)
+      .collect();
     let mut fields = vec![
       ("tool".to_owned(), self.tool.bin_name().into()),
       ("installed".to_owned(), self.installed.into()),
@@ -343,9 +377,28 @@ pub fn resolve_tool(tool: ToolId) -> Option<ResolvedTool> {
 #[must_use]
 pub fn resolve_tool_in_dirs(tool: ToolId, kvor_bin: Option<&Path>, dirs: &[PathBuf]) -> Option<ResolvedTool> {
   if let Some(exe) = kvor_bin.and_then(|d| probe_kvor_bin_dir(d, tool.bin_name())) {
-    return Some(ResolvedTool { tool, executable: exe, source: ToolSource::KvorBin });
+    return Some(ResolvedTool { tool, executable: exe, prefix_args: Vec::new(), source: ToolSource::KvorBin });
   }
-  dirs.iter().find_map(|d| probe_dir(d, tool.bin_name()).map(|exe| ResolvedTool { tool, executable: exe, source: ToolSource::SystemPath }))
+  dirs.iter().find_map(|d| {
+    let canon_dir = canonicalize_clean_dir(d)?;
+    if let Some(exe) = probe_canonical_dir(&canon_dir, tool.bin_name()) {
+      return Some(ResolvedTool { tool, executable: exe, prefix_args: Vec::new(), source: ToolSource::SystemPath });
+    }
+    if cfg!(windows)
+      && tool.is_node_lsp()
+      && let Some(entry) = resolve_node_cmd_shim_in_dir(&canon_dir, tool.bin_name())
+      && let Some(node_exe) = probe_canonical_dir(&canon_dir, "node")
+        .or_else(|| dirs.iter().find_map(|nd| probe_dir(nd, "node")))
+    {
+      return Some(ResolvedTool {
+        tool,
+        executable: node_exe,
+        prefix_args: vec![entry],
+        source: ToolSource::SystemPath,
+      });
+    }
+    None
+  })
 }
 
 fn canonical_search_dirs() -> (Option<PathBuf>, Vec<PathBuf>) {
@@ -409,12 +462,12 @@ fn run_doctor_impl(profile: Option<&WorkspaceProfile>) -> Vec<DoctorToolReport> 
                 executable: None,
                 source: None,
                 version: None,
-                lsp_args: t.default_lsp_args(),
+                lsp_args: t.default_lsp_args().iter().map(|&a| a.to_owned()).collect(),
                 languages: t.languages_label(),
                 workspace_active,
               },
               Some(r) => {
-                let (status, version, exec_error) = match probe_tool_version(t, &r.executable) {
+                let (status, version, exec_error) = match probe_tool_version(&r) {
                   VersionProbe::Ok(ver) => (ToolHealth::Ok, Some(ver), None),
                   VersionProbe::ExecFailed(err) => (ToolHealth::ExecFailed, None, Some(err)),
                 };
@@ -423,10 +476,10 @@ fn run_doctor_impl(profile: Option<&WorkspaceProfile>) -> Vec<DoctorToolReport> 
                   installed: true,
                   status,
                   exec_error,
+                  lsp_args: r.lsp_args(),
                   executable: Some(r.executable),
                   source: Some(r.source),
                   version,
-                  lsp_args: t.default_lsp_args(),
                   languages: t.languages_label(),
                   workspace_active,
                 }
@@ -512,11 +565,206 @@ pub(crate) fn is_clean_abs_path(p: &Path) -> bool {
 /// The link target must canonicalise to a clean absolute path naming a regular executable file (an `.exe` on
 /// Windows). For `kvor_bin`, both directory and executable must be non-symlinks, non-group/world-writable,
 /// and owner-verified on Unix.
+/// Maximum byte size accepted when reading a Windows npm/pnpm `.cmd` shim.
+pub const MAX_CMD_SHIM_BYTES: usize = 8192;
+
+const NPM_CMD_BOILERPLATE_PREFIX: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% & ";
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+  if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    Some(&s[prefix.len()..])
+  } else {
+    None
+  }
+}
+
+fn is_pathext_line(s: &str) -> bool {
+  let Some(rest) = strip_prefix_ascii_ci(s, "set") else { return false };
+  let rest = rest.trim_start_matches([' ', '\t']);
+  if rest.len() == s.len().saturating_sub(3) {
+    return false;
+  }
+  rest.eq_ignore_ascii_case("PATHEXT=%PATHEXT:;.JS;=;%")
+    || rest.eq_ignore_ascii_case("\"PATHEXT=%PATHEXT:;.JS;=;%\"")
+}
+
+fn match_node_cmd_prefix(line: &str) -> Option<&str> {
+  const PREFIXES: [&str; 10] = [
+    "\"%_prog%\"",
+    "%_prog%",
+    "\"%~dp0\\node.exe\"",
+    "\"%dp0%\\node.exe\"",
+    "\"%~dp0/node.exe\"",
+    "\"%dp0%/node.exe\"",
+    "\"node.exe\"",
+    "\"node\"",
+    "node.exe",
+    "node",
+  ];
+  for prefix in PREFIXES {
+    if let Some(after) = strip_prefix_ascii_ci(line, prefix) {
+      let trimmed = after.trim_start_matches([' ', '\t']);
+      if trimmed.len() < after.len() {
+        return Some(trimmed);
+      }
+    }
+  }
+  None
+}
+
+fn is_forbidden_shim_path_char(c: char) -> bool {
+  matches!(
+    c,
+    '&' | '|' | ';' | '<' | '>' | '^' | '!' | '`' | '%' | '$' | '(' | ')' | '"' | '\'' | '\r' | '\n' | ':'
+  ) || c.is_control()
+}
+
+fn has_node_script_extension(target: &Path) -> bool {
+  target.extension().is_some_and(|e| {
+    e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs") || e.eq_ignore_ascii_case("cjs")
+  })
+}
+
+fn validate_shim_entrypoint(raw: &str) -> Option<PathBuf> {
+  let rel = strip_prefix_ascii_ci(raw, "%dp0%\\")
+    .or_else(|| strip_prefix_ascii_ci(raw, "%~dp0\\"))?;
+  if rel.is_empty()
+    || rel.starts_with(['/', '\\'])
+    || rel.ends_with(['/', '\\'])
+    || rel.chars().any(is_forbidden_shim_path_char)
+  {
+    return None;
+  }
+  let mut parts = rel.split(['\\', '/']);
+  let first = parts.next()?;
+  if !first.eq_ignore_ascii_case("node_modules") {
+    return None;
+  }
+  let mut out = PathBuf::from(first);
+  let mut count = 1usize;
+  for seg in parts {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with([' ', '.']) {
+      return None;
+    }
+    out.push(seg);
+    count = count.saturating_add(1);
+  }
+  if count < 2
+    || out
+      .components()
+      .any(|c| matches!(c, Component::ParentDir | Component::CurDir | Component::Prefix(_) | Component::RootDir))
+    || !has_node_script_extension(&out)
+  {
+    return None;
+  }
+  Some(out)
+}
+
+/// Parses a Windows npm/pnpm `.cmd` shim in pure safe Rust without spawning `cmd.exe`,
+/// returning the validated relative `node_modules/.../*.{js,mjs,cjs}` entrypoint path.
+#[must_use]
+pub fn parse_npm_cmd_shim(content: &str) -> Option<PathBuf> {
+  if content.is_empty() || content.len() > MAX_CMD_SHIM_BYTES {
+    return None;
+  }
+  if content.bytes().any(|b| b == 0 || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')) || b == 0x7F) {
+    return None;
+  }
+  let mut found: Option<PathBuf> = None;
+  for raw_line in content.lines() {
+    if raw_line.contains('\r') {
+      return None;
+    }
+    let line = raw_line.trim_matches(|c: char| matches!(c, ' ' | '\t'));
+    if line.is_empty() {
+      continue;
+    }
+    let no_at = line.strip_prefix('@').unwrap_or(line);
+    if is_pathext_line(no_at) {
+      continue;
+    }
+    let cmd_line = strip_prefix_ascii_ci(no_at, NPM_CMD_BOILERPLATE_PREFIX).unwrap_or(no_at);
+    if cmd_line.chars().any(|c| matches!(c, '&' | '|' | ';' | '<' | '>' | '^' | '!')) {
+      return None;
+    }
+    let Some(after_cmd) = match_node_cmd_prefix(cmd_line) else {
+      continue;
+    };
+    let (raw_entry, rest) = if let Some(inner) = after_cmd.strip_prefix('"') {
+      inner.split_once('"')?
+    } else {
+      after_cmd
+        .find([' ', '\t'])
+        .map_or((after_cmd, ""), |idx| (&after_cmd[..idx], &after_cmd[idx..]))
+    };
+    let trailing = rest.trim_matches(|c: char| matches!(c, ' ' | '\t'));
+    if !trailing.is_empty() && trailing != "%*" {
+      return None;
+    }
+    let candidate = validate_shim_entrypoint(raw_entry)?;
+    match &found {
+      None => found = Some(candidate),
+      Some(prev) if prev == &candidate => {}
+      Some(_) => return None,
+    }
+  }
+  found
+}
+
+fn resolve_node_cmd_shim_in_dir(canon_dir: &Path, bin: &str) -> Option<String> {
+  let shim_path = canon_dir.join(format!("{bin}.cmd"));
+  let file = fs::File::open(&shim_path).ok()?;
+  let meta = file.metadata().ok()?;
+  if !meta.is_file() || meta.len() > MAX_CMD_SHIM_BYTES as u64 {
+    return None;
+  }
+  let cap = usize::try_from(meta.len()).unwrap_or(0).min(MAX_CMD_SHIM_BYTES);
+  let mut buf = Vec::with_capacity(cap);
+  file.take((MAX_CMD_SHIM_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+  if buf.len() > MAX_CMD_SHIM_BYTES {
+    return None;
+  }
+  let text = std::str::from_utf8(&buf).ok()?;
+  let rel = parse_npm_cmd_shim(text)?;
+
+  let canon_node_modules = strip_windows_verbatim_prefix(&fs::canonicalize(canon_dir.join("node_modules")).ok()?);
+  if !is_clean_abs_path(&canon_node_modules) || !canon_node_modules.starts_with(canon_dir) {
+    return None;
+  }
+  let canon_entry = strip_windows_verbatim_prefix(&fs::canonicalize(canon_dir.join(&rel)).ok()?);
+  if !is_clean_abs_path(&canon_entry)
+    || !canon_entry.starts_with(&canon_node_modules)
+    || !has_node_script_extension(&canon_entry)
+    || !fs::metadata(&canon_entry).is_ok_and(|m| m.is_file())
+  {
+    return None;
+  }
+  canon_entry.to_str().map(str::to_owned)
+}
+
 fn resolve_tool_in_canonical_dirs(tool: ToolId, kvor_bin: Option<&Path>, dirs: &[PathBuf]) -> Option<ResolvedTool> {
   if let Some(exe) = kvor_bin.and_then(|d| probe_canonical_kvor_bin_dir(d, tool.bin_name())) {
-    return Some(ResolvedTool { tool, executable: exe, source: ToolSource::KvorBin });
+    return Some(ResolvedTool { tool, executable: exe, prefix_args: Vec::new(), source: ToolSource::KvorBin });
   }
-  dirs.iter().find_map(|d| probe_canonical_dir(d, tool.bin_name()).map(|exe| ResolvedTool { tool, executable: exe, source: ToolSource::SystemPath }))
+  dirs.iter().find_map(|d| {
+    if let Some(exe) = probe_canonical_dir(d, tool.bin_name()) {
+      return Some(ResolvedTool { tool, executable: exe, prefix_args: Vec::new(), source: ToolSource::SystemPath });
+    }
+    if cfg!(windows)
+      && tool.is_node_lsp()
+      && let Some(entry) = resolve_node_cmd_shim_in_dir(d, tool.bin_name())
+      && let Some(node_exe) = probe_canonical_dir(d, "node")
+        .or_else(|| dirs.iter().find_map(|nd| probe_canonical_dir(nd, "node")))
+    {
+      return Some(ResolvedTool {
+        tool,
+        executable: node_exe,
+        prefix_args: vec![entry],
+        source: ToolSource::SystemPath,
+      });
+    }
+    None
+  })
 }
 
 fn probe_kvor_bin_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
@@ -568,19 +816,19 @@ enum VersionProbe {
   ExecFailed(String),
 }
 
-fn probe_tool_version(tool: ToolId, exe: &Path) -> VersionProbe {
-  if !exe.is_absolute() {
+fn probe_tool_version(resolved: &ResolvedTool) -> VersionProbe {
+  if !resolved.executable.is_absolute() {
     return VersionProbe::ExecFailed("executable path is not absolute".into());
   }
-  let mut cmd = Command::new(exe);
+  let mut cmd = Command::new(&resolved.executable);
   cmd
-    .args(tool.version_args())
+    .args(resolved.version_args())
     .current_dir(std::env::temp_dir())
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
   scrub_command_env(&mut cmd);
-  let (env_set, env_remove) = tool.spawn_env();
+  let (env_set, env_remove) = resolved.tool.spawn_env();
   apply_env_overrides(&mut cmd, env_set, env_remove);
   let mut ch = match cmd.spawn() {
     Ok(child) => child,
@@ -724,7 +972,7 @@ mod tests {
     assert_eq!(gated, vec![ToolId::RustAnalyzer, ToolId::TypeScriptLanguageServer, ToolId::SvelteServer, ToolId::AstroLs]);
 
     let command_for = |tool: ToolId| {
-      let resolved = ResolvedTool { tool, executable: PathBuf::from("/opt/lsp/bin"), source: ToolSource::SystemPath };
+      let resolved = ResolvedTool { tool, executable: PathBuf::from("/opt/lsp/bin"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
       kvor_lsp::LspServerHandle::build_command(&resolved.spawn_config("file:///w".into(), std::env::temp_dir()))
     };
     let gopls = command_for(ToolId::Gopls);
@@ -758,7 +1006,7 @@ mod tests {
     fs::write(outside.join("typescript.js"), b"// outside")?;
 
     // Missing tsserverlibrary.js / typescript.js -> None
-    let resolved_astro = ResolvedTool { tool: ToolId::AstroLs, executable: PathBuf::from("/opt/astro-ls"), source: ToolSource::SystemPath };
+    let resolved_astro = ResolvedTool { tool: ToolId::AstroLs, executable: PathBuf::from("/opt/astro-ls"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     assert!(resolved_astro.spawn_config("file:///w".into(), sub.clone()).initialization_options.is_none());
 
     // Valid typescript.js inside subroot -> attached
@@ -773,7 +1021,7 @@ mod tests {
     assert!(Path::new(tsdk_val).ends_with(Path::new("node_modules/typescript/lib")));
 
     // Non-AstroLs never attaches initializationOptions
-    let resolved_ts = ResolvedTool { tool: ToolId::TypeScriptLanguageServer, executable: PathBuf::from("/opt/tsls"), source: ToolSource::SystemPath };
+    let resolved_ts = ResolvedTool { tool: ToolId::TypeScriptLanguageServer, executable: PathBuf::from("/opt/tsls"), prefix_args: Vec::new(), source: ToolSource::SystemPath };
     assert!(resolved_ts.spawn_config("file:///w".into(), sub.clone()).initialization_options.is_none());
 
     // Symlink escape on node_modules/typescript/lib -> rejected (None)
@@ -866,15 +1114,22 @@ mod tests {
     let temp = std::env::temp_dir().join(format!("kv-tc-probe-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&temp)?;
 
+    let resolved_ruff = |exe: &Path| ResolvedTool {
+      tool: ToolId::Ruff,
+      executable: exe.to_path_buf(),
+      prefix_args: Vec::new(),
+      source: ToolSource::SystemPath,
+    };
+
     // Missing executable -> spawn failure detail
     let missing = temp.join("does-not-exist");
-    match probe_tool_version(ToolId::Ruff, &missing) {
+    match probe_tool_version(&resolved_ruff(&missing)) {
       VersionProbe::ExecFailed(msg) => assert!(msg.contains("spawn failed"), "got {msg}"),
       VersionProbe::Ok(v) => return Err(format!("expected ExecFailed, got Ok({v})").into()),
     }
 
     // Relative path rejected
-    assert!(matches!(probe_tool_version(ToolId::Ruff, Path::new("ruff")), VersionProbe::ExecFailed(_)));
+    assert!(matches!(probe_tool_version(&resolved_ruff(Path::new("ruff"))), VersionProbe::ExecFailed(_)));
 
     // Broken stub returning non-zero exit with ANSI + bidi stderr -> sanitized & bounded
     #[cfg(unix)]
@@ -883,7 +1138,7 @@ mod tests {
       let stub = temp.join("broken_stub");
       fs::write(&stub, "#!/bin/sh\nprintf '\\033[31m\\342\\200\\256missing ld-linux\\033[0m\\n' >&2\nexit 127\n")?;
       fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
-      match probe_tool_version(ToolId::Ruff, &stub) {
+      match probe_tool_version(&resolved_ruff(&stub)) {
         VersionProbe::ExecFailed(msg) => {
           assert_eq!(msg, "[31mmissing ld-linux[0m");
           assert!(msg.len() <= 256);
@@ -896,7 +1151,7 @@ mod tests {
       let stub = temp.join("broken_stub.cmd");
       let ps_err = "[Console]::Error.WriteLine([char]27 + '[31m' + [char]0x202E + 'missing dll' + [char]27 + '[0m'); exit 127";
       fs::write(&stub, format!("@echo off\r\npowershell -NoProfile -Command \"{ps_err}\"\r\n"))?;
-      match probe_tool_version(ToolId::Ruff, &stub) {
+      match probe_tool_version(&resolved_ruff(&stub)) {
         VersionProbe::ExecFailed(msg) => {
           assert_eq!(msg, "[31mmissing dll[0m");
           assert!(msg.len() <= 256);
@@ -918,7 +1173,7 @@ mod tests {
       executable: Some(missing),
       source: Some(ToolSource::SystemPath),
       version: None,
-      lsp_args: ToolId::Ruff.default_lsp_args(),
+      lsp_args: ToolId::Ruff.default_lsp_args().iter().map(|&a| a.to_owned()).collect(),
       languages: ToolId::Ruff.languages_label(),
       workspace_active: None,
     };
@@ -1039,13 +1294,13 @@ mod tests {
     assert_eq!(ra_shared.get("numThreads").and_then(JsonValue::as_u64), Some(1));
     assert!(ra_shared.get("cargo").is_none());
 
-    let ra_cfg = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), source: ToolSource::SystemPath }
+    let ra_cfg = ResolvedTool { tool: ToolId::RustAnalyzer, executable: PathBuf::from("/opt/ra"), prefix_args: Vec::new(), source: ToolSource::SystemPath }
       .spawn_config("file:///w".into(), std::env::temp_dir());
     assert_eq!(ra_cfg.rpc_timeout, Duration::from_secs(5));
     assert_eq!(ra_cfg.heavy_rpc_timeout, Duration::from_secs(15));
     assert!(ra_cfg.initialization_options.is_some());
 
-    let ruff_cfg = ResolvedTool { tool: ToolId::Ruff, executable: PathBuf::from("/opt/ruff"), source: ToolSource::SystemPath }
+    let ruff_cfg = ResolvedTool { tool: ToolId::Ruff, executable: PathBuf::from("/opt/ruff"), prefix_args: Vec::new(), source: ToolSource::SystemPath }
       .spawn_config("file:///w".into(), std::env::temp_dir());
     assert_eq!(ruff_cfg.rpc_timeout, Duration::from_secs(5));
     assert_eq!(ruff_cfg.heavy_rpc_timeout, Duration::from_secs(5));
@@ -1101,8 +1356,223 @@ mod tests {
       p
     };
 
-    assert_eq!(probe_tool_version(ToolId::Gopls, &stub), VersionProbe::Ok("version".into()));
-    assert_eq!(probe_tool_version(ToolId::Ruff, &stub), VersionProbe::Ok("--version".into()));
+    assert_eq!(
+      probe_tool_version(&ResolvedTool { tool: ToolId::Gopls, executable: stub.clone(), prefix_args: Vec::new(), source: ToolSource::SystemPath }),
+      VersionProbe::Ok("version".into())
+    );
+    assert_eq!(
+      probe_tool_version(&ResolvedTool { tool: ToolId::Ruff, executable: stub, prefix_args: Vec::new(), source: ToolSource::SystemPath }),
+      VersionProbe::Ok("--version".into())
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+    Ok(())
+  }
+
+  #[test]
+  fn parse_npm_cmd_shim_accepts_npm_pnpm_and_rejects_injection_and_traversal() {
+    // 1. Modern npm global shim (with exact boilerplate prefix and %dp0%\)
+    let npm_modern = "\
+@ECHO off\r\n\
+GOTO start\r\n\
+:find_dp0\r\n\
+SET dp0=%~dp0\r\n\
+EXIT /b\r\n\
+:start\r\n\
+SETLOCAL\r\n\
+CALL :find_dp0\r\n\
+IF EXIST \"%dp0%\\node.exe\" (\r\n\
+  SET \"_prog=%dp0%\\node.exe\"\r\n\
+) ELSE (\r\n\
+  SET \"_prog=node\"\r\n\
+  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+)\r\n\
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\typescript-language-server\\lib\\cli.mjs\" %*\r\n";
+    let expected_ts: PathBuf = ["node_modules", "typescript-language-server", "lib", "cli.mjs"].into_iter().collect();
+    assert_eq!(parse_npm_cmd_shim(npm_modern), Some(expected_ts));
+
+    // 2. Classic npm / pnpm shim with matching IF/ELSE branches (%~dp0\)
+    let npm_classic = "\
+@SETLOCAL\r\n\
+@IF EXIST \"%~dp0\\node.exe\" (\r\n\
+  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\@astrojs\\language-server\\bin\\nodeServer.js\" %*\r\n\
+) ELSE (\r\n\
+  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+  node  \"%~dp0\\node_modules\\@astrojs\\language-server\\bin\\nodeServer.js\" %*\r\n\
+)\r\n";
+    let expected_astro: PathBuf = ["node_modules", "@astrojs", "language-server", "bin", "nodeServer.js"].into_iter().collect();
+    assert_eq!(parse_npm_cmd_shim(npm_classic), Some(expected_astro));
+
+    // 3. pnpm internal .pnpm layout inside node_modules (no `..`) + .cjs extension
+    let pnpm_internal = "node \"%dp0%\\node_modules\\.pnpm\\svelte-language-server@0.17.0\\node_modules\\svelte-language-server\\bin\\server.cjs\" %*\r\n";
+    let expected_svelte: PathBuf = [
+      "node_modules", ".pnpm", "svelte-language-server@0.17.0", "node_modules",
+      "svelte-language-server", "bin", "server.cjs",
+    ].into_iter().collect();
+    assert_eq!(parse_npm_cmd_shim(pnpm_internal), Some(expected_svelte));
+
+    // 4. Case-insensitive anchor and node executable + no trailing %*
+    let ci_shim = "NODE.EXE \"%DP0%\\NODE_MODULES\\svelte-language-server\\bin\\server.js\"\n";
+    let expected_ci: PathBuf = ["NODE_MODULES", "svelte-language-server", "bin", "server.js"].into_iter().collect();
+    assert_eq!(parse_npm_cmd_shim(ci_shim), Some(expected_ci));
+
+    // 5. Reject oversized, empty, NUL, bare CR, injection, traversal, non-node_modules, bad ext, conflicting branches
+    let oversized = format!("node \"%dp0%\\node_modules\\a\\b.js\" %*\n{}", " ".repeat(MAX_CMD_SHIM_BYTES));
+    assert!(parse_npm_cmd_shim(&oversized).is_none());
+    for bad in [
+      "",
+      "node \"%dp0%\\node_modules\\a\\b.js\0\" %*",
+      "node \"%dp0%\\node_modules\\a\\b.js\" %*\rnode \"%dp0%\\node_modules\\a\\b.js\" %*",
+      "node \"%dp0%\\node_modules\\a\\b.js\" & calc.exe",
+      "node \"%dp0%\\node_modules\\a\\b.js\" | evil.exe",
+      "node \"%dp0%\\node_modules\\a\\b.js\" ^& calc.exe",
+      "node \"%dp0%\\node_modules\\a\\b.js\" --require evil.js",
+      "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" \"%dp0%\\node_modules\\a\\b.js\" %* & calc.exe",
+      "node \"%dp0%\\..\\global\\5\\node_modules\\pkg\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg\\..\\..\\evil.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg\\.\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\\\pkg\\cli.js\" %*",
+      "node \"%dp0%\\other\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg\\cli.exe\" %*",
+      "node \"%dp0%\\node_modules\\pkg\\cli.bat\" %*",
+      "node \"C:\\npm\\node_modules\\pkg\\cli.js\" %*",
+      "node \"\\\\server\\share\\node_modules\\pkg\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg:ads\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg%VAR%\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg$foo\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg`id`\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg(1)\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg'a'\\cli.js\" %*",
+      "node \"%dp0%\\node_modules\\pkg\\cli.js\" %*\nSET X=1 & calc.exe\n",
+      "\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\pkg\\a.js\" %*\nnode \"%~dp0\\node_modules\\pkg\\b.js\" %*\n",
+    ] {
+      assert!(parse_npm_cmd_shim(bad).is_none(), "must reject shim: {bad:?}");
+    }
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn cmd_shim_confinement_prefix_args_and_platform_scope() -> Result<(), Box<dyn std::error::Error>> {
+    // prefix_args always precede default_lsp_args and version_args
+    let resolved = ResolvedTool {
+      tool: ToolId::TypeScriptLanguageServer,
+      executable: PathBuf::from("/opt/node/node.exe"),
+      prefix_args: vec!["/opt/npm/node_modules/ts/cli.mjs".into()],
+      source: ToolSource::SystemPath,
+    };
+    assert_eq!(resolved.lsp_args(), vec!["/opt/npm/node_modules/ts/cli.mjs", "--stdio"]);
+    assert_eq!(resolved.version_args(), vec!["/opt/npm/node_modules/ts/cli.mjs", "--version"]);
+    let rep = DoctorToolReport {
+      tool: ToolId::TypeScriptLanguageServer,
+      installed: true,
+      status: ToolHealth::Ok,
+      exec_error: None,
+      executable: Some(PathBuf::from("/opt/node/node.exe")),
+      source: Some(ToolSource::SystemPath),
+      version: Some("4.3.3".into()),
+      lsp_args: resolved.lsp_args(),
+      languages: ToolId::TypeScriptLanguageServer.languages_label(),
+      workspace_active: None,
+    };
+    assert_eq!(
+      rep.to_json().get("lsp_command").and_then(JsonValue::as_array),
+      Some(
+        &[
+          JsonValue::from("/opt/node/node.exe"),
+          JsonValue::from("/opt/npm/node_modules/ts/cli.mjs"),
+          JsonValue::from("--stdio"),
+        ][..]
+      )
+    );
+
+    assert!(ToolId::TypeScriptLanguageServer.is_node_lsp());
+    assert!(ToolId::SvelteServer.is_node_lsp());
+    assert!(ToolId::AstroLs.is_node_lsp());
+    for non_node in [
+      ToolId::Tvek, ToolId::Svol, ToolId::Ruff, ToolId::Ty,
+      ToolId::RustAnalyzer, ToolId::Gopls, ToolId::Biome, ToolId::Taplo,
+    ] {
+      assert!(!non_node.is_node_lsp());
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temp = std::env::temp_dir().join(format!("kv-tc-shim-{}-{nonce}", std::process::id()));
+    let shim_dir = temp.join("npm");
+    let outside = temp.join("outside");
+    let entry_dir = shim_dir.join("node_modules/typescript-language-server/lib");
+    fs::create_dir_all(&entry_dir)?;
+    fs::create_dir_all(&outside)?;
+    let entry_file = entry_dir.join("cli.mjs");
+    fs::write(&entry_file, b"// tsls")?;
+    fs::write(outside.join("evil.js"), b"// evil")?;
+    let canon_shim_dir = canonicalize_clean_dir(&shim_dir).ok_or("canon shim_dir")?;
+
+    let valid_shim = "node \"%dp0%\\node_modules\\typescript-language-server\\lib\\cli.mjs\" %*\r\n";
+    fs::write(shim_dir.join("typescript-language-server.cmd"), valid_shim)?;
+    let found = resolve_node_cmd_shim_in_dir(&canon_shim_dir, "typescript-language-server")
+      .ok_or("expected confined entrypoint")?;
+    assert!(Path::new(&found).ends_with(Path::new("node_modules/typescript-language-server/lib/cli.mjs")));
+
+    // Oversized .cmd shim rejected by bounded reader
+    fs::write(shim_dir.join("oversized.cmd"), format!("{valid_shim}{}", " ".repeat(MAX_CMD_SHIM_BYTES)))?;
+    assert!(resolve_node_cmd_shim_in_dir(&canon_shim_dir, "oversized").is_none());
+
+    // Symlink / junction escape inside node_modules rejected
+    let esc_dir = temp.join("npm_esc");
+    fs::create_dir_all(esc_dir.join("node_modules"))?;
+    fs::write(esc_dir.join("node_modules_link.cmd"), "node \"%dp0%\\node_modules\\evil-pkg\\evil.js\" %*\r\n")?;
+    #[cfg(windows)]
+    let esc_ok = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(esc_dir.join("node_modules/evil-pkg"))
+      .arg(&outside)
+      .output()
+      .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let esc_ok = std::os::unix::fs::symlink(&outside, esc_dir.join("node_modules/evil-pkg")).is_ok();
+    if esc_ok {
+      let canon_esc = canonicalize_clean_dir(&esc_dir).ok_or("canon esc")?;
+      assert!(resolve_node_cmd_shim_in_dir(&canon_esc, "node_modules_link").is_none(), "escaped node_modules symlink must be rejected");
+    }
+
+    // Windows end-to-end resolution checks: ~/.kvor/bin ignored, missing node.exe returns None, .exe beats .cmd, valid .cmd resolves via node.exe
+    #[cfg(windows)]
+    {
+      let kvor_bin = temp.join("kvor_bin");
+      fs::create_dir_all(&kvor_bin)?;
+      fs::write(kvor_bin.join("typescript-language-server.cmd"), valid_shim)?;
+      assert!(resolve_tool_in_dirs(ToolId::TypeScriptLanguageServer, Some(&kvor_bin), &[]).is_none(), ".cmd in ~/.kvor/bin must be ignored");
+
+      // Missing node.exe -> None
+      assert!(resolve_tool_in_dirs(ToolId::TypeScriptLanguageServer, None, std::slice::from_ref(&shim_dir)).is_none());
+
+      // node.exe in separate $PATH dir -> resolves to node.exe with prefix_args=[canon_entry]
+      let node_dir = temp.join("nodejs");
+      fs::create_dir_all(&node_dir)?;
+      fs::write(node_dir.join("node.exe"), b"stub")?;
+      let resolved_shim = resolve_tool_in_dirs(
+        ToolId::TypeScriptLanguageServer,
+        None,
+        &[shim_dir.clone(), node_dir.clone()],
+      ).ok_or("expected .cmd resolution with node.exe on PATH")?;
+      assert_eq!(resolved_shim.source, ToolSource::SystemPath);
+      assert!(resolved_shim.executable.ends_with("node.exe"));
+      assert_eq!(resolved_shim.prefix_args, vec![found]);
+
+      // Non-Node LSP .cmd shim is ignored even when node.exe is present
+      fs::write(shim_dir.join("biome.cmd"), valid_shim)?;
+      assert!(resolve_tool_in_dirs(ToolId::Biome, None, &[shim_dir.clone(), node_dir.clone()]).is_none());
+
+      // <bin>.exe takes precedence over <bin>.cmd
+      fs::write(shim_dir.join("typescript-language-server.exe"), b"stub")?;
+      let resolved_exe = resolve_tool_in_dirs(
+        ToolId::TypeScriptLanguageServer,
+        None,
+        &[shim_dir, node_dir],
+      ).ok_or("expected .exe resolution")?;
+      assert!(resolved_exe.executable.ends_with("typescript-language-server.exe"));
+      assert_eq!(resolved_exe.prefix_args, Vec::<String>::new());
+    }
 
     let _ = fs::remove_dir_all(&temp);
     Ok(())

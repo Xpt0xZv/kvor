@@ -440,7 +440,7 @@ fn manifest_completeness_and_url_allowlist_adversarial() -> TestResult {
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
   ];
-  assert_eq!(MANIFEST.len(), ManagedTool::ALL.len() * expected_targets.len());
+  assert_eq!(MANIFEST.len(), ManagedTool::ALL.len() * expected_targets.len() + 9);
 
   for tool in ManagedTool::ALL {
     for target in expected_targets {

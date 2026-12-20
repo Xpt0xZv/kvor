@@ -336,7 +336,7 @@ fn resolve_tool_ignores_staging_dirs_and_doctor_json_reports_exec_failed() -> Te
     executable: Some(kvor_bin.join(exe)),
     source: Some(ToolSource::KvorBin),
     version: None,
-    lsp_args: ToolId::Ruff.default_lsp_args(),
+    lsp_args: ToolId::Ruff.default_lsp_args().iter().map(|&a| a.to_owned()).collect(),
     languages: ToolId::Ruff.languages_label(),
     workspace_active: None,
   };

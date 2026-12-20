@@ -13,10 +13,11 @@ use kvor_core::{
 use kvor_json::{JsonValue, obj, to_json_string};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
 use kvor_registry::{
-  Fetcher, InstallResult, LocalDirFetcher, ManagedTool, OsCurlFetcher, OsToolProbe, OsToolsReport,
-  RegistryError, RemoveResult, TargetTriple, ToolEntry, default_kvor_dir as registry_kvor_dir,
-  install_all, install_all_for_target, install_tool, install_tool_for_target, list_tools,
-  probe_os_tools, remove_tool, update_all, update_tool,
+  BatchInstallReport, Fetcher, InstallResult, LocalDirFetcher, ManagedTool, OsCurlFetcher,
+  OsToolProbe, OsToolsReport, RegistryError, RemoveResult, SkippedArtifact, TargetTriple,
+  ToolEntry, default_kvor_dir as registry_kvor_dir, install_all, install_all_for_target,
+  install_tool, install_tool_for_target, list_tools, probe_os_tools, remove_tool, update_all,
+  update_tool,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -306,6 +307,26 @@ fn install_result_to_json(r: &InstallResult) -> JsonValue {
   ])
 }
 
+fn skipped_artifact_to_json(s: &SkippedArtifact) -> JsonValue {
+  obj([
+    ("tool", s.tool.bin_name().into()),
+    ("target", s.target.into()),
+    ("reason", s.reason.into()),
+  ])
+}
+
+#[allow(clippy::print_stdout)]
+fn print_skipped_human(skipped: &[SkippedArtifact]) {
+  for s in skipped {
+    println!(
+      "[skipped   ] {:<6} {:<26} ({})",
+      s.tool.bin_name(),
+      clean_term(s.target),
+      clean_term(s.reason),
+    );
+  }
+}
+
 #[allow(clippy::print_stdout)]
 fn emit_install_results(results: &[InstallResult], json: bool, empty_msg: &str) -> ExitCode {
   if json {
@@ -329,6 +350,77 @@ fn emit_install_results(results: &[InstallResult], json: bool, empty_msg: &str) 
     );
   }
   ExitCode::SUCCESS
+}
+
+#[allow(clippy::print_stdout)]
+fn emit_batch_install_report(report: &BatchInstallReport, json: bool, empty_msg: &str) -> ExitCode {
+  if json {
+    let items = report.results.iter().map(install_result_to_json).collect();
+    let skipped = report.skipped.iter().map(skipped_artifact_to_json).collect();
+    if write_json_out(&obj([
+      ("status", "ok".into()),
+      ("results", JsonValue::Array(items)),
+      ("skipped", JsonValue::Array(skipped)),
+    ]))
+    .is_err()
+    {
+      return ExitCode::from(2);
+    }
+    return ExitCode::SUCCESS;
+  }
+  if report.results.is_empty() && report.skipped.is_empty() {
+    println!("{empty_msg}");
+    return ExitCode::SUCCESS;
+  }
+  for r in &report.results {
+    println!(
+      "[{:<10}] {:<6} {:<8} -> {}",
+      r.outcome.as_str(),
+      r.tool.bin_name(),
+      clean_term(r.version),
+      clean_term(&r.executable.display().to_string()),
+    );
+  }
+  print_skipped_human(&report.skipped);
+  ExitCode::SUCCESS
+}
+
+fn install_planned_tools(
+  kvor_dir: &Path,
+  tools: &[ManagedTool],
+  target_triple: Option<TargetTriple>,
+  force: bool,
+  fetcher: &dyn Fetcher,
+) -> Result<BatchInstallReport, RegistryError> {
+  let mut results = Vec::with_capacity(tools.len());
+  let mut skipped = Vec::new();
+  let mut first_unsupported: Option<RegistryError> = None;
+  for &tool in tools {
+    let res = match target_triple {
+      Some(triple) => install_tool_for_target(kvor_dir, tool, triple, force, fetcher),
+      None => install_tool(kvor_dir, tool, force, fetcher),
+    };
+    match res {
+      Ok(r) => results.push(r),
+      Err(err @ RegistryError::UnsupportedTargetLibc { target, .. }) => {
+        skipped.push(SkippedArtifact {
+          tool,
+          target,
+          reason: "unsupported_target_libc",
+        });
+        if first_unsupported.is_none() {
+          first_unsupported = Some(err);
+        }
+      }
+      Err(err) => return Err(err),
+    }
+  }
+  if results.is_empty()
+    && let Some(err) = first_unsupported
+  {
+    return Err(err);
+  }
+  Ok(BatchInstallReport { results, skipped })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +527,7 @@ fn build_install_plan(target: &InstallTarget) -> Result<InstallPlan, KvorError> 
 fn emit_install_plan_output(
   plan: &InstallPlan,
   results: &[InstallResult],
+  skipped: &[SkippedArtifact],
   dry_run: bool,
   json: bool,
 ) -> ExitCode {
@@ -470,17 +563,23 @@ fn emit_install_plan_output(
       ),
     ));
     fields.push(("results".into(), JsonValue::Array(results.iter().map(install_result_to_json).collect())));
+    fields.push(("skipped".into(), JsonValue::Array(skipped.iter().map(skipped_artifact_to_json).collect())));
     if write_json_out(&JsonValue::Object(fields)).is_err() {
       return ExitCode::from(2);
     }
     return ExitCode::SUCCESS;
   }
-  print_install_plan_human(plan, results, dry_run);
+  print_install_plan_human(plan, results, skipped, dry_run);
   ExitCode::SUCCESS
 }
 
 #[allow(clippy::print_stdout)]
-fn print_install_plan_human(plan: &InstallPlan, results: &[InstallResult], dry_run: bool) {
+fn print_install_plan_human(
+  plan: &InstallPlan,
+  results: &[InstallResult],
+  skipped: &[SkippedArtifact],
+  dry_run: bool,
+) {
   if let Some(ref ws) = plan.workspace {
     let stacks = plan.detected_stacks.as_deref().unwrap_or(&[]);
     let stack_lbl = if stacks.is_empty() { "none".to_owned() } else { stacks.join(", ") };
@@ -493,7 +592,7 @@ fn print_install_plan_human(plan: &InstallPlan, results: &[InstallResult], dry_r
       let names: Vec<&str> = plan.planned_managed.iter().map(|m| m.bin_name()).collect();
       println!("planned managed tools (dry-run): {}", names.join(", "));
     }
-  } else if results.is_empty() {
+  } else if results.is_empty() && skipped.is_empty() {
     println!("nothing installed");
   } else {
     for r in results {
@@ -505,6 +604,7 @@ fn print_install_plan_human(plan: &InstallPlan, results: &[InstallResult], dry_r
         clean_term(&r.executable.display().to_string()),
       );
     }
+    print_skipped_human(skipped);
   }
   for ext in &plan.external_tools {
     let st = if ext.installed { "installed" } else { "missing" };
@@ -528,16 +628,26 @@ fn run_install(target: &InstallTarget, opts: &InstallOpts) -> ExitCode {
     let Some(kvor_dir) = registry_kvor_dir() else {
       return report_registry_error(&RegistryError::HomeUnavailable, opts.json);
     };
-    let res = match (target, opts.target_triple) {
-      (InstallTarget::All, Some(triple)) => install_all_for_target(&kvor_dir, triple, opts.force, fetcher),
-      (InstallTarget::All, None) => install_all(&kvor_dir, opts.force, fetcher),
-      (InstallTarget::One(tool), Some(triple)) => install_tool_for_target(&kvor_dir, *tool, triple, opts.force, fetcher).map(|r| vec![r]),
-      (InstallTarget::One(tool), None) => install_tool(&kvor_dir, *tool, opts.force, fetcher).map(|r| vec![r]),
-      (InstallTarget::ForWorkspace(_) | InstallTarget::Langs(_), _) => Ok(Vec::new()),
-    };
-    return match res {
-      Ok(results) => emit_install_results(&results, opts.json, "nothing installed"),
-      Err(err) => report_registry_error(&err, opts.json),
+    return match (target, opts.target_triple) {
+      (InstallTarget::All, Some(triple)) => match install_all_for_target(&kvor_dir, triple, opts.force, fetcher) {
+        Ok(report) => emit_batch_install_report(&report, opts.json, "nothing installed"),
+        Err(err) => report_registry_error(&err, opts.json),
+      },
+      (InstallTarget::All, None) => match install_all(&kvor_dir, opts.force, fetcher) {
+        Ok(report) => emit_batch_install_report(&report, opts.json, "nothing installed"),
+        Err(err) => report_registry_error(&err, opts.json),
+      },
+      (InstallTarget::One(tool), Some(triple)) => {
+        match install_tool_for_target(&kvor_dir, *tool, triple, opts.force, fetcher) {
+          Ok(r) => emit_install_results(&[r], opts.json, "nothing installed"),
+          Err(err) => report_registry_error(&err, opts.json),
+        }
+      }
+      (InstallTarget::One(tool), None) => match install_tool(&kvor_dir, *tool, opts.force, fetcher) {
+        Ok(r) => emit_install_results(&[r], opts.json, "nothing installed"),
+        Err(err) => report_registry_error(&err, opts.json),
+      },
+      (InstallTarget::ForWorkspace(_) | InstallTarget::Langs(_), _) => ExitCode::SUCCESS,
     };
   }
 
@@ -546,23 +656,16 @@ fn run_install(target: &InstallTarget, opts: &InstallOpts) -> ExitCode {
     Err(err) => return emit_path_error(&err.to_string(), opts.json),
   };
   if opts.dry_run || plan.planned_managed.is_empty() {
-    return emit_install_plan_output(&plan, &[], opts.dry_run, opts.json);
+    return emit_install_plan_output(&plan, &[], &[], opts.dry_run, opts.json);
   }
   let Some(kvor_dir) = registry_kvor_dir() else {
     return report_registry_error(&RegistryError::HomeUnavailable, opts.json);
   };
-  let mut results = Vec::with_capacity(plan.planned_managed.len());
-  for &tool in &plan.planned_managed {
-    let res = match opts.target_triple {
-      Some(triple) => install_tool_for_target(&kvor_dir, tool, triple, opts.force, fetcher),
-      None => install_tool(&kvor_dir, tool, opts.force, fetcher),
-    };
-    match res {
-      Ok(r) => results.push(r),
-      Err(err) => return report_registry_error(&err, opts.json),
-    }
-  }
-  emit_install_plan_output(&plan, &results, false, opts.json)
+  let report = match install_planned_tools(&kvor_dir, &plan.planned_managed, opts.target_triple, opts.force, fetcher) {
+    Ok(rep) => rep,
+    Err(err) => return report_registry_error(&err, opts.json),
+  };
+  emit_install_plan_output(&plan, &report.results, &report.skipped, false, opts.json)
 }
 
 fn mcp_config_snippet(client: InitClient, ws: &Path) -> JsonValue {
@@ -607,6 +710,7 @@ struct InitReport<'a> {
   ws: &'a Path,
   plan: &'a InstallPlan,
   installed: &'a [InstallResult],
+  skipped: &'a [SkippedArtifact],
   no_install: bool,
   trust_status: InitTrustStatus,
   trust_hint: Option<&'a str>,
@@ -622,6 +726,7 @@ fn init_report_to_json(rep: &InitReport<'_>) -> JsonValue {
     ("detected_stacks".into(), JsonValue::Array(stacks.iter().map(|&s| JsonValue::from(s)).collect())),
     ("planned_managed".into(), JsonValue::Array(rep.plan.planned_managed.iter().map(|m| JsonValue::from(m.bin_name())).collect())),
     ("installed".into(), JsonValue::Array(rep.installed.iter().map(install_result_to_json).collect())),
+    ("skipped".into(), JsonValue::Array(rep.skipped.iter().map(skipped_artifact_to_json).collect())),
     (
       "external_tools".into(),
       JsonValue::Array(
@@ -664,7 +769,7 @@ fn print_init_human(rep: &InitReport<'_>) {
       let names: Vec<&str> = rep.plan.planned_managed.iter().map(|m| m.bin_name()).collect();
       println!("managed tools (skipped --no-install): {}", names.join(", "));
     }
-  } else if rep.installed.is_empty() {
+  } else if rep.installed.is_empty() && rep.skipped.is_empty() {
     println!("managed tools: none needed");
   } else {
     for r in rep.installed {
@@ -676,6 +781,7 @@ fn print_init_human(rep: &InitReport<'_>) {
         clean_term(&r.executable.display().to_string()),
       );
     }
+    print_skipped_human(rep.skipped);
   }
   for ext in &rep.plan.external_tools {
     let st = if ext.installed { "installed" } else { "missing" };
@@ -729,20 +835,18 @@ fn run_init(
   };
   let profile = scan_workspace_profile(&ws, &ToolFilter::strict(), &protected);
   let plan = plan_from_profile(&profile, true);
-  let mut installed = Vec::new();
-  if !no_install && !plan.planned_managed.is_empty() {
+  let (installed, skipped) = if !no_install && !plan.planned_managed.is_empty() {
     let Some(kvor_dir) = registry_kvor_dir() else {
       return report_registry_error(&RegistryError::HomeUnavailable, json);
     };
     let fetcher = OsCurlFetcher;
-    installed.reserve(plan.planned_managed.len());
-    for &tool in &plan.planned_managed {
-      match install_tool(&kvor_dir, tool, false, &fetcher) {
-        Ok(r) => installed.push(r),
-        Err(err) => return report_registry_error(&err, json),
-      }
+    match install_planned_tools(&kvor_dir, &plan.planned_managed, None, false, &fetcher) {
+      Ok(rep) => (rep.results, rep.skipped),
+      Err(err) => return report_registry_error(&err, json),
     }
-  }
+  } else {
+    (Vec::new(), Vec::new())
+  };
   let trust_required = profile
     .active_tools
     .iter()
@@ -780,6 +884,7 @@ fn run_init(
     ws: &ws,
     plan: &plan,
     installed: &installed,
+    skipped: &skipped,
     no_install,
     trust_status,
     trust_hint: trust_hint.as_deref(),
@@ -1552,7 +1657,12 @@ fn fmt_stats(rep: &StatsReport) -> String {
 fn print_doctor_tool(r: &DoctorToolReport, indent: &str) {
   match r.status {
     ToolHealth::Ok => {
-      let args_lbl = if r.lsp_args.is_empty() { r.tool.bin_name().to_owned() } else { format!("{} {}", r.tool.bin_name(), r.lsp_args.join(" ")) };
+      let head = if r.lsp_args.len() > r.tool.default_lsp_args().len() {
+        r.executable.as_ref().map_or_else(|| r.tool.bin_name().to_owned(), |p| clean_term(&p.display().to_string()))
+      } else {
+        r.tool.bin_name().to_owned()
+      };
+      let args_lbl = if r.lsp_args.is_empty() { head } else { format!("{head} {}", clean_term(&r.lsp_args.join(" "))) };
       println!("{indent}[ok]      {:<26} {:<14} ({}) [{} -> {}] {}", r.tool.bin_name(), clean_term(r.version.as_deref().unwrap_or("?")), r.languages, r.source.map_or("?", |s| s.as_str()), args_lbl, clean_term(&r.executable.as_ref().map_or_else(String::new, |p| p.display().to_string())));
     }
     ToolHealth::ExecFailed => {
@@ -2198,6 +2308,7 @@ mod tests {
       ws,
       plan: &plan,
       installed: &[],
+      skipped: &[],
       no_install: true,
       trust_status: InitTrustStatus::UntrustedRequiresTty,
       trust_hint: Some(r#"kvor trust "/tmp/my-repo""#),
@@ -2223,5 +2334,72 @@ mod tests {
     assert!(json.get("gzip").is_none());
     assert_eq!(kvor_home_json(None), JsonValue::Null);
     assert_eq!(kvor_home_json(Some(Path::new("/tmp/kvor\x1b[31m"))), JsonValue::from("/tmp/kvor[31m"));
+  }
+
+  #[test]
+  fn install_planned_tools_skips_partial_musl_and_fails_when_all_skipped() -> Result<(), Box<dyn std::error::Error>> {
+    struct NoopFetcher;
+    impl Fetcher for NoopFetcher {
+      fn fetch(&self, _url: &str, _dest: &Path) -> Result<(), RegistryError> {
+        Err(RegistryError::Fetch("network disabled in unit test".into()))
+      }
+    }
+    let t = Tmp::new()?;
+    let kvor = t.0.join("kvor_musl");
+    let bin_dir = kvor.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let ruff_spec = kvor_registry::lookup_artifact_for_target(ManagedTool::Ruff, TargetTriple::Aarch64UnknownLinuxMusl)?;
+    let payload = b"stub-ruff-musl";
+    fs::write(bin_dir.join(ManagedTool::Ruff.exe_name()), payload)?;
+    let mut store = kvor_registry::ReceiptStore::default();
+    store.tools.insert(
+      ManagedTool::Ruff,
+      kvor_registry::InstalledRecord {
+        version: ruff_spec.version.into(),
+        target: ruff_spec.target.into(),
+        archive_sha256: ruff_spec.sha256.into(),
+        bin_sha256: kvor_registry::to_hex(&kvor_registry::sha256_bytes(payload)),
+        installed_at: 1,
+      },
+    );
+    kvor_registry::save_receipts(&kvor, &store)?;
+
+    let report = install_planned_tools(
+      &kvor,
+      &[ManagedTool::Tvek, ManagedTool::Ruff, ManagedTool::Taplo],
+      Some(TargetTriple::Aarch64UnknownLinuxMusl),
+      false,
+      &NoopFetcher,
+    )?;
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].tool, ManagedTool::Ruff);
+    assert_eq!(
+      report.skipped,
+      vec![
+        SkippedArtifact {
+          tool: ManagedTool::Tvek,
+          target: "aarch64-unknown-linux-musl",
+          reason: "unsupported_target_libc",
+        },
+        SkippedArtifact {
+          tool: ManagedTool::Taplo,
+          target: "aarch64-unknown-linux-musl",
+          reason: "unsupported_target_libc",
+        },
+      ]
+    );
+
+    let all_skipped = install_planned_tools(
+      &kvor,
+      &[ManagedTool::Taplo],
+      Some(TargetTriple::X86_64UnknownLinuxMusl),
+      false,
+      &NoopFetcher,
+    );
+    assert!(matches!(
+      all_skipped,
+      Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Taplo, target: "x86_64-unknown-linux-musl" })
+    ));
+    Ok(())
   }
 }

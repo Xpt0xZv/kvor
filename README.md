@@ -29,18 +29,44 @@ It combines three pure-`std` subsystems:
 | **`astro-ls`** | `$PATH` only (`npm install -g @astrojs/language-server`) | Astro (`.astro`) | `--stdio` — trust-gated, `NODE_OPTIONS` cleared, confined `tsdk` probe |
 
 - Managed binaries resolve from `$KVOR_HOME/bin` (default `~/.kvor/bin`) first, then `$PATH`.
+- On Windows, global npm/pnpm `.cmd` shims on `$PATH` (never `$KVOR_HOME/bin`) for Node-based LSPs (`typescript-language-server`, `svelteserver`, `astro-ls`) are parsed in pure safe Rust without spawning `cmd.exe`, confined to `<shim_dir>/node_modules`, and launched directly via `node.exe` with `NODE_OPTIONS` cleared. When present, `<bin>.exe` takes precedence over `<bin>.cmd`.
 - Set `KVOR_HOME` to an absolute, non-symlink directory to relocate state (`installed.json`, `bin/`, `trusted-workspaces.json`, `stats/`). Resolution precedence: `KVOR_HOME` (exclusive, fail-closed) -> existing `~/.kvor` -> Unix `XDG_STATE_HOME` / `XDG_DATA_HOME` -> `~/.kvor`.
 - Subproject roots resolve to the nearest ancestor matching each tool's marker files (`ruff.toml`/`.ruff.toml`/`pyproject.toml`, `ty.toml`/`pyproject.toml`, `biome.json`/`biome.jsonc`/`package.json`, `.taplo.toml`/`taplo.toml`, `Cargo.toml`, `go.mod`/`go.work`, `tsconfig.json`/`jsconfig.json`/`package.json`, `svelte.config.*`, `astro.config.*`).
 - Python (`.py`/`.pyi`) fans out concurrently to `ruff` + `ty` (`ty` preferred for semantic queries, `ruff` for fixes). JS/TS fans out to `biome` + `typescript-language-server` (`typescript-language-server` preferred for semantic queries, `biome` for fixes); on untrusted workspaces `biome` still runs while `typescript-language-server` reports `untrusted_skipped`.
-- Compiled-in registry pins cover 6 targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`.
+- Compiled-in registry pins cover 6 core targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) plus 9 verified Linux `musl` pins (`tvek` on `x86_64-unknown-linux-musl`; `svol`, `ruff`, `ty`, and `biome` on `x86_64` and `aarch64-unknown-linux-musl`).
+- **Alpine / `musl` notes:** `(tvek, aarch64-unknown-linux-musl)` and `(taplo, *-unknown-linux-musl)` remain unpublished upstream. `kvor install` never silently falls back to `glibc`: single-tool installs exit `2` with `unsupported_target_libc`, while batch installs (`--all`, `--for-workspace`, `--lang`, `kvor init`) skip unpinned tools into `skipped` (exiting `0` on partial success, or `2` if every planned tool was skipped). Alpine's built-in BusyBox `tar`/`gzip` is supported out of the box; if `gcompat` is installed you can explicitly opt in with `--target <gnu-triple>`.
 
 ---
 
 ## Quick Start
 
-### 1. Install from Source
+### 1. Install `kvor`
 
-Requires Rust `1.85+` (2024 edition):
+**Prebuilt binaries (recommended — verifies `SHA256SUMS` before extraction):**
+
+- **Linux / macOS (`scripts/install.sh`):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.sh | sh
+  # Optional overrides: KVOR_VERSION=v0.1.0 KVOR_INSTALL_DIR=/usr/local/bin
+  ```
+- **Windows PowerShell (`scripts/install.ps1`):**
+  ```powershell
+  irm https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.ps1 | iex
+  # Or download first and pass: -Version v0.1.0 -InstallDir C:\kvor\bin -AddToPath
+  ```
+- **Cargo Binstall:**
+  ```sh
+  cargo binstall kvor-cli
+  ```
+- **Docker (static `musl` binary on minimal Alpine with `curl`, CA certs, BusyBox `tar`/`gzip`, non-root `65532:65532`):**
+  ```sh
+  docker build -t kvor .
+  docker run --rm -i -v "$PWD:/workspace" kvor mcp --workspace /workspace --read-only
+  ```
+- **Homebrew / Scoop templates:**
+  Release-aligned templates with `REPLACE_WITH_SHA256_*` placeholders live at [`packaging/homebrew/kvor.rb`](packaging/homebrew/kvor.rb) and [`packaging/scoop/kvor.json`](packaging/scoop/kvor.json); populate digests from the release `SHA256SUMS` asset before publishing a tap or bucket.
+
+**Install from Source (requires Rust `1.85+`, 2024 edition):**
 
 ```sh
 cargo install --path crates/kvor-cli --locked
@@ -75,7 +101,7 @@ kvor remove svol
 kvor doctor
 ```
 
-All registry commands (`install`, `update`, `list`, `remove`), `init`, and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--force] [--dry-run] [--json]`. `kvor init` accepts `[--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--no-install] [--no-trust] [--json]` and never writes IDE config files.
+All registry commands (`install`, `update`, `list`, `remove`), `init`, and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]`. `kvor init` accepts `[--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--no-install] [--no-trust] [--json]` and never writes IDE config files.
 
 ### 3. Check a Workspace
 
