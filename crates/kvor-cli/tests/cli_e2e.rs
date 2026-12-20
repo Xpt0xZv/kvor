@@ -73,7 +73,12 @@ fn cli_doctor_check_batch_tvek_and_cwd_decoy_e2e() -> Result<(), Box<dyn std::er
       si.flush()?;
     }
     let mcp_out = mcp.wait_with_output()?;
-    assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+    assert!(
+      mcp_out.status.success() && mcp_out.stderr.is_empty(),
+      "status={:?}, stderr={}",
+      mcp_out.status,
+      String::from_utf8_lossy(&mcp_out.stderr)
+    );
     let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
     for l in &replies { assert_eq!(l.get("jsonrpc").and_then(JsonValue::as_str), Some("2.0")); }
     assert_eq!((replies.len(), replies[1].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64), replies[2].get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_i64)), (11, Some(-32700), Some(-32601)));
@@ -104,7 +109,6 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
   let (home, stats_dir, bin_dir) = (root.0.join("home"), root.0.join("stats"), root.0.join("bin"));
   let (ws_a, ws_b) = (root.0.join("ws_a"), root.0.join("ws_b"));
   fs::create_dir_all(&home)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::create_dir_all(&bin_dir)?;
   for ws in [&ws_a, &ws_b] {
     fs::create_dir_all(ws.join("src"))?;
@@ -211,7 +215,12 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
     si.flush()?;
   }
   let mcp_out = mcp.wait_with_output()?;
-  assert!(mcp_out.status.success() && mcp_out.stderr.is_empty());
+  assert!(
+    mcp_out.status.success() && mcp_out.stderr.is_empty(),
+    "status={:?}, stderr={}",
+    mcp_out.status,
+    String::from_utf8_lossy(&mcp_out.stderr)
+  );
   let replies: Vec<JsonValue> = String::from_utf8(mcp_out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let ws_b_txt = replies[2].get("result").and_then(|r| r.get("content")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("missing text")?;
   let ws_b_json = parse_json_bytes(ws_b_txt.as_bytes())?;
@@ -255,7 +264,6 @@ fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn s
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}")?;
   fs::write(ws_b.join("b.json"), "{\"y\":2}\n")?;
   fs::write(ws_b.join("README.md"), "# readme\n")?;
@@ -295,7 +303,12 @@ fn cli_mcp_read_only_flag_and_stateless_multi_root_e2e() -> Result<(), Box<dyn s
     si.flush()?;
   }
   let out = mcp.wait_with_output()?;
-  assert!(out.status.success() && out.stderr.is_empty());
+  assert!(
+    out.status.success() && out.stderr.is_empty(),
+    "status={:?}, stderr={}",
+    out.status,
+    String::from_utf8_lossy(&out.stderr)
+  );
   let replies: Vec<JsonValue> = String::from_utf8(out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instructions")?;
   assert!(instr.contains("Read-only mode"));

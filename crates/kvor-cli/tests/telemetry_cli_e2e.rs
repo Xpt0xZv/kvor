@@ -553,7 +553,20 @@ fn cli_subprocess_mcp_to_stats_normalization_reset_and_symlink_fail_modes() -> T
     let mcp_sym_out = mcp_sym.wait_with_output()?;
     assert!(mcp_sym_out.status.success(), "MCP must fail open on symlinked KVOR_STATS_DIR");
     let mcp_sym_reply = parse_json_bytes(mcp_sym_out.stdout.trim_ascii())?;
-    let (sym_tool_err, _) = unwrap_tool_reply(&mcp_sym_reply, &["workspace", "detected_languages", "available_tools"])?;
+    let (sym_tool_err, _) = unwrap_tool_reply(
+      &mcp_sym_reply,
+      &[
+        "workspace",
+        "detected_languages",
+        "available_tools",
+        "tool_scope",
+        "detected_stacks",
+        "active_tools",
+        "missing_active_tools",
+        "untrusted_active_tools",
+        "inactive_languages",
+      ],
+    )?;
     assert!(!sym_tool_err);
     assert_eq!(fs::read_dir(&real_target)?.count(), 0, "must write 0 files through symlinked stats_dir");
 

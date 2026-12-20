@@ -953,7 +953,7 @@ fn is_trusted_usr_local_bin_dir() -> bool {
   is_trusted_system_bin_pair(Path::new("/usr/local"), Path::new("/usr/local/bin"))
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(target_os = "macos")]
 fn is_trusted_dir_chain(chain: &[&Path]) -> bool {
   use std::os::unix::fs::MetadataExt;
   for dir in chain {
@@ -969,7 +969,7 @@ fn is_trusted_dir_chain(chain: &[&Path]) -> bool {
   true
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(target_os = "macos")]
 fn is_trusted_homebrew_bin_dir() -> bool {
   is_trusted_dir_chain(&[
     Path::new("/opt"),
@@ -985,7 +985,7 @@ const fn is_valid_nix_store_dir_mode(mode: u32) -> bool {
   (mode & 0o002 == 0) && ((mode & 0o020 == 0) || (mode & 0o1000 != 0))
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(target_os = "linux")]
 fn verify_nix_store_ancestors(target: &Path, nix_root: &Path, nix_store: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   let Ok(rel) = target.strip_prefix(nix_store) else { return false };
@@ -1021,7 +1021,7 @@ fn verify_nix_store_ancestors(target: &Path, nix_root: &Path, nix_store: &Path) 
   true
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(target_os = "linux")]
 fn verify_nixos_bin_dir_with(run_dir: &Path, current_sys: &Path, sw_bin: &Path, nix_root: &Path, nix_store: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   let Ok(run_meta) = fs::symlink_metadata(run_dir) else { return false };
@@ -1048,7 +1048,7 @@ fn verify_nixos_bin_dir_with(run_dir: &Path, current_sys: &Path, sw_bin: &Path, 
   !bm.file_type().is_symlink() && bm.is_dir() && bm.uid() == 0 && (bm.mode() & 0o022 == 0)
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(target_os = "linux")]
 fn is_trusted_nixos_bin_dir() -> bool {
   verify_nixos_bin_dir_with(
     Path::new("/run"),
@@ -1059,7 +1059,7 @@ fn is_trusted_nixos_bin_dir() -> bool {
   )
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(target_os = "linux")]
 fn verify_nixos_bin_entry(path: &Path) -> Option<PathBuf> {
   use std::os::unix::fs::MetadataExt;
   if !is_trusted_nixos_bin_dir() {
