@@ -998,10 +998,21 @@ impl LspServerHandle {
     }
   }
 
+  fn register_pending(&self, id: u64, tx: SyncSender<Result<JsonValue, LspError>>) -> Result<(), LspError> {
+    // Lock order matches `dead()` (`state.0` -> `pending`) so a concurrent close
+    // either fails here immediately or drains `id` from `pending`.
+    let st = lk(&self.sh.state.0);
+    if let State::Closed(reason) = &*st {
+      return Err(LspError::ServerClosed(reason.clone()));
+    }
+    lk(&self.sh.pending).insert(id, tx);
+    Ok(())
+  }
+
   fn req(&self, m: &'static str, p: JsonValue, timeout: Duration) -> Result<JsonValue, LspError> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::sync_channel(1);
-    lk(&self.sh.pending).insert(id, tx);
+    self.register_pending(id, tx)?;
     if let Err(e) = self.send(Some(rpc_request(id, m, p))) { lk(&self.sh.pending).remove(&id); return Err(e); }
     match rx.recv_timeout(timeout) {
       Ok(r) => r,
@@ -1037,7 +1048,11 @@ impl LspServerHandle {
       if let Some(pid) = lk(&self.sh.pull).get(key).map(|e| e.0.clone()) { p.push(("previousResultId", pid.into())); }
       let id = self.next_id.fetch_add(1, Ordering::Relaxed);
       let (tx, rx) = mpsc::sync_channel(1);
-      lk(&self.sh.pending).insert(id, tx);
+      if let Err(e) = self.register_pending(id, tx) {
+        let mut pend = lk(&self.sh.pending);
+        for (oid, _, _) in &waiters { pend.remove(oid); }
+        return Err(e);
+      }
       if let Err(e) = self.send(Some(rpc_request(id, "textDocument/diagnostic", obj(p)))) {
         let mut pend = lk(&self.sh.pending);
         pend.remove(&id);
@@ -1067,7 +1082,13 @@ impl LspServerHandle {
           self.mark_draining(std::iter::once(*id).chain(waiters[idx + 1..].iter().map(|(oid, _, _)| *oid)));
           return Err(LspError::Timeout("textDocument/diagnostic"));
         }
-        Err(RecvTimeoutError::Disconnected) => return Err(self.sh.closed()),
+        Err(RecvTimeoutError::Disconnected) => {
+          {
+            let mut pend = lk(&self.sh.pending);
+            for (oid, _, _) in &waiters[idx + 1..] { pend.remove(oid); }
+          }
+          return Err(self.sh.closed());
+        }
       };
       if rep.get("kind").and_then(JsonValue::as_str) == Some("unchanged") {
         out.push(lk(&self.sh.pull).get(*key).map(|h| h.1.clone()).unwrap_or_default());

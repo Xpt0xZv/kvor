@@ -1722,8 +1722,8 @@ fn audit_tar_listing(listing: &str, exe_name: &str) -> Result<SelectedArchiveEnt
     }
 
     let parsed = parse_tar_tvf_line(line)?;
-    if has_control_or_bidi(parsed.raw_name) {
-      return Err(RegistryError::ArchiveAudit("control, tab, or bidi character in tar entry name".into()));
+    if has_control_or_bidi(parsed.raw_name) || parsed.raw_name.contains('\\') {
+      return Err(RegistryError::ArchiveAudit("control, tab, backslash, or bidi character in tar entry name".into()));
     }
     total_bytes = total_bytes
       .checked_add(parsed.size)
@@ -2143,6 +2143,8 @@ drwxr-xr-x 0/0         0 2025-01-15 12:34:56 ruff-x86_64/
 
     for bad in [
       "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 dir\truff\n",
+      "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 bad\\tdir/ruff\n",
+      "-rw-r--r-- 0/0 1 2025-01-15 12:34:56 bad\\tname.txt\n-rwxr-xr-x 0/0 10 2025-01-15 12:34:56 ruff\n",
       "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ruff\t\n",
       "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ruff\x1b[31m\n",
       "-rwxr-xr-x 0/0 12345 2025-01-15 12:34:56 ../ruff\n",
