@@ -715,6 +715,29 @@ fn enqueue_subdirs(
   truncated
 }
 
+fn canonical_scan_inputs(ws: &Path, protected: &[PathBuf]) -> (PathBuf, Option<Vec<PathBuf>>) {
+  if protected.is_empty()
+    || !fs::symlink_metadata(ws).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+  {
+    return (ws.to_path_buf(), None);
+  }
+  let scan_root = fs::canonicalize(ws).map_or_else(|_| ws.to_path_buf(), |c| strip_windows_verbatim_prefix(&c));
+  if scan_root == ws {
+    return (scan_root, None);
+  }
+  let mut expanded = Vec::with_capacity(protected.len().saturating_mul(2));
+  for p in protected {
+    expanded.push(p.clone());
+    if let Ok(c) = fs::canonicalize(p) {
+      let clean = strip_windows_verbatim_prefix(&c);
+      if !expanded.contains(&clean) {
+        expanded.push(clean);
+      }
+    }
+  }
+  (scan_root, Some(expanded))
+}
+
 /// Scans `ws` with a bounded level-order BFS (`depth <= 4`, `entries <= 4096`, `dirs <= 512`)
 /// using metadata-only marker filenames, never following symlinks and skipping `PRUNED`,
 /// secret/VCS paths, `protected` state dirs, and `.gitignore`/`.kvorignore` rules.
@@ -723,11 +746,18 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
   if is_secret_or_vcs_path(ws) || is_inside_protected_state_dir(ws, protected) {
     return WorkspaceProfile::from_scan(ws.to_path_buf(), &ToolFilter::strict(), MarkerScan::default());
   }
+  let (scan_root, protected_owned) = canonical_scan_inputs(ws, protected);
+  let protected_eff = protected_owned.as_deref().unwrap_or(protected);
+  if scan_root != ws
+    && (is_secret_or_vcs_path(&scan_root) || is_inside_protected_state_dir(&scan_root, protected_eff))
+  {
+    return WorkspaceProfile::from_scan(ws.to_path_buf(), &ToolFilter::strict(), MarkerScan::default());
+  }
 
   let mut scan = MarkerScan::default();
-  let mut arena = IgnoreArena::new(ws);
+  let mut arena = IgnoreArena::new(&scan_root);
   let mut queue: VecDeque<(PathBuf, usize, Option<usize>)> = VecDeque::new();
-  queue.push_back((ws.to_path_buf(), 0, None));
+  queue.push_back((scan_root.clone(), 0, None));
 
   let mut entries_seen = 0usize;
   let mut dirs_visited = 0usize;
@@ -793,7 +823,7 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
     for (hit, path) in marker_candidates {
       if is_marker_already_detected(&scan, hit)
         || is_secret_or_vcs_path(&path)
-        || is_inside_protected_state_dir(&path, protected)
+        || is_inside_protected_state_dir(&path, protected_eff)
         || arena.is_ignored_child(layer, &path, false, child_approved_len)
       {
         continue;
@@ -811,7 +841,7 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
     if all_markers_detected(&scan) {
       break;
     }
-    if enqueue_subdirs(ws, protected, &arena, layer, child_approved_len, depth, dirs_visited, subdirs, &mut queue) {
+    if enqueue_subdirs(&scan_root, protected_eff, &arena, layer, child_approved_len, depth, dirs_visited, subdirs, &mut queue) {
       scan.scan_truncated = true;
     }
     if hit_entry_cap {

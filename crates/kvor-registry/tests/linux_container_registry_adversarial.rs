@@ -440,7 +440,7 @@ fn unix_store_permissions_fail_closed_and_linux_euid_allows_temp_parent() -> Tes
   let tmp = Tmp::new("unix-store")?;
   let kvor = tmp.kvor_dir();
   save_receipts(&kvor, &ReceiptStore::default())?;
-  assert!(load_receipts(&kvor)?.tools.is_empty());
+  assert_eq!(load_receipts(&kvor)?.tools, std::collections::BTreeMap::new());
 
   fs::set_permissions(&kvor, fs::Permissions::from_mode(0o775))?;
   assert!(matches!(load_receipts(&kvor), Err(RegistryError::UnsafePath(_))));
@@ -459,7 +459,7 @@ fn unix_store_permissions_fail_closed_and_linux_euid_allows_temp_parent() -> Tes
     save_receipts(&direct_tmp_kvor, &ReceiptStore::default())?;
     let loaded = load_receipts(&direct_tmp_kvor);
     let _ = fs::remove_dir_all(&direct_tmp_kvor);
-    assert!(loaded?.tools.is_empty());
+    assert_eq!(loaded?.tools, std::collections::BTreeMap::new());
   }
   Ok(())
 }

@@ -717,7 +717,7 @@ mod tests {
     assert!(matches!(load_store(&kvor_dir), Err(TrustStoreError::InsecurePermissions)));
     assert!(matches!(write_store(&kvor_dir, &[]), Err(TrustStoreError::InsecurePermissions)));
     fs::set_permissions(&kvor_dir, fs::Permissions::from_mode(0o700))?;
-    assert!(load_store(&kvor_dir)?.is_empty());
+    assert_eq!(load_store(&kvor_dir)?, Vec::<String>::new());
     Ok(())
   }
 
@@ -727,7 +727,7 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("kv-trust-euid-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&dir);
     write_store(&dir, &[])?;
-    assert!(load_store(&dir)?.is_empty());
+    assert_eq!(load_store(&dir)?, Vec::<String>::new());
     let _ = fs::remove_dir_all(&dir);
     Ok(())
   }

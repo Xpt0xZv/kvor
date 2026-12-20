@@ -50,7 +50,6 @@ fn cli_mcp_read_only_and_flag_validation_e2e() -> Result<(), Box<dyn std::error:
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}")?;
   fs::write(ws_a.join(".env"), "K=1\n")?;
   fs::write(ws_b.join("b.json"), "{\"y\":2}")?;
@@ -119,7 +118,6 @@ fn cli_mcp_stateless_multi_root_and_live_tvek_e2e() -> Result<(), Box<dyn std::e
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}\n")?;
   fs::write(ws_b.join("bad.json"), "{\"broken\": }\n")?;
   fs::write(ws_b.join("README.md"), "# doc\n")?;

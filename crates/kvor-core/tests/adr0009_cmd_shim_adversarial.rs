@@ -2,22 +2,35 @@
 
 use kvor_core::{
   DoctorToolReport, MAX_CMD_SHIM_BYTES, ResolvedTool, ToolHealth, ToolId, ToolSource,
-  parse_npm_cmd_shim, resolve_tool_in_dirs,
+  parse_npm_cmd_shim,
 };
+#[cfg(windows)]
+use kvor_core::resolve_tool_in_dirs;
 use kvor_json::JsonValue;
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::thread;
+#[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(windows)]
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 struct Tmp(PathBuf);
 
+#[cfg(windows)]
 impl Tmp {
   fn new(tag: &str) -> io::Result<Self> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -32,6 +45,7 @@ impl Tmp {
   }
 }
 
+#[cfg(windows)]
 impl Drop for Tmp {
   fn drop(&mut self) {
     let _ = fs::remove_dir_all(&self.0);

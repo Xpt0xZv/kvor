@@ -475,7 +475,7 @@ fn unix_atomic_write_preserves_exec_mode_strips_special_bits_and_handles_symlink
   let resolved = resolve_kvor_dir_with_platform(|k| env.get(k).cloned(), false).ok_or("expected resolved")?;
   assert_eq!(resolved.kvor_dir, fs::canonicalize(real_home.join(".kvor"))?);
   write_store(&resolved.kvor_dir, &[])?;
-  assert!(load_store(&resolved.kvor_dir)?.is_empty());
+  assert_eq!(load_store(&resolved.kvor_dir)?, Vec::<String>::new());
 
   let bad_home = tmp.0.join("bad_home");
   fs::create_dir_all(&bad_home)?;
@@ -505,7 +505,7 @@ fn linux_euid_ownership_accepts_root_owned_parent_temp_dir() -> TestResult {
   write_store(&kvor_dir, &[])?;
   let loaded = load_store(&kvor_dir);
   let _ = fs::remove_dir_all(&kvor_dir);
-  assert!(loaded?.is_empty());
+  assert_eq!(loaded?, Vec::<String>::new());
   Ok(())
 }
 

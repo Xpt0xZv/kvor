@@ -1148,9 +1148,10 @@ mod tests {
     }
     #[cfg(windows)]
     {
+      let err_file = temp.join("err.txt");
+      fs::write(&err_file, b"\x1b[31m\xe2\x80\xaemissing dll\x1b[0m\r\n")?;
       let stub = temp.join("broken_stub.cmd");
-      let ps_err = "[Console]::Error.WriteLine([char]27 + '[31m' + [char]0x202E + 'missing dll' + [char]27 + '[0m'); exit 127";
-      fs::write(&stub, format!("@echo off\r\npowershell -NoProfile -Command \"{ps_err}\"\r\n"))?;
+      fs::write(&stub, format!("@echo off\r\ntype \"{}\" 1>&2\r\nexit /b 127\r\n", err_file.display()))?;
       match probe_tool_version(&resolved_ruff(&stub)) {
         VersionProbe::ExecFailed(msg) => {
           assert_eq!(msg, "[31mmissing dll[0m");

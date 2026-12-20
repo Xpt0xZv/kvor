@@ -47,7 +47,6 @@ fn cli_mcp_slice2_multifile_outline_callers_and_readonly_e2e() -> Result<(), Box
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\": 1}\n")?;
   fs::write(ws_a.join("b.json"), "{\"y\": 2}\n")?;
   fs::write(ws_a.join(".env"), "SECRET=1\n")?;
