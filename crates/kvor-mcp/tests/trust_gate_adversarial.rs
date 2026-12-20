@@ -288,6 +288,7 @@ fn untrusted_mixed_workspace_never_reaches_spawner_for_gated_tools_and_returns_o
     fs::write(ws.join("go/go.mod"), "module example.com/qa\n\ngo 1.23\n")?;
     fs::write(ws.join("go/main.go"), "package main\nfunc BAD() {}\n")?;
     fs::create_dir_all(ws.join("py"))?;
+    fs::write(ws.join("py/requirements.txt"), "pytest\n")?;
     fs::write(ws.join("py/a.py"), "import os\nBAD = 1\n")?;
     fs::write(ws.join("cfg.json"), "{\"ok\": true}\n")?;
     fs::create_dir_all(tmp.0.join("home"))?;
@@ -692,7 +693,7 @@ fn mcp_tools_and_arguments_cannot_mutate_trust_and_set_workspace_reloads_from_st
     // Schemas expose no trust knob anywhere.
     let list = tools_list_result();
     let tools = list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let mut names = Vec::new();
     collect_property_names(&list, &mut names);
     for t in tools {
@@ -885,7 +886,7 @@ fn validate_edit_and_apply_safe_fixes_refuse_every_spelling_of_kvor_state_paths(
 // ---------------------------------------------------------------------------------------------------------------
 
 fn hardened_cfg(tool: ToolId, exe: &Path) -> LspSpawnConfig {
-    ResolvedTool { tool, executable: exe.to_path_buf(), source: ToolSource::SystemPath }
+    ResolvedTool { tool, executable: exe.to_path_buf(), prefix_args: Vec::new(), source: ToolSource::SystemPath }
         .spawn_config("file:///qa".to_owned(), std::env::temp_dir())
 }
 

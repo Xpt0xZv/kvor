@@ -170,7 +170,7 @@ fn mcp_instructions_and_tools_list_schema_contracts() -> Result<(), Box<dyn std:
 
     let list = tools_list_result_with_read_only(ro);
     let tools = list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-    assert_eq!(tools.len(), if ro { 5 } else { 6 });
+    assert_eq!(tools.len(), if ro { 6 } else { 7 });
     assert_eq!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("apply_safe_fixes")), !ro);
     for t in tools {
       let name = t.get("name").and_then(JsonValue::as_str).ok_or("name")?;
@@ -196,7 +196,7 @@ fn mcp_instructions_and_tools_list_schema_contracts() -> Result<(), Box<dyn std:
   let init_rep = disp_ro.handle_value(&rpc_request(1, "initialize", obj([("protocolVersion", "2025-06-18".into())]))).ok_or("init")?;
   assert!(init_rep.get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).is_some_and(|s| s.contains("Read-only mode")));
   let list_rep = disp_ro.handle_value(&rpc_request(2, "tools/list", obj(Vec::<(&str, JsonValue)>::new()))).ok_or("list")?;
-  assert_eq!(list_rep.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(5));
+  assert_eq!(list_rep.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(6));
   Ok(())
 }
 

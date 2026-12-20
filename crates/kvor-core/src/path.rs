@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HEX_U: &[u8; 16] = b"0123456789ABCDEF";
-pub(crate) const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
+pub const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
 /// `~/.kvor` holds the trust store and telemetry; agent-driven tools must never read or write it.
 pub(crate) const KVOR_STATE_DIR: &str = ".kvor";
 
@@ -69,8 +69,18 @@ impl AllowedRoots {
   }
 
   /// # Errors
-  /// Returns [`PathError`] if `dir` escapes allowed roots or is not a directory.
+  /// Returns [`PathError`] if `dir` escapes allowed roots, is protected/secret, or is not a directory.
   pub fn validate_workspace_dir(&self, dir: &Path) -> Result<PathBuf, PathError> {
+    self.validate_workspace_dir_inner(dir, None)
+  }
+
+  /// # Errors
+  /// Returns [`PathError`] if `dir` escapes allowed roots, is inside `protected`, or is not a directory.
+  pub fn validate_workspace_dir_with_protected(&self, dir: &Path, protected: &[PathBuf]) -> Result<PathBuf, PathError> {
+    self.validate_workspace_dir_inner(dir, Some(protected))
+  }
+
+  fn validate_workspace_dir_inner(&self, dir: &Path, protected: Option<&[PathBuf]>) -> Result<PathBuf, PathError> {
     validate_raw_path_with_roots(dir, Some(self))?;
     let abs = if dir.is_absolute() {
       dir.to_path_buf()
@@ -88,7 +98,16 @@ impl AllowedRoots {
     let canon = canon_clean(&abs)?;
     if !self.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
     if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
-    if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
+    if is_secret_or_vcs_path(&canon) {
+      return Err(PathError::DeniedSecretPath(canon));
+    }
+    let inside_protected = match protected {
+      Some(p) => is_inside_any_state_dir(&canon, p),
+      None => is_inside_any_state_dir(&canon, &crate::state::protected_state_dirs(None, None)),
+    };
+    if inside_protected {
+      return Err(PathError::DeniedSecretPath(canon));
+    }
     let meta = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
     meta.is_dir().then_some(canon.clone()).ok_or(PathError::NotADirectory(canon))
   }
@@ -125,19 +144,48 @@ impl ValidatedWorkspacePath {
   /// # Errors
   /// Returns [`PathError`] on confinement/symlink escape, reserved device names, secret files, or size > 10 MiB.
   pub fn resolve(allowed: &AllowedRoots, ws_dir: &Path, candidate: &Path) -> Result<Self, PathError> {
-    Self::resolve_under_canonical_workspace(allowed, &allowed.validate_workspace_dir(ws_dir)?, candidate)
+    validate_raw_path_with_roots(candidate, Some(allowed))?;
+    if !candidate.is_absolute() { check_rel_escape(candidate)?; }
+    let protected = crate::state::protected_state_dirs(None, None);
+    let ws = allowed.validate_workspace_dir_with_protected(ws_dir, &protected)?;
+    Self::resolve_under_canonical_workspace_with_protected(allowed, &ws, candidate, &protected)
   }
 
   /// # Errors
   /// Returns [`PathError`] if confinement or file-safety invariants fail.
   pub fn resolve_under_canonical_workspace(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<Self, PathError> {
-    let joined = prep_candidate(allowed, ws, candidate)?;
+    let joined = prep_raw_joined(allowed, ws, candidate)?;
+    let protected = crate::state::protected_state_dirs(None, None);
+    Self::resolve_under_canonical_workspace_joined(allowed, ws, joined, &protected)
+  }
+
+  /// # Errors
+  /// Returns [`PathError`] if confinement, secret/state-dir exclusion, or file-safety invariants fail.
+  pub fn resolve_under_canonical_workspace_with_protected(
+    allowed: &AllowedRoots,
+    ws: &Path,
+    candidate: &Path,
+    protected: &[PathBuf],
+  ) -> Result<Self, PathError> {
+    let joined = prep_raw_joined(allowed, ws, candidate)?;
+    Self::resolve_under_canonical_workspace_joined(allowed, ws, joined, protected)
+  }
+
+  fn resolve_under_canonical_workspace_joined(
+    allowed: &AllowedRoots,
+    ws: &Path,
+    joined: PathBuf,
+    protected: &[PathBuf],
+  ) -> Result<Self, PathError> {
+    if is_inside_any_state_dir(&joined, protected) {
+      return Err(PathError::DeniedSecretPath(joined));
+    }
     let canon = match canon_clean(&joined) {
       Ok(c) => c,
       Err(_) if !path_starts_with_in_root(&joined, ws) => return Err(PathError::OutsideWorkspace(joined)),
       Err(e) => return Err(e),
     };
-    check_canon(allowed, ws, &canon)?;
+    check_canon_with_protected(allowed, ws, &canon, protected)?;
     let m = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
     if !m.is_file() { return Err(PathError::NotARegularFile(canon)); }
     if m.len() > MAX_FILE_BYTES { return Err(PathError::FileTooLarge(canon, m.len())); }
@@ -147,9 +195,34 @@ impl ValidatedWorkspacePath {
   /// # Errors
   /// Returns [`PathError`] if confinement, symlink ancestor, device-name, or secret invariants fail.
   pub fn resolve_allow_missing(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<(Self, bool), PathError> {
-    let joined = prep_candidate(allowed, ws, candidate)?;
+    let joined = prep_raw_joined(allowed, ws, candidate)?;
+    let protected = crate::state::protected_state_dirs(None, None);
+    Self::resolve_allow_missing_joined(allowed, ws, joined, &protected)
+  }
+
+  /// # Errors
+  /// Returns [`PathError`] if confinement, symlink ancestor, device-name, or secret/state-dir invariants fail.
+  pub fn resolve_allow_missing_with_protected(
+    allowed: &AllowedRoots,
+    ws: &Path,
+    candidate: &Path,
+    protected: &[PathBuf],
+  ) -> Result<(Self, bool), PathError> {
+    let joined = prep_raw_joined(allowed, ws, candidate)?;
+    Self::resolve_allow_missing_joined(allowed, ws, joined, protected)
+  }
+
+  fn resolve_allow_missing_joined(
+    allowed: &AllowedRoots,
+    ws: &Path,
+    joined: PathBuf,
+    protected: &[PathBuf],
+  ) -> Result<(Self, bool), PathError> {
+    if is_inside_any_state_dir(&joined, protected) {
+      return Err(PathError::DeniedSecretPath(joined));
+    }
     match fs::symlink_metadata(&joined) {
-      Ok(_) => Self::resolve_under_canonical_workspace(allowed, ws, candidate).map(|v| (v, true)),
+      Ok(_) => Self::resolve_under_canonical_workspace_joined(allowed, ws, joined, protected).map(|v| (v, true)),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
         if !path_starts_with_in_root(&joined, ws) { return Err(PathError::OutsideWorkspace(joined)); }
         let lex = lex_norm(&joined).ok_or_else(|| PathError::OutsideWorkspace(joined.clone()))?;
@@ -162,7 +235,7 @@ impl ValidatedWorkspacePath {
         let mut canon = canon_dir(cur, Some(allowed))?;
         if !canon.starts_with(ws) { return Err(PathError::OutsideWorkspace(canon)); }
         for seg in tail.into_iter().rev() { canon.push(seg); }
-        check_canon(allowed, ws, &canon)?;
+        check_canon_with_protected(allowed, ws, &canon, protected)?;
         Ok((Self::from_canon_in_ws(ws, canon)?, false))
       }
       Err(e) => Err(PathError::Io(joined, e)),
@@ -188,21 +261,71 @@ impl ValidatedWorkspacePath {
   #[must_use] pub fn file_uri(&self) -> &str { &self.file_uri }
 }
 
-pub(crate) fn prep_candidate(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
+fn prep_raw_joined(allowed: &AllowedRoots, ws: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
   validate_raw_path_with_roots(candidate, Some(allowed))?;
   if !candidate.is_absolute() { check_rel_escape(candidate)?; }
   let joined = if candidate.is_absolute() { candidate.to_path_buf() } else { ws.join(candidate) };
   validate_raw_path_with_roots(&joined, Some(allowed))?;
-  if is_secret_or_vcs_path(&joined) { return Err(PathError::DeniedSecretPath(joined)); }
+  if is_secret_or_vcs_path(&joined) {
+    return Err(PathError::DeniedSecretPath(joined));
+  }
   Ok(joined)
 }
 
-fn check_canon(allowed: &AllowedRoots, ws: &Path, canon: &Path) -> Result<(), PathError> {
+pub(crate) fn prep_candidate_with_protected(
+  allowed: &AllowedRoots,
+  ws: &Path,
+  candidate: &Path,
+  protected: &[PathBuf],
+) -> Result<PathBuf, PathError> {
+  let joined = prep_raw_joined(allowed, ws, candidate)?;
+  if is_inside_any_state_dir(&joined, protected) {
+    return Err(PathError::DeniedSecretPath(joined));
+  }
+  Ok(joined)
+}
+
+fn check_canon_with_protected(allowed: &AllowedRoots, ws: &Path, canon: &Path, protected: &[PathBuf]) -> Result<(), PathError> {
   if has_reserved_device_name(canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
-  if is_secret_or_vcs_path(canon) { return Err(PathError::DeniedSecretPath(canon.to_path_buf())); }
+  if is_secret_or_vcs_path(canon) || is_inside_any_state_dir(canon, protected) {
+    return Err(PathError::DeniedSecretPath(canon.to_path_buf()));
+  }
   if !canon.starts_with(ws) { return Err(PathError::OutsideWorkspace(canon.to_path_buf())); }
   if !allowed.contains(canon) { return Err(PathError::OutsideAllowedRoots(canon.to_path_buf())); }
   Ok(())
+}
+
+pub(crate) fn is_inside_any_state_dir(p: &Path, state_dirs: &[PathBuf]) -> bool {
+  if state_dirs.is_empty() { return false; }
+  if needs_path_norm(p) {
+    let clean = strip_windows_verbatim_prefix(p);
+    let norm = lex_norm(&clean).unwrap_or(clean);
+    state_dirs.iter().any(|sd| normalized_starts_with(&norm, sd))
+  } else {
+    state_dirs.iter().any(|sd| normalized_starts_with(p, sd))
+  }
+}
+
+fn needs_path_norm(p: &Path) -> bool {
+  p.components().any(|c| match c {
+    Component::CurDir | Component::ParentDir => true,
+    Component::Prefix(pfx) => matches!(pfx.kind(), std::path::Prefix::Verbatim(..) | std::path::Prefix::VerbatimDisk(..)),
+    Component::RootDir | Component::Normal(_) => false,
+  })
+}
+
+fn normalized_starts_with(norm_child: &Path, norm_base: &Path) -> bool {
+  let mut ci = norm_child.components();
+  for bc in norm_base.components() {
+    let Some(cc) = ci.next() else { return false };
+    let eq = if cfg!(any(windows, target_os = "macos")) {
+      cc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&bc.as_os_str().to_string_lossy())
+    } else {
+      cc == bc
+    };
+    if !eq { return false; }
+  }
+  true
 }
 
 #[must_use]
@@ -212,13 +335,27 @@ pub fn is_secret_or_vcs_path(p: &Path) -> bool { is_secret_path_impl(p, false) }
 /// telemetry store under `~/.kvor/stats` stays usable while every other secret rule still applies.
 pub(crate) fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool { is_secret_path_impl(p, true) }
 
-fn is_secret_filename(raw_name: &str) -> bool {
+#[must_use]
+pub fn is_secret_filename(raw_name: &str) -> bool {
   let l_raw = raw_name.to_ascii_lowercase();
   let l = l_raw.trim_end_matches([' ', '.']);
   if l.is_empty() { return false; }
   if l.starts_with(".env") { return !matches!(l, ".env.example" | ".env.sample" | ".env.template"); }
   let ext = Path::new(l).extension().and_then(|e| e.to_str());
-  matches!(l, ".npmrc" | ".pypirc" | ".netrc" | "credentials.json" | "application_default_credentials.json" | "settings-security.xml" | "auth.json" | ".tfvars" | ".tfvars.json")
+  matches!(
+    l,
+    ".npmrc"
+      | ".pypirc"
+      | ".netrc"
+      | "credentials.json"
+      | "application_default_credentials.json"
+      | "settings-security.xml"
+      | "auth.json"
+      | ".tfvars"
+      | ".tfvars.json"
+      | "trusted-workspaces.json"
+      | "installed.json"
+  )
     || l.starts_with("id_rsa") || l.starts_with("id_ed25519") || l.starts_with("id_ecdsa")
     || (l.starts_with("client_secret") && ext == Some("json"))
     || l.contains(".tfstate")
@@ -591,7 +728,7 @@ mod tests {
     for u_bad in ["file://evil.example/share/a.json", "file:////evil.example/share/a.json", "file:///%5c%5cevil.example/share/a.json"] {
       assert!(matches!(file_uri_to_path(u_bad), Err(PathError::InvalidUri(_))), "accepted {u_bad}");
     }
-    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", r"x\.env", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", r"x\credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", r".kvor\trusted-workspaces.json", r".git\config", ".KVOR./bin/x.json"] {
+    for bad in [".env", ".env.", "prod.env", "prod.env ", "x/.env.local", r"x\.env", "k.pem", "k.p12", "id_ecdsa", ".ssh/config", ".aws/credentials", ".azure/accessTokens.json", ".azure /x.json", ".docker./config.json", ".m2/settings.xml", ".gcloud/credentials.db", "application_default_credentials.json", "settings-security.xml", "auth.json", "a.tfvars", "x.tfstate.backup", ".npmrc", "credentials.json", r"x\credentials.json", "client_secret_1.json", ".kvor/trusted-workspaces.json", r".kvor\trusted-workspaces.json", "state/trusted-workspaces.json", "sub/installed.json", r".git\config", ".KVOR./bin/x.json"] {
       assert!(is_secret_or_vcs_path(Path::new(bad)), "missed secret {bad}");
     }
     assert!(!is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/stats")) && is_secret_or_vcs_path_allowing_kvor_state(Path::new("/home/u/.kvor/.ssh")));

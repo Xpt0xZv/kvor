@@ -50,7 +50,6 @@ fn cli_mcp_read_only_and_flag_validation_e2e() -> Result<(), Box<dyn std::error:
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}")?;
   fs::write(ws_a.join(".env"), "K=1\n")?;
   fs::write(ws_b.join("b.json"), "{\"y\":2}")?;
@@ -97,7 +96,7 @@ fn cli_mcp_read_only_and_flag_validation_e2e() -> Result<(), Box<dyn std::error:
 
   let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instr")?;
   assert!(instr.len() <= 900 && instr.contains("Read-only mode"));
-  assert_eq!(replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(5));
+  assert_eq!(replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(6));
 
   for idx in [2_usize, 3, 4] {
     let (is_err, body) = tp(&replies[idx])?;
@@ -119,7 +118,6 @@ fn cli_mcp_stateless_multi_root_and_live_tvek_e2e() -> Result<(), Box<dyn std::e
   let (ws_a, ws_b, stats_dir) = (root.0.join("ws_a"), root.0.join("ws_b"), root.0.join("stats"));
   fs::create_dir_all(&ws_a)?;
   fs::create_dir_all(&ws_b)?;
-  fs::create_dir_all(&stats_dir)?;
   fs::write(ws_a.join("a.json"), "{\"x\":1}\n")?;
   fs::write(ws_b.join("bad.json"), "{\"broken\": }\n")?;
   fs::write(ws_b.join("README.md"), "# doc\n")?;
@@ -161,7 +159,7 @@ fn cli_mcp_stateless_multi_root_and_live_tvek_e2e() -> Result<(), Box<dyn std::e
   let replies: Vec<JsonValue> = String::from_utf8(out.stdout)?.lines().map(|l| parse_json_bytes(l.as_bytes())).collect::<Result<_, _>>()?;
   let instr = replies[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("instr")?;
   assert!(instr.len() <= 900 && !instr.contains("Read-only mode"));
-  assert_eq!(replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(6));
+  assert_eq!(replies[1].get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(7));
 
   for idx in [2_usize, 3] {
     let (is_err, body) = tp(&replies[idx])?;
