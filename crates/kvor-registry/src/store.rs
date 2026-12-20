@@ -26,7 +26,7 @@ pub const MAX_PROC_STATUS_BYTES: usize = 16 * 1024;
 /// Directory name appended to `XDG_STATE_HOME` / `XDG_DATA_HOME`.
 pub const KVOR_XDG_DIR: &str = "kvor";
 const KVOR_STATE_DIR: &str = ".kvor";
-const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2"];
+pub const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
 
 /// Canonicalized state directory location and its verified existing ancestor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,7 +173,7 @@ fn parse_effective_id_field(rest: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 fn effective_uid() -> io::Result<u32> {
   let file = File::open("/proc/self/status")?;
-  let mut raw = Vec::new();
+  let mut raw = Vec::with_capacity(2048.min(MAX_PROC_STATUS_BYTES));
   file
     .take((MAX_PROC_STATUS_BYTES as u64) + 1)
     .read_to_end(&mut raw)?;
@@ -424,7 +424,8 @@ fn is_reserved_stem(stem: &str) -> bool {
   pfx && ((b.len() == 4 && matches!(b[3], b'1'..=b'9')) || matches!(&b[3..], b"\xC2\xB9" | b"\xC2\xB2" | b"\xC2\xB3"))
 }
 
-fn is_secret_filename(raw_name: &str) -> bool {
+#[must_use]
+pub fn is_secret_filename(raw_name: &str) -> bool {
   let l_raw = raw_name.to_ascii_lowercase();
   let l = l_raw.trim_end_matches([' ', '.']);
   if l.is_empty() { return false; }
@@ -643,7 +644,10 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn verify_dir_unix(home_dir: &Path, dir_meta: &fs::Metadata, label: &str) -> Result<(), RegistryError> {
   use std::os::unix::fs::MetadataExt;
-  if dir_meta.mode() & 0o022 != 0 {
+  use std::sync::atomic::AtomicBool;
+  static WARNED_DIR_READABLE: AtomicBool = AtomicBool::new(false);
+  let mode = dir_meta.mode();
+  if mode & 0o022 != 0 {
     return Err(RegistryError::UnsafePath(format!(
       "{label} is group/world-writable; chmod 700/600 or set KVOR_HOME to a private POSIX path"
     )));
@@ -652,6 +656,12 @@ fn verify_dir_unix(home_dir: &Path, dir_meta: &fs::Metadata, label: &str) -> Res
     return Err(RegistryError::UnsafePath(format!(
       "{label} is not owned by the current user or home directory owner"
     )));
+  }
+  if mode & 0o044 != 0 && !WARNED_DIR_READABLE.swap(true, Ordering::Relaxed) {
+    eprintln!(
+      "kvor: warning: {label} is group/world-readable (mode {:04o}); consider chmod 700",
+      mode & 0o777
+    );
   }
   Ok(())
 }
@@ -669,10 +679,13 @@ fn verify_opened_file_hardened(
   open_meta: &fs::Metadata,
 ) -> Result<(), RegistryError> {
   use std::os::unix::fs::MetadataExt;
+  use std::sync::atomic::AtomicBool;
+  static WARNED_RECEIPT_READABLE: AtomicBool = AtomicBool::new(false);
   if (link_meta.dev(), link_meta.ino()) != (open_meta.dev(), open_meta.ino()) {
     return Err(RegistryError::UnsafePath("installed.json changed while opening".into()));
   }
-  if open_meta.mode() & 0o022 != 0 {
+  let mode = open_meta.mode();
+  if mode & 0o022 != 0 {
     return Err(RegistryError::UnsafePath(
       "installed.json is group/world-writable; chmod 700/600 or set KVOR_HOME to a private POSIX path".into(),
     ));
@@ -681,6 +694,12 @@ fn verify_opened_file_hardened(
     return Err(RegistryError::UnsafePath(
       "installed.json is not owned by the current user or home directory owner".into(),
     ));
+  }
+  if mode & 0o044 != 0 && !WARNED_RECEIPT_READABLE.swap(true, Ordering::Relaxed) {
+    eprintln!(
+      "kvor: warning: installed.json is group/world-readable (mode {:04o}); consider chmod 600",
+      mode & 0o777
+    );
   }
   Ok(())
 }

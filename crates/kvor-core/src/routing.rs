@@ -161,6 +161,19 @@ pub fn resolve_subroot(allowed: &AllowedRoots, workspace_root: &Path, file_canon
 
 const MAX_SUBROOT_CACHE: usize = 16_384;
 
+fn insert_subroot_bounded<K, V, S>(cache: &mut HashMap<K, V, S>, key: K, val: V)
+where
+  K: Clone + Eq + std::hash::Hash,
+  S: std::hash::BuildHasher,
+{
+  if !cache.contains_key(&key) && cache.len() >= MAX_SUBROOT_CACHE
+    && let Some(evict_key) = cache.keys().next().cloned()
+  {
+    cache.remove(&evict_key);
+  }
+  cache.insert(key, val);
+}
+
 #[must_use]
 pub fn resolve_subroot_detailed_cached<S: std::hash::BuildHasher>(
   allowed: &AllowedRoots,
@@ -244,11 +257,7 @@ pub(crate) fn resolve_subroot_detailed_cached_budgeted<S: std::hash::BuildHasher
 
   let final_res = resolved.unwrap_or_else(|| SubrootResolution::WorkspaceFallback(workspace_root.to_path_buf()));
   for anc in visited {
-    if cache.len() >= MAX_SUBROOT_CACHE { break; }
-    cache.insert((anc, tool), final_res.clone());
-  }
-  if cache.len() < MAX_SUBROOT_CACHE {
-    cache.entry(key).or_insert_with(|| final_res.clone());
+    insert_subroot_bounded(cache, (anc, tool), final_res.clone());
   }
   Some(final_res)
 }
@@ -272,8 +281,8 @@ pub fn resolve_subroot_cached<S: std::hash::BuildHasher>(
     return hit.clone();
   }
   let resolved = resolve_subroot(allowed, workspace_root, file_canon, tool);
-  if cache.len() < 16_384 {
-    cache.insert(key, resolved.clone());
+  if fs::symlink_metadata(parent).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+    insert_subroot_bounded(cache, key, resolved.clone());
   }
   resolved
 }
@@ -406,6 +415,21 @@ mod tests {
       None
     );
     assert!(tight_cache.is_empty(), "aborted walk must not cache WorkspaceFallback");
+
+    // Non-existent start_dir must NOT be inserted into subroot_cache.
+    let missing_file = ws_canon.join("deep/a/not_created_yet/file.py");
+    let mut miss_cache = HashMap::new();
+    let _ = resolve_subroot_detailed_cached_budgeted(&allowed, &ws_canon, &missing_file, ToolId::Ruff, &mut miss_cache, None);
+    assert!(
+      !miss_cache.contains_key(&(ws_canon.join("deep/a/not_created_yet"), ToolId::Ruff)),
+      "non-existent start_dir must not be cached"
+    );
+
+    // Bounded eviction keeps map at MAX_SUBROOT_CACHE without clearing existing entries.
+    let mut full_cache: HashMap<usize, usize> = (0..MAX_SUBROOT_CACHE).map(|i| (i, i)).collect();
+    insert_subroot_bounded(&mut full_cache, MAX_SUBROOT_CACHE + 1, 99);
+    assert_eq!(full_cache.len(), MAX_SUBROOT_CACHE);
+    assert_eq!(full_cache.get(&(MAX_SUBROOT_CACHE + 1)), Some(&99));
     let _ = fs::remove_dir_all(&root);
     Ok(())
   }

@@ -499,32 +499,41 @@ fn read_elf64_interp<R: Read + Seek>(mut reader: R) -> Option<String> {
     return None;
   }
   let phnum = e_phnum.min(ELF64_MAX_PHDRS);
+  let extra = e_phentsize - ELF64_PHDR_MIN_LEN;
+  let table_len = u64::try_from(phnum.checked_mul(e_phentsize)?).ok()?;
+  let _ = e_phoff.checked_add(table_len)?;
+  reader.seek(SeekFrom::Start(e_phoff)).ok()?;
   let mut phdr = [0u8; ELF64_PHDR_MIN_LEN];
+  let mut discard = [0u8; 256];
   for idx in 0..phnum {
-    let rel = u64::try_from(idx.checked_mul(e_phentsize)?).ok()?;
-    let off = e_phoff.checked_add(rel)?;
-    reader.seek(SeekFrom::Start(off)).ok()?;
     reader.read_exact(&mut phdr).ok()?;
-    if read_u32(&phdr, 0, is_le)? != PT_INTERP {
-      continue;
+    if read_u32(&phdr, 0, is_le)? == PT_INTERP {
+      let p_offset = read_u64(&phdr, 8, is_le)?;
+      let p_filesz = usize::try_from(read_u64(&phdr, 32, is_le)?).ok()?;
+      if p_filesz == 0 || p_filesz > ELF64_MAX_INTERP_BYTES {
+        return None;
+      }
+      // Validate offset + size does not overflow u64 before seeking.
+      let _ = p_offset.checked_add(u64::try_from(p_filesz).ok()?)?;
+      reader.seek(SeekFrom::Start(p_offset)).ok()?;
+      let mut raw = [0u8; ELF64_MAX_INTERP_BYTES];
+      let slice = raw.get_mut(..p_filesz)?;
+      reader.read_exact(slice).ok()?;
+      let nul_pos = slice.iter().position(|&b| b == 0)?;
+      let trimmed = &slice[..nul_pos];
+      if trimmed.is_empty() || trimmed.iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return None;
+      }
+      return std::str::from_utf8(trimmed).ok().map(str::to_owned);
     }
-    let p_offset = read_u64(&phdr, 8, is_le)?;
-    let p_filesz = usize::try_from(read_u64(&phdr, 32, is_le)?).ok()?;
-    if p_filesz == 0 || p_filesz > ELF64_MAX_INTERP_BYTES {
-      return None;
+    if extra > 0 && idx + 1 < phnum {
+      let mut rem = extra;
+      while rem > 0 {
+        let take = rem.min(discard.len());
+        reader.read_exact(&mut discard[..take]).ok()?;
+        rem -= take;
+      }
     }
-    // Validate offset + size does not overflow u64 before seeking.
-    let _ = p_offset.checked_add(u64::try_from(p_filesz).ok()?)?;
-    reader.seek(SeekFrom::Start(p_offset)).ok()?;
-    let mut raw = [0u8; ELF64_MAX_INTERP_BYTES];
-    let slice = raw.get_mut(..p_filesz)?;
-    reader.read_exact(slice).ok()?;
-    let nul_pos = slice.iter().position(|&b| b == 0)?;
-    let trimmed = &slice[..nul_pos];
-    if trimmed.is_empty() || trimmed.iter().any(|&b| b < 0x20 || b == 0x7F) {
-      return None;
-    }
-    return std::str::from_utf8(trimmed).ok().map(str::to_owned);
   }
   None
 }
@@ -843,6 +852,51 @@ mod tests {
     assert_eq!(parse_elf64_interp(&huge_interp), None);
     let no_nul = build_elf64_with_interp(true, Some(b"/lib/ld-musl-x86_64.so.1"));
     assert_eq!(parse_elf64_interp(&no_nul), None);
+  }
+
+  #[test]
+  fn elf64_interp_reads_phdrs_sequentially_with_single_table_seek() {
+    struct CountingCursor<'a> {
+      inner: Cursor<&'a [u8]>,
+      seeks: usize,
+    }
+    impl Read for CountingCursor<'_> {
+      fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+      }
+    }
+    impl Seek for CountingCursor<'_> {
+      fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.seeks += 1;
+        self.inner.seek(pos)
+      }
+    }
+
+    let phentsize = 88usize; // 56 + 32 extra bytes
+    let phnum = 4usize;
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    let interp_off = ELF64_HEADER_LEN + phnum * phentsize;
+    let mut img = vec![0u8; interp_off + interp.len()];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2;
+    img[5] = 1;
+    img[32..40].copy_from_slice(&(ELF64_HEADER_LEN as u64).to_le_bytes());
+    img[54..56].copy_from_slice(&(u16::try_from(phentsize).unwrap_or(88)).to_le_bytes());
+    img[56..58].copy_from_slice(&(u16::try_from(phnum).unwrap_or(4)).to_le_bytes());
+    // First 3 phdrs are PT_LOAD (1), 4th is PT_INTERP (3)
+    for i in 0..3 {
+      let off = ELF64_HEADER_LEN + i * phentsize;
+      img[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+    }
+    let last_off = ELF64_HEADER_LEN + 3 * phentsize;
+    img[last_off..last_off + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
+    img[last_off + 8..last_off + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
+    img[last_off + 32..last_off + 40].copy_from_slice(&(interp.len() as u64).to_le_bytes());
+    img[interp_off..].copy_from_slice(interp);
+
+    let mut cur = CountingCursor { inner: Cursor::new(&img), seeks: 0 };
+    assert_eq!(read_elf64_interp(&mut cur).as_deref(), Some("/lib64/ld-linux-x86-64.so.2"));
+    assert_eq!(cur.seeks, 2, "expected 1 seek to e_phoff + 1 seek to p_offset");
   }
 
   #[test]

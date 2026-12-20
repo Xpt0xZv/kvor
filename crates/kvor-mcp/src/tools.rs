@@ -121,7 +121,7 @@ fn set_ws(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr> {
   keys(a, &["path"])?;
   let w = s.set_workspace(Path::new(req_s(a, "path")?))?;
   Ok(obj([
-    ("workspace", w.workspace.display().to_string().into()),
+    ("workspace", kvor_core::strip_control_and_bidi(&w.workspace.display().to_string()).into()),
     ("detected_languages", JsonValue::Array(w.detected_languages.into_iter().map(JsonValue::from).collect())),
     ("available_tools", JsonValue::Array(w.available_tools.into_iter().map(JsonValue::from).collect())),
     ("tool_scope", w.tool_scope.into()),
@@ -226,7 +226,7 @@ fn safe_fixes(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, CallErr>
 }
 
 fn format_batch_safe_fixes(rep: &kvor_core::BatchSafeFixesReport) -> JsonValue {
-  let ws_str = rep.workspace.display().to_string();
+  let ws_str = kvor_core::strip_control_and_bidi(&rep.workspace.display().to_string());
   let mut item_vals: Vec<JsonValue> = rep
     .results
     .iter()

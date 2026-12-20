@@ -16,6 +16,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const CGROUP_V1_SENTINEL_MIN: u64 = 1_u64 << 60;
 const MAX_CGROUP_BYTES: u64 = 64;
+const MAX_PROC_CGROUP_BYTES: u64 = 4 * 1024;
+const MAX_CGROUP_DEPTH: usize = 64;
 const MAX_MEMINFO_BYTES: u64 = 8 * 1024;
 const MAX_PROC_PID_STATUS_BYTES: u64 = 4 * 1024;
 const MAX_MOUNTINFO_BYTES: u64 = 256 * 1024;
@@ -78,6 +80,48 @@ pub fn compute_default_max_lsp_procs(cores: usize, eff_mem_bytes: Option<u64>) -
 pub fn default_max_lsp_procs() -> usize {
   let res = read_host_resources();
   compute_default_max_lsp_procs(res.logical_cores, res.effective_mem_bytes())
+}
+
+/// Parses the unified cgroup v2 directory path from `/proc/self/cgroup`, confined under `/sys/fs/cgroup`.
+#[must_use]
+pub fn parse_cgroup_v2_dir(raw: &str) -> Option<PathBuf> {
+  if raw.as_bytes().contains(&0) {
+    return None;
+  }
+  let mut matched: Option<&str> = None;
+  for line in raw.lines() {
+    if let Some(rest) = line.strip_prefix("0::") {
+      if matched.is_some() {
+        return None;
+      }
+      matched = Some(rest.trim_end_matches('\r'));
+    }
+  }
+  let rel = matched?;
+  let after_root = rel.strip_prefix('/')?;
+  let root = Path::new("/sys/fs/cgroup");
+  let mut out = root.to_path_buf();
+  if !after_root.is_empty() {
+    let mut depth = 0usize;
+    for seg in after_root.split('/') {
+      if seg.is_empty() {
+        continue;
+      }
+      if seg == "."
+        || seg == ".."
+        || seg.contains('\\')
+        || seg.chars().any(char::is_control)
+      {
+        return None;
+      }
+      depth += 1;
+      if depth > MAX_CGROUP_DEPTH {
+        return None;
+      }
+      out.push(seg);
+    }
+  }
+  out.starts_with(root).then_some(out)
 }
 
 #[must_use]
@@ -282,7 +326,7 @@ fn probe_wsl_proc_version() -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn probe_wsl_proc_version() -> bool {
-  let _ = (MAX_PROC_VERSION_BYTES, MAX_MOUNTINFO_BYTES, MAX_PROC_PID_STATUS_BYTES, MAX_MEMINFO_BYTES, MAX_CGROUP_BYTES);
+  let _ = (MAX_PROC_VERSION_BYTES, MAX_MOUNTINFO_BYTES, MAX_PROC_PID_STATUS_BYTES, MAX_MEMINFO_BYTES, MAX_CGROUP_BYTES, MAX_PROC_CGROUP_BYTES);
   false
 }
 
@@ -324,14 +368,29 @@ pub fn read_host_resources() -> HostResources {
       .map_or((None, None), |raw| parse_meminfo(&raw));
     let mut cgroup_limit_bytes = None;
     let mut cgroup_usage_bytes = None;
-    if let Some(v2_max) = read_bounded_text(Path::new("/sys/fs/cgroup/memory.max"), MAX_CGROUP_BYTES) {
+    let cgroup_root = Path::new("/sys/fs/cgroup");
+    let v2_nested = read_bounded_text(Path::new("/proc/self/cgroup"), MAX_PROC_CGROUP_BYTES)
+      .and_then(|raw| parse_cgroup_v2_dir(&raw));
+    let v2_entry = v2_nested
+      .as_deref()
+      .filter(|dir| *dir != cgroup_root)
+      .and_then(|dir| read_bounded_text(&dir.join("memory.max"), MAX_CGROUP_BYTES).map(|raw| (dir, raw)))
+      .or_else(|| {
+        read_bounded_text(&cgroup_root.join("memory.max"), MAX_CGROUP_BYTES)
+          .map(|raw| (cgroup_root, raw))
+      });
+    if let Some((cg_dir, v2_max)) = v2_entry {
       cgroup_limit_bytes = parse_cgroup_v2_max(&v2_max);
-      cgroup_usage_bytes = read_bounded_text(Path::new("/sys/fs/cgroup/memory.current"), MAX_CGROUP_BYTES)
-        .and_then(|s| s.trim().parse::<u64>().ok());
+      if cgroup_limit_bytes.is_some() {
+        cgroup_usage_bytes = read_bounded_text(&cg_dir.join("memory.current"), MAX_CGROUP_BYTES)
+          .and_then(|s| s.trim().parse::<u64>().ok());
+      }
     } else if let Some(v1_lim) = read_bounded_text(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"), MAX_CGROUP_BYTES) {
       cgroup_limit_bytes = parse_cgroup_v1_limit(&v1_lim, total_mem_bytes);
-      cgroup_usage_bytes = read_bounded_text(Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"), MAX_CGROUP_BYTES)
-        .and_then(|s| s.trim().parse::<u64>().ok());
+      if cgroup_limit_bytes.is_some() {
+        cgroup_usage_bytes = read_bounded_text(Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"), MAX_CGROUP_BYTES)
+          .and_then(|s| s.trim().parse::<u64>().ok());
+      }
     }
     HostResources {
       logical_cores: cores,
@@ -448,5 +507,32 @@ mod tests {
 
     // Pooled RSS > effective_total / 2 (8 GiB / 2 = 4 GiB)
     assert_eq!(detect_memory_pressure(&healthy, 5 * GIB, None), Some((5 * GIB, 4 * GIB)));
+  }
+
+  #[test]
+  fn proc_self_cgroup_v2_parser_confines_nested_slices() {
+    let expected_slice = PathBuf::from("/sys/fs/cgroup")
+      .join("user.slice")
+      .join("user-1000.slice")
+      .join("session-1.scope");
+    assert_eq!(
+      parse_cgroup_v2_dir("12:memory:/docker/abc\n0::/user.slice/user-1000.slice/session-1.scope\n"),
+      Some(expected_slice)
+    );
+    assert_eq!(parse_cgroup_v2_dir("0::/\n"), Some(PathBuf::from("/sys/fs/cgroup")));
+    let deep = format!("0::/{}", vec!["a"; MAX_CGROUP_DEPTH + 1].join("/"));
+    for bad in [
+      "",
+      "1:name=systemd:/foo\n",
+      "0::relative/path\n",
+      "0::/user.slice/../../etc\n",
+      "0::/user.slice/./sub\n",
+      "0::/user.slice\\evil\n",
+      "0::/user.slice\0evil\n",
+      "0::/a\n0::/b\n",
+      deep.as_str(),
+    ] {
+      assert_eq!(parse_cgroup_v2_dir(bad), None, "must reject {bad:?}");
+    }
   }
 }

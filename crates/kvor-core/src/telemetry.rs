@@ -1057,12 +1057,22 @@ fn lstat_non_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
 #[cfg(unix)]
 fn verify_stats_dir_unix(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
   use std::os::unix::fs::MetadataExt;
-  if meta.mode() & 0o022 != 0 {
+  use std::sync::atomic::AtomicBool;
+  static WARNED_READABLE: AtomicBool = AtomicBool::new(false);
+  let mode = meta.mode();
+  if mode & 0o022 != 0 {
     return Err(io_err("stats directory is group/world-writable; chmod 700 or set KVOR_HOME to a private POSIX path"));
   }
   let parent = path.parent().ok_or_else(|| io_err("stats directory has no parent"))?;
   if !crate::state::verify_owner_uid(parent, meta.uid())? {
     return Err(io_err("stats directory is not owned by the current user or home directory owner"));
+  }
+  if mode & 0o044 != 0 && !WARNED_READABLE.swap(true, Ordering::Relaxed) {
+    eprintln!(
+      "kvor: warning: stats directory {} is group/world-readable (mode {:04o}); consider chmod 700",
+      crate::trust::strip_control_and_bidi(&path.display().to_string()),
+      mode & 0o777
+    );
   }
   Ok(())
 }

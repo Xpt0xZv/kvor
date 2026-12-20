@@ -357,11 +357,13 @@ const fn is_control_or_bidi(c: char) -> bool {
     '\x00'..='\x1F'
       | '\x7F'
       | '\u{0080}'..='\u{009F}'
+      | '\u{200B}'..='\u{200D}'
       | '\u{202A}'..='\u{202E}'
       | '\u{2066}'..='\u{2069}'
       | '\u{200E}'
       | '\u{200F}'
       | '\u{061C}'
+      | '\u{FEFF}'
   )
 }
 
@@ -674,6 +676,11 @@ mod tests {
     let long = format!("/{}", "deep/".repeat(80));
     let bounded = untrusted_hint(&["rust-analyzer"], Path::new(&long)).unwrap_or_default();
     assert!(bounded.len() <= MAX_TRUST_HINT_BYTES && bounded.contains("kvor trust"));
+    assert!(has_control_or_bidi("a\u{200B}b"));
+    assert!(has_control_or_bidi("a\u{200C}b"));
+    assert!(has_control_or_bidi("a\u{200D}b"));
+    assert!(has_control_or_bidi("\u{FEFF}abc"));
+    assert_eq!(strip_control_and_bidi("\u{FEFF}a\u{200B}b\u{200C}c\u{200D}d"), "abcd");
   }
 
   #[test]

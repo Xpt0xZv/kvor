@@ -7,7 +7,7 @@ use kvor_core::{
   TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId, WorkspaceProfile, WorkspaceSession,
   add_trusted_root, compute_default_max_lsp_procs, default_kvor_dir, default_max_lsp_procs,
   is_safe_cli_rel_probe, load_store, logical_cores, parse_lang_csv, parse_tools_csv,
-  remove_trusted_root, resolve_tool, run_check_with_filter, run_doctor, run_doctor_for_profile,
+  remove_trusted_root, resolve_tools_batch, run_check_with_options, run_doctor, run_doctor_for_profile,
   scan_workspace_profile, untrusted_hint,
 };
 use kvor_json::{JsonValue, obj, to_json_string};
@@ -103,7 +103,8 @@ fn main() -> ExitCode {
         Ok(roots) => roots,
         Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
       };
-      match run_check_with_filter(&ws, &targets, effective_max_procs, &TrustPolicy::load_default_with_cli_roots(cli_trust), &filter) {
+      let memory_budget_bytes = memory_budget_mb.map(|mb| mb.saturating_mul(1024 * 1024));
+      match run_check_with_options(&ws, &targets, effective_max_procs, memory_budget_bytes, &TrustPolicy::load_default_with_cli_roots(cli_trust), &filter) {
         Ok(rep) => {
           let hint = untrusted_hint(&rep.skipped_untrusted, Path::new(&rep.workspace));
           if json {
@@ -280,7 +281,7 @@ fn validate_cli_workspace_dir(raw: &Path) -> Result<(PathBuf, Vec<PathBuf>), Kvo
 
 fn plan_from_profile(profile: &WorkspaceProfile, include_ws: bool) -> InstallPlan {
   let mut planned_managed = Vec::new();
-  let mut external_tools = Vec::new();
+  let mut ext_candidates = Vec::new();
   for (&tool, &act) in &profile.active_tools {
     if !act.is_plan_active() {
       continue;
@@ -288,13 +289,21 @@ fn plan_from_profile(profile: &WorkspaceProfile, include_ws: bool) -> InstallPla
     if let Some(m) = tool_id_to_managed(tool) {
       planned_managed.push(m);
     } else {
-      external_tools.push(ExternalToolPlan {
-        tool,
-        installed: resolve_tool(tool).is_some(),
-        install_hint: tool.external_install_hint().unwrap_or(""),
-      });
+      ext_candidates.push(tool);
     }
   }
+  let resolved: std::collections::BTreeMap<ToolId, bool> = resolve_tools_batch(&ext_candidates)
+    .into_iter()
+    .map(|(t, r)| (t, r.is_some()))
+    .collect();
+  let external_tools = ext_candidates
+    .into_iter()
+    .map(|tool| ExternalToolPlan {
+      tool,
+      installed: resolved.get(&tool).copied().unwrap_or(false),
+      install_hint: tool.external_install_hint().unwrap_or(""),
+    })
+    .collect();
   InstallPlan {
     workspace: include_ws.then(|| profile.workspace.clone()),
     detected_stacks: include_ws.then(|| profile.detected_stack_labels()),
@@ -1510,6 +1519,50 @@ mod tests {
       assert_eq!(
         kvor_core::parse_proc_status_ids(sample),
         kvor_registry::parse_proc_status_ids(sample),
+      );
+    }
+  }
+
+  #[test]
+  fn secret_dirs_and_filenames_parity_between_core_and_registry() {
+    assert_eq!(kvor_core::path::SECRET_DIRS, kvor_registry::store::SECRET_DIRS);
+    for name in [
+      ".env",
+      ".env.local",
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      ".npmrc",
+      ".pypirc",
+      ".netrc",
+      "credentials.json",
+      "application_default_credentials.json",
+      "settings-security.xml",
+      "auth.json",
+      ".tfvars",
+      ".tfvars.json",
+      "prod.tfvars.json",
+      "trusted-workspaces.json",
+      "installed.json",
+      "id_rsa",
+      "id_ed25519.pub",
+      "id_ecdsa",
+      "client_secret_foo.json",
+      "terraform.tfstate",
+      "terraform.tfstate.backup",
+      "server.pem",
+      "priv.key",
+      "cert.pfx",
+      "cert.p12",
+      "prod.env ",
+      "main.rs",
+      "config.json",
+      ".kvorignore",
+    ] {
+      assert_eq!(
+        kvor_core::path::is_secret_filename(name),
+        kvor_registry::store::is_secret_filename(name),
+        "secret filename parity mismatch for {name:?}"
       );
     }
   }

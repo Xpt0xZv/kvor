@@ -3,13 +3,17 @@ use crate::path::{
   AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
   is_secret_or_vcs_path, path_to_file_uri, strip_windows_verbatim_prefix, validate_raw_path_with_roots,
 };
-use crate::profile::{ToolActivation, ToolFilter, scan_workspace_profile};
+use crate::profile::{ToolActivation, ToolFilter, WorkspaceProfile, scan_workspace_profile};
+use crate::resources::{
+  DEFAULT_FALLBACK_WEIGHT_RSS_BYTES, HostResources, detect_memory_pressure,
+  read_proc_pid_vmrss_bytes,
+};
 use crate::routing::{
   ROUTABLE_LANG_COUNT, RouteSpec, SubrootResolution, resolve_subroot_detailed_cached, route_path,
 };
 use crate::scanner::{IgnoreStack, MAX_WALK_DEPTH, is_pruned_dir_name};
 use crate::telemetry::trace_hit;
-use crate::toolchain::{ResolvedTool, ToolId, resolve_tool};
+use crate::toolchain::{ResolvedTool, ToolId, resolve_tools_batch};
 use crate::trust::TrustPolicy;
 use crate::vfs::DEFAULT_MAX_LSP_PROCS;
 use kvor_json::{JsonValue, obj};
@@ -22,8 +26,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 const MAX_CHUNK_FILES: usize = 64;
@@ -240,7 +244,6 @@ pub fn run_check_with_trust(ws_dir: &Path, raw_targets: &[PathBuf], max_lsp_proc
 ///
 /// # Errors
 /// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
-#[allow(clippy::too_many_lines)]
 pub fn run_check_with_filter(
   ws_dir: &Path,
   raw_targets: &[PathBuf],
@@ -248,8 +251,102 @@ pub fn run_check_with_filter(
   trust: &TrustPolicy,
   filter: &ToolFilter,
 ) -> Result<CheckReport, KvorError> {
+  run_check_with_options(ws_dir, raw_targets, max_lsp_procs, None, trust, filter)
+}
+
+#[derive(Default)]
+pub(crate) struct InactiveSkipAcc {
+  pub files: usize,
+  pub stacks: BTreeSet<&'static str>,
+  pub tools: BTreeSet<ToolId>,
+}
+
+struct CheckBudgetGate {
+  budget_bytes: Option<u64>,
+  next_id: AtomicU64,
+  active: Mutex<Vec<(u64, ToolId, Option<u32>)>>,
+  cv: Condvar,
+}
+
+struct CheckActiveGuard<'a> {
+  gate: &'a CheckBudgetGate,
+  id: u64,
+}
+
+impl CheckActiveGuard<'_> {
+  fn set_pid(&self, pid: Option<u32>) {
+    let mut g = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = g.iter_mut().find(|x| x.0 == self.id) {
+      entry.2 = pid;
+    }
+  }
+}
+
+impl Drop for CheckActiveGuard<'_> {
+  fn drop(&mut self) {
+    let mut g = self.gate.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = g.iter().position(|x| x.0 == self.id) {
+      g.swap_remove(pos);
+    }
+    self.gate.cv.notify_all();
+  }
+}
+
+impl CheckBudgetGate {
+  fn new(budget_bytes: Option<u64>) -> Self {
+    Self {
+      budget_bytes: budget_bytes.filter(|&b| b > 0),
+      next_id: AtomicU64::new(1),
+      active: Mutex::new(Vec::new()),
+      cv: Condvar::new(),
+    }
+  }
+
+  fn acquire_slot(&self, tool: ToolId) -> CheckActiveGuard<'_> {
+    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let Some(budget) = self.budget_bytes else {
+      self.active.lock().unwrap_or_else(PoisonError::into_inner).push((id, tool, None));
+      return CheckActiveGuard { gate: self, id };
+    };
+    loop {
+      let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+      if g.is_empty() {
+        g.push((id, tool, None));
+        return CheckActiveGuard { gate: self, id };
+      }
+      let pooled_rss = g.iter().fold(0_u64, |acc, (_, t, pid)| {
+        let rss = (*pid)
+          .and_then(read_proc_pid_vmrss_bytes)
+          .unwrap_or_else(|| u64::from(t.weight()).saturating_mul(DEFAULT_FALLBACK_WEIGHT_RSS_BYTES));
+        acc.saturating_add(rss)
+      });
+      if detect_memory_pressure(&HostResources::default(), pooled_rss, Some(budget)).is_none() {
+        g.push((id, tool, None));
+        return CheckActiveGuard { gate: self, id };
+      }
+      let _ = self.cv.wait_timeout(g, std::time::Duration::from_millis(50));
+    }
+  }
+}
+
+type TrustedRouteCand = (ToolId, ToolActivation, PathBuf);
+type PlannedTarget<'a> = (&'a Target, Vec<TrustedRouteCand>, bool, Vec<ToolId>);
+type LazyCollectResult<P> = (Vec<Target>, usize, bool, InactiveSkipAcc, Option<P>);
+
+/// Runs a one-shot check with explicit [`ToolFilter`] and optional runtime `memory_budget_bytes` RSS gating.
+///
+/// # Errors
+/// Returns [`KvorError`] on confinement violations, `ToolNotInstalled`, binary files, or total LSP failure.
+#[allow(clippy::too_many_lines)]
+pub fn run_check_with_options(
+  ws_dir: &Path,
+  raw_targets: &[PathBuf],
+  max_lsp_procs: usize,
+  memory_budget_bytes: Option<u64>,
+  trust: &TrustPolicy,
+  filter: &ToolFilter,
+) -> Result<CheckReport, KvorError> {
   let allowed = AllowedRoots::new([ws_dir])?;
-  let ws = allowed.validate_workspace_dir(ws_dir)?;
   for raw in raw_targets {
     validate_raw_path_with_roots(raw, Some(&allowed))?;
     if !raw.is_absolute() {
@@ -257,19 +354,36 @@ pub fn run_check_with_filter(
     }
   }
   let protected = crate::state::protected_state_dirs(None, None);
-  let (targets, _, has_dir) = collect_targets_impl(&allowed, &ws, raw_targets, false, &protected)?;
+  let ws = allowed.validate_workspace_dir_with_protected(ws_dir, &protected)?;
+  validate_raw_targets_pre_scan(&allowed, &ws, raw_targets, &protected)?;
+  let (targets, _, has_dir, walk_skipped, lazy_profile) = collect_targets_lazy(
+    &allowed,
+    &ws,
+    raw_targets,
+    false,
+    &protected,
+    || scan_workspace_profile(&ws, filter, &protected),
+  )?;
   let is_single_file = raw_targets.len() == 1 && !has_dir && targets.len() == 1;
   let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
+  let mut skipped_inactive_files = walk_skipped.files;
+  let mut inactive_stack_set: BTreeSet<&'static str> = walk_skipped.stacks;
+  for &it in &walk_skipped.tools {
+    record_server_status(&mut statuses, it, ServerState::StackInactive);
+  }
   if targets.is_empty() {
+    let active_stacks = lazy_profile.as_ref().map_or_else(Vec::new, WorkspaceProfile::active_stack_labels);
     return Ok(CheckReport {
       workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0,
       info_count: 0, hint_count: 0, degraded: false,
       diagnostics: Vec::new(), skipped_files: 0, skipped_untrusted: Vec::new(),
-      skipped_inactive_files: 0, inactive_stacks: Vec::new(), active_stacks: Vec::new(),
-      server_status: Vec::new(),
+      skipped_inactive_files,
+      inactive_stacks: inactive_stack_set.into_iter().collect(),
+      active_stacks,
+      server_status: collect_server_status(statuses),
     });
   }
-  let profile = scan_workspace_profile(&ws, filter, &protected);
+  let profile = lazy_profile.unwrap_or_else(|| scan_workspace_profile(&ws, filter, &protected));
   let active_stacks = profile.active_stack_labels();
   let empty_report = |skipped_files: usize, skipped: &BTreeSet<ToolId>, skipped_inactive: usize, inactive: Vec<&'static str>, status: Vec<ServerStatus>| CheckReport {
     workspace: ws.display().to_string(), checked_files: 0, error_count: 0, warning_count: 0,
@@ -279,17 +393,15 @@ pub fn run_check_with_filter(
     server_status: status,
   };
 
-  let mut resolved_cache: HashMap<ToolId, Option<ResolvedTool>> = HashMap::new();
   let mut subroot_cache: HashMap<(PathBuf, ToolId), SubrootResolution> = HashMap::new();
-  let mut by_group: BTreeMap<(ToolId, PathBuf), Vec<Target>> = BTreeMap::new();
-  let (mut skipped_tools, mut skipped_files) = (BTreeSet::new(), 0usize);
-  let (mut skipped_inactive_files, mut inactive_stack_set) = (0usize, BTreeSet::new());
+  let mut skipped_tools = BTreeSet::new();
+  let mut to_resolve: BTreeSet<ToolId> = BTreeSet::new();
+  let mut planned: Vec<PlannedTarget<'_>> = Vec::with_capacity(targets.len());
+  // Pass 1: route, subroot anchor, and trust-gate BEFORE calling resolve_tools_batch.
   for t in &targets {
-    let mut resolved_any = false;
+    let mut trusted_cands = Vec::with_capacity(t.spec.tools.len());
     let mut skipped_any = false;
-    let mut missing_required: Vec<ToolId> = Vec::new();
-    let mut missing_optional: Vec<ToolId> = Vec::new();
-    let mut inactive_tools: Vec<ToolId> = Vec::new();
+    let mut inactive_tools = Vec::new();
     for &tool in t.spec.tools {
       let Some(&activation) = profile.active_tools.get(&tool) else {
         inactive_tools.push(tool);
@@ -307,7 +419,24 @@ pub fn run_check_with_filter(
         skipped_any = true;
         continue;
       }
-      let available = resolved_cache.entry(tool).or_insert_with(|| resolve_tool(tool)).is_some();
+      to_resolve.insert(tool);
+      trusted_cands.push((tool, activation, subroot));
+    }
+    planned.push((t, trusted_cands, skipped_any, inactive_tools));
+  }
+
+  let resolve_list: Vec<ToolId> = to_resolve.into_iter().collect();
+  let resolved_cache: HashMap<ToolId, Option<ResolvedTool>> = resolve_tools_batch(&resolve_list).into_iter().collect();
+
+  let mut by_group: BTreeMap<(ToolId, PathBuf), Vec<Target>> = BTreeMap::new();
+  let mut skipped_files = 0usize;
+  let mut in_targets_inactive = 0usize;
+  for (t, trusted_cands, skipped_any, mut inactive_tools) in planned {
+    let mut resolved_any = false;
+    let mut missing_required: Vec<ToolId> = Vec::new();
+    let mut missing_optional: Vec<ToolId> = Vec::new();
+    for (tool, activation, subroot) in trusted_cands {
+      let available = resolved_cache.get(&tool).is_some_and(Option::is_some);
       if available {
         resolved_any = true;
         by_group.entry((tool, subroot)).or_default().push(t.clone());
@@ -328,11 +457,13 @@ pub fn run_check_with_filter(
         if is_single_file {
           return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: t.ext.clone() });
         }
+        in_targets_inactive += 1;
         skipped_inactive_files += 1;
         for &mt in &missing_optional { inactive_stack_set.insert(mt.role().label()); }
         continue;
       }
       if !inactive_tools.is_empty() {
+        in_targets_inactive += 1;
         skipped_inactive_files += 1;
         for &it in &inactive_tools {
           inactive_stack_set.insert(it.role().label());
@@ -357,27 +488,31 @@ pub fn run_check_with_filter(
   }
 
   let worker_count = max_lsp_procs.clamp(1, 32).min(work_items.len().max(1));
+  let budget_gate = CheckBudgetGate::new(memory_budget_bytes);
   let next_idx = AtomicUsize::new(0);
   let slots: Mutex<Vec<GroupOutcomeSlot>> = Mutex::new((0..work_items.len()).map(|_| None).collect());
   thread::scope(|scope| {
     for _ in 0..worker_count {
-      scope.spawn(|| loop {
-        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-        if idx >= work_items.len() { break; }
-        let (ref spawn_cfg, tool, ref grp) = work_items[idx];
+      let (gate_ref, next_ref, work_ref, slots_ref) = (&budget_gate, &next_idx, &work_items, &slots);
+      scope.spawn(move || loop {
+        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+        if idx >= work_ref.len() { break; }
+        let (ref spawn_cfg, tool, ref grp) = work_ref[idx];
+        let guard = gate_ref.acquire_slot(tool);
         let outcome = (|| -> Result<(Vec<NormalizedDiagnostic>, bool), KvorError> {
           let mut h = LspServerHandle::spawn(spawn_cfg.clone())?;
+          guard.set_pid(h.child_pid());
           let res = run_group(&h, tool, grp);
           let indexing = h.has_active_progress();
           h.shutdown();
           res.map(|ds| (ds, indexing))
         })();
-        slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(outcome);
+        slots_ref.lock().unwrap_or_else(PoisonError::into_inner)[idx] = Some(outcome);
       });
     }
   });
 
-  let mut outcomes = slots.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let mut outcomes = slots.into_inner().unwrap_or_else(PoisonError::into_inner);
   let (mut succeeded_files, mut failed_groups, mut raw_diags, mut degraded) = (HashSet::new(), Vec::new(), Vec::new(), false);
   for (idx, slot) in outcomes.iter_mut().enumerate() {
     let tool = work_items[idx].1;
@@ -403,7 +538,9 @@ pub fn run_check_with_filter(
   let info_count = diags.iter().filter(|d| d.severity == DiagSeverity::Information).count();
   let hint_count = diags.iter().filter(|d| d.severity == DiagSeverity::Hint).count();
   Ok(CheckReport {
-    workspace: ws.display().to_string(), checked_files: targets.len() - skipped_files - skipped_inactive_files, error_count, warning_count,
+    workspace: ws.display().to_string(),
+    checked_files: targets.len() - skipped_files - in_targets_inactive,
+    error_count, warning_count,
     info_count, hint_count, degraded, diagnostics: diags, skipped_files,
     skipped_untrusted: skipped_bin_names(&skipped_tools),
     skipped_inactive_files,
@@ -468,25 +605,41 @@ pub(crate) fn read_utf8(p: &Path) -> Result<String, KvorError> {
   String::from_utf8(b).map_err(|_| KvorError::BinaryOrInvalidUtf8(p.to_path_buf()))
 }
 
-pub(crate) fn collect_targets_with_protected(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], protected: &[PathBuf]) -> Result<Vec<Target>, KvorError> {
-  collect_targets_impl(allowed, ws, raw_targets, false, protected).map(|(targets, _, _)| targets)
-}
-
-pub(crate) fn collect_targets_lenient_ext_with_protected(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], protected: &[PathBuf]) -> Result<(Vec<Target>, usize, bool), KvorError> {
-  collect_targets_impl(allowed, ws, raw_targets, true, protected)
-}
-
-fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBuf], skip_unsupported: bool, protected: &[PathBuf]) -> Result<(Vec<Target>, usize, bool), KvorError> {
-  let inputs = if raw_targets.is_empty() { vec![ws.to_path_buf()] } else { raw_targets.to_vec() };
-  let (mut seen, mut out, mut visited, mut unsupported_skipped, mut has_dir) = (HashSet::new(), Vec::new(), 0usize, 0usize, false);
-  for raw in &inputs {
+fn validate_raw_targets_pre_scan(
+  allowed: &AllowedRoots,
+  ws: &Path,
+  raw_targets: &[PathBuf],
+  protected: &[PathBuf],
+) -> Result<(), KvorError> {
+  for raw in raw_targets {
     validate_raw_path_with_roots(raw, Some(allowed))?;
-    if !raw.is_absolute() { check_rel_escape(raw)?; }
+    if !raw.is_absolute() {
+      check_rel_escape(raw)?;
+    }
     let joined = if raw.is_absolute() { raw.clone() } else { ws.join(raw) };
     validate_raw_path_with_roots(&joined, Some(allowed))?;
     if is_secret_or_vcs_path(&joined) || crate::state::is_inside_protected_state_dir(&joined, protected) {
       return Err(PathError::DeniedSecretPath(joined).into());
     }
+  }
+  Ok(())
+}
+
+pub(crate) fn collect_targets_lazy<P: std::borrow::Borrow<WorkspaceProfile>>(
+  allowed: &AllowedRoots,
+  ws: &Path,
+  raw_targets: &[PathBuf],
+  skip_unsupported: bool,
+  protected: &[PathBuf],
+  mut make_profile: impl FnMut() -> P,
+) -> Result<LazyCollectResult<P>, KvorError> {
+  validate_raw_targets_pre_scan(allowed, ws, raw_targets, protected)?;
+  let inputs = if raw_targets.is_empty() { vec![ws.to_path_buf()] } else { raw_targets.to_vec() };
+  let (mut seen, mut out, mut visited, mut unsupported_skipped, mut has_dir) = (HashSet::new(), Vec::new(), 0usize, 0usize, false);
+  let mut skipped_inactive = InactiveSkipAcc::default();
+  let mut cached_profile: Option<P> = None;
+  for raw in &inputs {
+    let joined = if raw.is_absolute() { raw.clone() } else { ws.join(raw) };
     if fs::symlink_metadata(&joined).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
       let dc = allowed.validate_workspace_dir(&joined)?;
       if !dc.starts_with(ws) { return Err(KvorError::Path(PathError::OutsideWorkspace(dc))); }
@@ -494,7 +647,8 @@ fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBu
         return Err(PathError::DeniedSecretPath(dc).into());
       }
       has_dir = true;
-      walk_dir(allowed, ws, &dc, protected, &mut visited, &mut seen, &mut out)?;
+      let profile = cached_profile.get_or_insert_with(&mut make_profile);
+      walk_dir(allowed, ws, &dc, protected, Some((*profile).borrow()), &mut skipped_inactive, &mut visited, &mut seen, &mut out)?;
     } else {
       let v = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(allowed, ws, raw, protected)?;
       if let Some((spec, ext)) = route_path(v.canonical()) {
@@ -507,7 +661,7 @@ fn collect_targets_impl(allowed: &AllowedRoots, ws: &Path, raw_targets: &[PathBu
     }
   }
   out.sort_by(|a, b| a.path.rel_slash().cmp(b.path.rel_slash()));
-  Ok((out, unsupported_skipped, has_dir))
+  Ok((out, unsupported_skipped, has_dir, skipped_inactive, cached_profile))
 }
 
 enum WalkStep { Enter { dir: PathBuf, depth: usize }, Leave { checkpoint: usize } }
@@ -521,6 +675,7 @@ fn walk_routed<S>(
   protected: &[PathBuf],
   state: &mut S,
   want_spec: impl Fn(&S, &RouteSpec) -> bool,
+  mut should_resolve: impl FnMut(&mut S, &RouteSpec) -> bool,
   mut on_file: impl FnMut(&mut S, ValidatedWorkspacePath, RouteSpec, String) -> Result<bool, KvorError>,
 ) -> Result<(), KvorError> {
   let mut ignore_stack = IgnoreStack::for_ancestors(ws, start);
@@ -565,6 +720,7 @@ fn walk_routed<S>(
           if !want_spec(state, &spec) || is_secret_or_vcs_path(nm_path) { continue; }
           let path = strip_windows_verbatim_prefix(&entry.path());
           if is_secret_or_vcs_path(&path) || ignore_stack.is_ignored(&path, false) || crate::state::is_inside_protected_state_dir(&path, protected) { continue; }
+          if !should_resolve(state, &spec) { continue; }
           let Ok(v) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(allowed, ws, &path, protected) else { continue };
           if !on_file(state, v, spec, ext)? { return Ok(()); }
         }
@@ -574,15 +730,48 @@ fn walk_routed<S>(
   Ok(())
 }
 
-fn walk_dir(allowed: &AllowedRoots, ws: &Path, start: &Path, protected: &[PathBuf], _visited: &mut usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Target>) -> Result<(), KvorError> {
-  let mut acc = (seen, out);
-  walk_routed(allowed, ws, start, true, protected, &mut acc, |_, _| true, |(seen_set, targets), v, spec, ext| {
-    if seen_set.insert(v.canonical().to_path_buf()) {
-      if targets.len() >= 10_000 { return Err(KvorError::WalkLimitExceeded(10_000)); }
-      targets.push(Target { path: v, spec, ext });
-    }
-    Ok(true)
-  })
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+  allowed: &AllowedRoots,
+  ws: &Path,
+  start: &Path,
+  protected: &[PathBuf],
+  profile: Option<&WorkspaceProfile>,
+  skipped_inactive: &mut InactiveSkipAcc,
+  _visited: &mut usize,
+  seen: &mut HashSet<PathBuf>,
+  out: &mut Vec<Target>,
+) -> Result<(), KvorError> {
+  let mut acc = (seen, out, skipped_inactive);
+  walk_routed(
+    allowed,
+    ws,
+    start,
+    true,
+    protected,
+    &mut acc,
+    |_, _| true,
+    |(_, _, skip_acc), spec| {
+      if let Some(prof) = profile
+        && !spec.tools.iter().any(|t| prof.active_tools.contains_key(t))
+      {
+        skip_acc.files += 1;
+        for &t in spec.tools {
+          skip_acc.stacks.insert(t.role().label());
+          skip_acc.tools.insert(t);
+        }
+        return false;
+      }
+      true
+    },
+    |(seen_set, targets, _), v, spec, ext| {
+      if seen_set.insert(v.canonical().to_path_buf()) {
+        if targets.len() >= 10_000 { return Err(KvorError::WalkLimitExceeded(10_000)); }
+        targets.push(Target { path: v, spec, ext });
+      }
+      Ok(true)
+    },
+  )
 }
 
 pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path, protected: &[PathBuf]) -> (BTreeSet<String>, BTreeSet<ToolId>) {
@@ -595,6 +784,7 @@ pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path, prote
     protected,
     &mut acc,
     |(langs, tools), spec| !langs.contains(spec.lang) || spec.tools.iter().any(|t| !tools.contains(t)),
+    |_, _| true,
     |(langs, tools), _, spec, _| {
       langs.insert(spec.lang.to_owned());
       for &tool in spec.tools { tools.insert(tool); }
@@ -607,6 +797,7 @@ pub(crate) fn probe_workspace_languages(allowed: &AllowedRoots, ws: &Path, prote
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::toolchain::resolve_tool;
   #[test]
   fn ext_routing() {
     assert_eq!(route_extension(Path::new("a.json")), Some((ToolId::Tvek, "json", "json".into())));

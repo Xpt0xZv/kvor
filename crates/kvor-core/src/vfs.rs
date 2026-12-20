@@ -1,7 +1,6 @@
 use crate::check::{
   CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, ServerState, ServerStatus, Target,
-  collect_server_status, collect_targets_lenient_ext_with_protected,
-  collect_targets_with_protected, norm_diag, probe_workspace_languages, read_utf8,
+  collect_server_status, collect_targets_lazy, norm_diag, probe_workspace_languages, read_utf8,
   record_server_status, run_group, skipped_bin_names,
 };
 use crate::diagnostics::{
@@ -68,6 +67,7 @@ const MAX_WARM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLAY_OPEN_FILES: usize = 64;
 const MAX_EXTRA_BUFFERS: usize = 128;
 const MAX_CACHED_PROFILES: usize = 64;
+const MAX_LINE_COL_BUF_CACHE: usize = 16;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -465,6 +465,73 @@ type LeaseSlot = Arc<(Mutex<bool>, Condvar)>;
 
 pub(crate) struct PoolEntry { pub handle: Arc<LspServerHandle>, pub workspace_root: PathBuf, pub last_used: Instant }
 
+#[derive(Default)]
+pub(crate) struct ProfileCacheState {
+  entries: HashMap<PathBuf, (u64, u64, Arc<WorkspaceProfile>)>,
+  next_gen: u64,
+  invalidated_gen: u64,
+  clock: u64,
+}
+
+impl ProfileCacheState {
+  fn next_generation(&mut self) -> u64 {
+    self.next_gen = self.next_gen.wrapping_add(1);
+    self.next_gen
+  }
+
+  fn get_cached(&mut self, ws: &Path) -> Option<Arc<WorkspaceProfile>> {
+    if let Some((_, last_used, prof)) = self.entries.get_mut(ws) {
+      self.clock = self.clock.wrapping_add(1);
+      *last_used = self.clock;
+      return Some(Arc::clone(prof));
+    }
+    None
+  }
+
+  fn insert_if_newer(&mut self, ws: PathBuf, start_gen: u64, computed: Arc<WorkspaceProfile>) -> Arc<WorkspaceProfile> {
+    if start_gen <= self.invalidated_gen {
+      return computed;
+    }
+    if let Some((existing_gen, last_used, existing)) = self.entries.get_mut(&ws)
+      && *existing_gen >= start_gen
+    {
+      self.clock = self.clock.wrapping_add(1);
+      *last_used = self.clock;
+      return Arc::clone(existing);
+    }
+    if !self.entries.contains_key(&ws) && self.entries.len() >= MAX_CACHED_PROFILES
+      && let Some(lru_key) = self
+        .entries
+        .iter()
+        .min_by_key(|(_, (_, lu, _))| *lu)
+        .map(|(k, _)| k.clone())
+    {
+      self.entries.remove(&lru_key);
+    }
+    self.clock = self.clock.wrapping_add(1);
+    self.entries.insert(ws, (start_gen, self.clock, Arc::clone(&computed)));
+    computed
+  }
+
+  fn update_markerless_tools(&mut self, ws: &Path, expected: &Arc<WorkspaceProfile>, detected: BTreeSet<ToolId>) {
+    if let Some((_, last_used, current)) = self.entries.get_mut(ws)
+      && Arc::ptr_eq(current, expected)
+    {
+      let mut next = (**current).clone();
+      next.markerless_tools = Some(detected);
+      *current = Arc::new(next);
+      self.clock = self.clock.wrapping_add(1);
+      *last_used = self.clock;
+    }
+  }
+
+  fn clear_and_invalidate(&mut self) {
+    self.entries.clear();
+    let g = self.next_generation();
+    self.invalidated_gen = g;
+  }
+}
+
 pub(crate) struct SessionShared {
   pub allowed: AllowedRoots, pub active_ws: Mutex<PathBuf>, pub servers: Mutex<HashMap<RouteKey, PoolEntry>>,
   pub breakers: Mutex<HashMap<RouteKey, Arc<Mutex<CircuitBreaker>>>>, pub spawner: Option<Arc<CustomSpawner>>,
@@ -478,7 +545,7 @@ pub(crate) struct SessionShared {
   pub protected_state_dirs: Mutex<Arc<[PathBuf]>>,
   pub read_only: AtomicBool,
   pub tool_filter: Mutex<ToolFilter>,
-  pub profiles: Mutex<HashMap<PathBuf, Arc<WorkspaceProfile>>>,
+  pub profiles: Mutex<ProfileCacheState>,
   pub memory_budget_bytes: AtomicU64,
   pub drvfs_cache: Mutex<HashMap<PathBuf, bool>>,
   pub active_ws_drvfs: AtomicBool,
@@ -491,7 +558,11 @@ impl Drop for UriLeaseGuard {
   fn drop(&mut self) { let mut g = lk(&self.0.0); *g = false; self.0.1.notify_one(); }
 }
 
-struct OverlayPinGuard<'a> { sess: &'a WorkspaceSession, uris: Vec<String> }
+pub(crate) struct OverlayPinGuard<'a> { sess: &'a WorkspaceSession, uris: Vec<String> }
+impl<'a> OverlayPinGuard<'a> {
+  pub(crate) fn new(sess: &'a WorkspaceSession, uris: Vec<String>) -> Self { Self { sess, uris } }
+  pub(crate) fn push(&mut self, uri: String) { self.uris.push(uri); }
+}
 impl Drop for OverlayPinGuard<'_> {
   fn drop(&mut self) { if !self.uris.is_empty() { self.sess.unpin_uris(&self.uris); } }
 }
@@ -680,16 +751,15 @@ impl SessionShared {
     self.active_ws_drvfs.load(Ordering::Relaxed)
   }
 
-  fn lease_slot(&self, uri: &str) -> LeaseSlot {
-    let ci = cfg!(windows) || self.is_active_ws_drvfs();
-    let key = lease_key_ci(uri, ci);
+  fn lease_slot(&self, uri: &str, case_insensitive: bool) -> LeaseSlot {
+    let key = lease_key_ci(uri, case_insensitive);
     let mut m = lk(&self.leases);
     if m.len() > 4096 { m.retain(|_, s| Arc::strong_count(s) > 1 || *lk(&s.0)); }
     Arc::clone(m.entry(key).or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))))
   }
 
-  pub(crate) fn lock_uri(&self, uri: &str) -> Result<UriLeaseGuard, KvorError> {
-    let slot = self.lease_slot(uri);
+  pub(crate) fn lock_uri(&self, uri: &str, case_insensitive: bool) -> Result<UriLeaseGuard, KvorError> {
+    let slot = self.lease_slot(uri, case_insensitive);
     let mut g = lk(&slot.0);
     if *g {
       g = slot.1.wait_timeout_while(g, LEASE_TIMEOUT, |&mut b| b).unwrap_or_else(PoisonError::into_inner).0;
@@ -698,8 +768,8 @@ impl SessionShared {
     *g = true; drop(g); Ok(UriLeaseGuard(slot))
   }
 
-  pub(crate) fn try_lock_uri(&self, uri: &str) -> Option<UriLeaseGuard> {
-    let slot = self.lease_slot(uri);
+  pub(crate) fn try_lock_uri(&self, uri: &str, case_insensitive: bool) -> Option<UriLeaseGuard> {
+    let slot = self.lease_slot(uri, case_insensitive);
     let Ok(mut g) = slot.0.try_lock() else { return None };
     if *g { return None; }
     *g = true; drop(g); Some(UriLeaseGuard(slot))
@@ -802,38 +872,38 @@ impl SessionShared {
     }
   }
 
-  pub(crate) fn check_not_protected(&self, path: &Path) -> Result<(), KvorError> {
-    if crate::state::is_inside_protected_state_dir(path, &lk(&self.protected_state_dirs)) {
+  pub(crate) fn check_not_protected(&self, path: &Path) -> Result<Arc<[PathBuf]>, KvorError> {
+    let protected = lk(&self.protected_state_dirs).clone();
+    if crate::state::is_inside_protected_state_dir(path, &protected) {
       return Err(KvorError::Path(PathError::DeniedSecretPath(path.to_path_buf())));
     }
-    Ok(())
+    Ok(protected)
   }
 
   pub(crate) fn workspace_profile(&self, ws: &Path) -> Arc<WorkspaceProfile> {
-    if let Some(hit) = lk(&self.profiles).get(ws).cloned() {
-      return hit;
-    }
+    let start_gen = {
+      let mut cache = lk(&self.profiles);
+      if let Some(hit) = cache.get_cached(ws) {
+        return hit;
+      }
+      cache.next_generation()
+    };
     let filter = lk(&self.tool_filter).clone();
     let protected = lk(&self.protected_state_dirs).clone();
     let computed = Arc::new(scan_workspace_profile(ws, &filter, &protected));
-    let mut cache = lk(&self.profiles);
-    if cache.len() >= MAX_CACHED_PROFILES {
-      cache.clear();
-    }
-    cache.insert(ws.to_path_buf(), Arc::clone(&computed));
-    computed
+    lk(&self.profiles).insert_if_newer(ws.to_path_buf(), start_gen, computed)
   }
 
   pub(crate) fn refresh_workspace_profile(&self, ws: &Path) -> Arc<WorkspaceProfile> {
+    let start_gen = lk(&self.profiles).next_generation();
     let filter = lk(&self.tool_filter).clone();
     let protected = lk(&self.protected_state_dirs).clone();
     let computed = Arc::new(scan_workspace_profile(ws, &filter, &protected));
-    let mut cache = lk(&self.profiles);
-    if cache.len() >= MAX_CACHED_PROFILES && !cache.contains_key(ws) {
-      cache.clear();
-    }
-    cache.insert(ws.to_path_buf(), Arc::clone(&computed));
-    computed
+    lk(&self.profiles).insert_if_newer(ws.to_path_buf(), start_gen, computed)
+  }
+
+  fn cache_markerless_tools(&self, ws: &Path, expected: &Arc<WorkspaceProfile>, detected: BTreeSet<ToolId>) {
+    lk(&self.profiles).update_markerless_tools(ws, expected, detected);
   }
 
   fn prepare_eviction_snapshot(&self, to_drop: &mut Vec<PoolEntry>) -> (EvictionRegime, HashMap<RouteKey, u64>) {
@@ -881,7 +951,7 @@ impl SessionShared {
       }
     }
     let mut to_drop = Vec::new();
-    let (regime, rss_map) = self.prepare_eviction_snapshot(&mut to_drop);
+    let (mut regime, mut rss_map) = self.prepare_eviction_snapshot(&mut to_drop);
     {
       let mut m = lk(&self.servers);
       if let Some(ex) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) {
@@ -902,12 +972,27 @@ impl SessionShared {
     };
 
     let mut race_drop = Vec::new();
-    let (chosen, need_replay) = {
-      let mut m = lk(&self.servers);
-      if let Some(w) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) { w.last_used = Instant::now(); (Arc::clone(&w.handle), false) } else {
-        evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, regime, &rss_map, &mut race_drop);
-        m.insert(key.clone(), PoolEntry { handle: Arc::clone(&spawned), workspace_root: ws.to_path_buf(), last_used: Instant::now() });
-        (Arc::clone(&spawned), true)
+    let mut attempt = 0u8;
+    let (chosen, need_replay) = loop {
+      let needs_refresh = {
+        let mut m = lk(&self.servers);
+        if let Some(w) = m.get_mut(&key).filter(|e| !e.handle.is_closed()) {
+          w.last_used = Instant::now();
+          break (Arc::clone(&w.handle), false);
+        }
+        let membership_changed = m.len() != rss_map.len() || m.keys().any(|k| !rss_map.contains_key(k));
+        if !membership_changed || attempt >= 3 {
+          evict_lru_locked(&mut m, max_procs.saturating_sub(1), active_keys, pending, regime, &rss_map, &mut race_drop);
+          m.insert(key.clone(), PoolEntry { handle: Arc::clone(&spawned), workspace_root: ws.to_path_buf(), last_used: Instant::now() });
+          break (Arc::clone(&spawned), true);
+        }
+        true
+      };
+      if needs_refresh {
+        attempt += 1;
+        let (next_regime, next_rss) = self.prepare_eviction_snapshot(&mut race_drop);
+        regime = next_regime;
+        rss_map = next_rss;
       }
     };
     drop(race_drop);
@@ -1028,7 +1113,7 @@ impl WorkspaceSession {
       protected_state_dirs: Mutex::new(Arc::from(protected)),
       read_only: AtomicBool::new(false),
       tool_filter: Mutex::new(ToolFilter::default()),
-      profiles: Mutex::new(HashMap::new()),
+      profiles: Mutex::new(ProfileCacheState::default()),
       memory_budget_bytes: AtomicU64::new(0),
       drvfs_cache: Mutex::new(drvfs_init),
       active_ws_drvfs: AtomicBool::new(ws_drvfs),
@@ -1050,7 +1135,7 @@ impl WorkspaceSession {
   #[must_use]
   pub fn with_tool_filter(self, filter: ToolFilter) -> Self {
     *lk(&self.inner.tool_filter) = filter;
-    lk(&self.inner.profiles).clear();
+    lk(&self.inner.profiles).clear_and_invalidate();
     self
   }
 
@@ -1217,6 +1302,8 @@ impl WorkspaceSession {
       missing_required: Vec::new(),
       missing_optional: Vec::new(),
     };
+    let mut trusted_cands: Vec<(ToolId, ToolActivation, PathBuf)> = Vec::with_capacity(tools.len());
+    let mut to_resolve: Vec<ToolId> = Vec::new();
     for &tool in tools {
       let Some(&activation) = profile.active_tools.get(&tool) else {
         selection.inactive_tools.push(tool);
@@ -1232,8 +1319,18 @@ impl WorkspaceSession {
         selection.skipped.insert(tool);
         continue;
       }
-      let available = self.inner.spawner.is_some()
-        || *tool_cache.entry(tool).or_insert_with(|| resolve_tool(tool).is_some());
+      if self.inner.spawner.is_none() && !tool_cache.contains_key(&tool) && !to_resolve.contains(&tool) {
+        to_resolve.push(tool);
+      }
+      trusted_cands.push((tool, activation, subroot));
+    }
+    if !to_resolve.is_empty() {
+      for (t, res) in resolve_tools_batch(&to_resolve) {
+        tool_cache.insert(t, res.is_some());
+      }
+    }
+    for (tool, activation, subroot) in trusted_cands {
+      let available = self.inner.spawner.is_some() || tool_cache.get(&tool).copied().unwrap_or(false);
       if available {
         selection.routes.push((tool, subroot));
       } else {
@@ -1257,9 +1354,8 @@ impl WorkspaceSession {
     if let Some(raw_ws) = explicit_ws {
       validate_raw_path_with_roots(raw_ws, Some(&self.inner.allowed))?;
       let candidate = if raw_ws.is_absolute() { raw_ws.to_path_buf() } else { active.join(raw_ws) };
-      self.inner.check_not_protected(&candidate)?;
-      let ws = self.inner.allowed.validate_workspace_dir(&candidate)?;
-      self.inner.check_not_protected(&ws)?;
+      let protected = self.inner.check_not_protected(&candidate)?;
+      let ws = self.inner.allowed.validate_workspace_dir_with_protected(&candidate, &protected)?;
       for &raw_target in targets {
         validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
         if !raw_target.is_absolute() {
@@ -1347,9 +1443,8 @@ impl WorkspaceSession {
     validate_raw_path_with_roots(candidate, Some(&self.inner.allowed))?;
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
-    self.inner.check_not_protected(&target)?;
-    let next = self.inner.allowed.validate_workspace_dir(&target)?;
-    self.inner.check_not_protected(&next)?;
+    let protected = self.inner.check_not_protected(&target)?;
+    let next = self.inner.allowed.validate_workspace_dir_with_protected(&target, &protected)?;
     trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.inner.active_ws), next.clone());
     let next_drvfs = self.inner.is_drvfs(&next);
@@ -1474,13 +1569,13 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
 
     let protected = lk(&self.inner.protected_state_dirs).clone();
-    let profile = self.inner.workspace_profile(&ws);
     if paths.is_none()
       && let Some(raw) = single_path.filter(|_| !root)
       && !fs::symlink_metadata(prep_candidate_with_protected(&self.inner.allowed, &ws, raw, &protected)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
       let vp = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, &ws, raw, &protected)?;
       let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
+      let profile = self.inner.workspace_profile(&ws);
       let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
         SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
         SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
@@ -1516,16 +1611,26 @@ impl WorkspaceSession {
       }, false));
     }
 
-    let (targets, unsupported_skipped, use_dir_default_sev) = if let Some(ps) = paths {
-      collect_targets_lenient_ext_with_protected(&self.inner.allowed, &ws, ps, &protected)?
+    let (targets, unsupported_skipped, use_dir_default_sev, walk_skipped, lazy_profile) = if let Some(ps) = paths {
+      let (t, u, hd, sk, lp) = collect_targets_lazy(&self.inner.allowed, &ws, ps, true, &protected, || {
+        self.inner.workspace_profile(&ws)
+      })?;
+      (t, u, hd, sk, lp)
     } else {
       let raw_vec = single_path.filter(|_| !root).map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-      (collect_targets_with_protected(&self.inner.allowed, &ws, &raw_vec, &protected)?, 0usize, true)
+      let (t, _, _, sk, lp) = collect_targets_lazy(&self.inner.allowed, &ws, &raw_vec, false, &protected, || {
+        self.inner.workspace_profile(&ws)
+      })?;
+      (t, 0usize, true, sk, lp)
     };
+    let profile = lazy_profile.unwrap_or_else(|| self.inner.workspace_profile(&ws));
     let (mut by_group, mut tset, mut lset) = (BTreeMap::<RouteKey, Vec<(Target, Vec<RouteKey>)>>::new(), BTreeSet::new(), BTreeSet::new());
     let (mut tool_cache, mut subroot_cache, trust) = (HashMap::new(), HashMap::new(), self.inner.trust_policy());
     let (mut skipped_tools, mut skipped_untrusted_files) = (BTreeSet::new(), 0usize);
-    let (mut skipped_inactive_files, mut inactive_stack_set) = (0usize, BTreeSet::new());
+    let (mut in_targets_inactive, mut skipped_inactive_files, mut inactive_stack_set) = (0usize, walk_skipped.files, walk_skipped.stacks);
+    for &it in &walk_skipped.tools {
+      record_server_status(&mut statuses, it, ServerState::StackInactive);
+    }
     for t in &targets {
       let selection = self.active_routes_for_tools_cached(&ws, t.path.canonical(), t.spec.tools, &profile, &trust, &mut tool_cache, &mut subroot_cache);
       for &tool in &selection.skipped { record_server_status(&mut statuses, tool, ServerState::UntrustedSkipped); }
@@ -1539,11 +1644,13 @@ impl WorkspaceSession {
           return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: t.ext.clone() });
         }
         if !selection.missing_optional.is_empty() {
+          in_targets_inactive += 1;
           skipped_inactive_files += 1;
           for &mt in &selection.missing_optional { inactive_stack_set.insert(mt.role().label()); }
           continue;
         }
         if !selection.inactive_tools.is_empty() {
+          in_targets_inactive += 1;
           skipped_inactive_files += 1;
           for &it in &selection.inactive_tools {
             inactive_stack_set.insert(it.role().label());
@@ -1558,7 +1665,7 @@ impl WorkspaceSession {
       for (tool, sr) in &routes { tset.insert(*tool); by_group.entry((*tool, sr.clone())).or_default().push((t.clone(), routes.clone())); }
     }
     trace_route(match tset.len() { 0 => "-", 1 => tset.iter().next().map_or("-", |x| x.bin_name()), _ => "multi" }, match lset.len() { 0 => "-", 1 => lset.iter().next().copied().unwrap_or("-"), _ => "multi" }, true);
-    let checked_files = targets.len() - skipped_untrusted_files - skipped_inactive_files;
+    let checked_files = targets.len() - skipped_untrusted_files - in_targets_inactive;
     let total_skipped_files = unsupported_skipped + skipped_untrusted_files;
     let skipped_untrusted = skipped_bin_names(&skipped_tools);
     let inactive_stacks: Vec<&'static str> = inactive_stack_set.into_iter().collect();
@@ -1668,7 +1775,7 @@ impl WorkspaceSession {
     let profile = self.inner.workspace_profile(&ws);
     let empty_outline = |supported: bool, sts: BTreeMap<ToolId, ServerState>, skip: Vec<&'static str>, inactive: Vec<&'static str>, active: Vec<&'static str>| FileOutlineReport {
       workspace: ws.clone(),
-      file: vp.rel_slash().to_owned(),
+      file: strip_control_and_bidi(vp.rel_slash()),
       symbols: Vec::new(),
       total_symbols: 0,
       truncated: false,
@@ -1730,7 +1837,7 @@ impl WorkspaceSession {
       let symbols = map_outline_symbols(&buf, caps.position_encoding, raw_syms.into_iter().take(cap));
       return Ok(FileOutlineReport {
         workspace: ws,
-        file: vp.rel_slash().to_owned(),
+        file: strip_control_and_bidi(vp.rel_slash()),
         symbols,
         total_symbols,
         truncated,
@@ -1797,7 +1904,13 @@ impl WorkspaceSession {
     };
 
     let markerless_tools = if profile.markerless_fallback {
-      Some(probe_workspace_languages(&self.inner.allowed, &ws, &protected).1)
+      if let Some(ref cached) = profile.markerless_tools {
+        Some(cached.clone())
+      } else {
+        let detected = probe_workspace_languages(&self.inner.allowed, &ws, &protected).1;
+        self.inner.cache_markerless_tools(&ws, &profile, detected.clone());
+        Some(detected)
+      }
     } else {
       None
     };
@@ -1809,7 +1922,10 @@ impl WorkspaceSession {
       routes.push(rk);
     }
 
+    let max_procs = self.max_lsp_procs().max(1);
+    let cold_budget = max_procs.saturating_sub(routes.len());
     let mut skipped_tools = BTreeSet::new();
+    let mut cold_candidates: Vec<ToolId> = Vec::new();
     for tool in ToolId::ALL {
       if !tool.supports_workspace_symbols() || seen_tools.contains(&tool) {
         continue;
@@ -1831,8 +1947,21 @@ impl WorkspaceSession {
         skipped_tools.insert(tool);
         continue;
       }
-      if self.inner.spawner.is_some() || resolve_tool(tool).is_some() {
-        routes.push((tool, ws.clone()));
+      if cold_candidates.len() < cold_budget {
+        cold_candidates.push(tool);
+      }
+    }
+    if !cold_candidates.is_empty() {
+      if self.inner.spawner.is_some() {
+        for tool in cold_candidates {
+          routes.push((tool, ws.clone()));
+        }
+      } else {
+        for (tool, res) in resolve_tools_batch(&cold_candidates) {
+          if res.is_some() {
+            routes.push((tool, ws.clone()));
+          }
+        }
       }
     }
 
@@ -1920,7 +2049,7 @@ impl WorkspaceSession {
           (l, c)
         },
       );
-      let file = vp.rel_slash().to_owned();
+      let file = strip_control_and_bidi(vp.rel_slash());
       if !seen.insert((file.clone(), line, col, name.clone(), kind_str)) {
         continue;
       }
@@ -2006,7 +2135,7 @@ impl WorkspaceSession {
       SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
         trace_route("-", spec.lang, true);
         return Ok(InspectSymbolReport {
-          workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
+          workspace: ws, file: strip_control_and_bidi(vp.rel_slash()), matched_line: line.get(), hover: None, definitions: Vec::new(),
           prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
           callers: Vec::new(), callers_supported: false, callers_truncated: false,
           implementations: Vec::new(), implementations_supported: false,
@@ -2019,7 +2148,7 @@ impl WorkspaceSession {
       SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
         trace_route("-", spec.lang, true);
         return Ok(InspectSymbolReport {
-          workspace: ws, file: vp.rel_slash().to_owned(), matched_line: line.get(), hover: None, definitions: Vec::new(),
+          workspace: ws, file: strip_control_and_bidi(vp.rel_slash()), matched_line: line.get(), hover: None, definitions: Vec::new(),
           prod_references: Vec::new(), test_references: Vec::new(), total_references: 0, next_cursor: None,
           callers: Vec::new(), callers_supported: false, callers_truncated: false,
           implementations: Vec::new(), implementations_supported: false,
@@ -2052,43 +2181,40 @@ impl WorkspaceSession {
       };
       let (uri, pos, h_ref) = (vp.file_uri(), anc.lsp_pos, &*h);
       let (hv, df, rf, im, td, ch) = thread::scope(|s| {
-        let hv_j = s.spawn(move || h_ref.hover(uri, pos));
         let df_j = s.spawn(move || h_ref.goto_definition(uri, pos));
-        let rf_j = s.spawn(move || if inspect_opts.include_references { h_ref.references(uri, pos) } else { Ok(Vec::new()) });
-        let im_j = s.spawn(move || if inspect_opts.include_implementations { h_ref.goto_implementation(uri, pos) } else { Ok(None) });
-        let td_j = s.spawn(move || if inspect_opts.include_type_definition { h_ref.goto_type_definition(uri, pos) } else { Ok(None) });
-        let ch_j = s.spawn(move || -> Result<CallHierPair, LspError> {
-          match (inspect_opts.include_callers, inspect_opts.include_callees) {
-            (false, false) => Ok((None, None)),
-            (true, false) => Ok((h_ref.incoming_calls(uri, pos)?, None)),
-            (false, true) => Ok((None, h_ref.outgoing_calls(uri, pos)?)),
-            (true, true) => {
-              let Some(item_opt) = h_ref.prepare_call_hierarchy(uri, pos)? else {
-                return Ok((None, None));
-              };
-              let Some(item) = item_opt else {
-                return Ok((Some(Vec::new()), Some(Vec::new())));
-              };
-              let (ic_r, oc_r) = thread::scope(|inner| {
+        let rf_j = inspect_opts.include_references.then(|| s.spawn(move || h_ref.references(uri, pos)));
+        let im_j = inspect_opts.include_implementations.then(|| s.spawn(move || h_ref.goto_implementation(uri, pos)));
+        let td_j = inspect_opts.include_type_definition.then(|| s.spawn(move || h_ref.goto_type_definition(uri, pos)));
+        let ch_j = (inspect_opts.include_callers || inspect_opts.include_callees).then(|| {
+          s.spawn(move || -> Result<CallHierPair, LspError> {
+            match (inspect_opts.include_callers, inspect_opts.include_callees) {
+              (false, false) => Ok((None, None)),
+              (true, false) => Ok((h_ref.incoming_calls(uri, pos)?, None)),
+              (false, true) => Ok((None, h_ref.outgoing_calls(uri, pos)?)),
+              (true, true) => {
+                let Some(item_opt) = h_ref.prepare_call_hierarchy(uri, pos)? else {
+                  return Ok((None, None));
+                };
+                let Some(item) = item_opt else {
+                  return Ok((Some(Vec::new()), Some(Vec::new())));
+                };
                 let item_copy = item.clone();
-                let ic_i = inner.spawn(move || h_ref.incoming_calls_for_item(item_copy));
-                let oc_i = inner.spawn(move || h_ref.outgoing_calls_for_item(item));
-                (
-                  ic_i.join().unwrap_or(Err(LspError::Protocol("panic"))),
-                  oc_i.join().unwrap_or(Err(LspError::Protocol("panic"))),
-                )
-              });
-              Ok((ic_r?, oc_r?))
+                let ic_i = s.spawn(move || h_ref.incoming_calls_for_item(item_copy));
+                let oc_r = h_ref.outgoing_calls_for_item(item);
+                let ic_r = ic_i.join().unwrap_or(Err(LspError::Protocol("panic")));
+                Ok((ic_r?, oc_r?))
+              }
             }
-          }
+          })
         });
+        let hv_r = h_ref.hover(uri, pos);
         (
-          hv_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
+          hv_r,
           df_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
-          rf_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
-          im_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
-          td_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
-          ch_j.join().unwrap_or(Err(LspError::Protocol("panic"))),
+          rf_j.map_or(Ok(Vec::new()), |j| j.join().unwrap_or(Err(LspError::Protocol("panic")))),
+          im_j.map_or(Ok(None), |j| j.join().unwrap_or(Err(LspError::Protocol("panic")))),
+          td_j.map_or(Ok(None), |j| j.join().unwrap_or(Err(LspError::Protocol("panic")))),
+          ch_j.map_or(Ok((None, None)), |j| j.join().unwrap_or(Err(LspError::Protocol("panic")))),
         )
       });
       let (hover, def_locs, ref_locs, impl_locs, tdef_locs, (incoming_calls, outgoing_calls)) = match (hv, df, rf, im, td, ch) {
@@ -2292,10 +2418,22 @@ impl WorkspaceSession {
     trace_base(buf_cache.values().flatten().fold(0_u64, |a, b| a.saturating_add(estimate_tokens_bytes(b.as_str().as_bytes()))));
 
     let mut snippets = SnippetReader::new(self, &buf_cache);
+    if include_snippets {
+      let mut reqs: Vec<(&ValidatedWorkspacePath, u32)> = Vec::with_capacity(
+        def_coords.len() + ref_coords.len() + impl_coords.len() + tdef_coords.len() + caller_items.len() + out_items.len(),
+      );
+      for (v, l, _) in def_coords.iter().chain(&ref_coords).chain(&impl_coords).chain(&tdef_coords) {
+        reqs.push((v, *l));
+      }
+      for (v, _, _, l, _) in caller_items.iter().chain(&out_items) {
+        reqs.push((v, *l));
+      }
+      snippets.prefetch(&reqs);
+    }
     let materialize = |coords: Vec<(ValidatedWorkspacePath, u32, u32)>, sr: &mut SnippetReader<'_>| -> Vec<SymbolLocation> {
       let (mut seen, mut out) = (BTreeSet::new(), Vec::with_capacity(coords.len()));
       for (v, l, c) in coords {
-        let rel = v.rel_slash().to_owned();
+        let rel = strip_control_and_bidi(v.rel_slash());
         if seen.insert((rel.clone(), l, c)) {
           let snippet = if include_snippets { sr.get(&v, l) } else { None };
           out.push(SymbolLocation { file: rel, line: l, column: c, snippet });
@@ -2307,7 +2445,7 @@ impl WorkspaceSession {
       items
         .into_iter()
         .map(|(v, name, kind, line, col)| {
-          let rel = v.rel_slash().to_owned();
+          let rel = strip_control_and_bidi(v.rel_slash());
           let snippet = if include_snippets { sr.get(&v, line) } else { None };
           CallerLocation { name, kind, file: rel.clone(), line, col, is_test: is_test_path(&rel), snippet }
         })
@@ -2324,7 +2462,7 @@ impl WorkspaceSession {
     let (mut prod, mut test) = (Vec::new(), Vec::new());
     for l in page { if is_test_path(&l.file) { test.push(l); } else { prod.push(l); } }
     InspectSymbolReport {
-      workspace: ws.to_path_buf(), file: vp.rel_slash().to_owned(), matched_line, hover, definitions,
+      workspace: ws.to_path_buf(), file: strip_control_and_bidi(vp.rel_slash()), matched_line, hover, definitions,
       prod_references: prod, test_references: test, total_references: total,
       next_cursor: (end < total).then(|| end.to_string()),
       callers: in_calls, callers_supported, callers_truncated,
@@ -2372,19 +2510,19 @@ impl WorkspaceSession {
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let (vp, exists) = self.res_allow_missing(&ws, file)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
-    let profile = self.inner.workspace_profile(&ws);
     if let Some(s) = fc {
       if s.len() as u64 > MAX_FILE_BYTES { return Err(KvorError::EditConflict("exceeds 10 MiB".into())); }
       if s.as_bytes().contains(&0) { return Err(KvorError::BinaryOrInvalidUtf8(vp.canonical().to_path_buf())); }
     } else if !exists {
       return Err(KvorError::EditConflict("new file; pass `full_content`".into()));
     }
+    let profile = self.inner.workspace_profile(&ws);
     let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
       SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
       SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
         trace_route("-", spec.lang, true);
         return Ok(ValidateEditReport {
-          workspace: ws, file: vp.rel_slash().to_owned(), clean: false, committed: false, degraded: false, introduced_error_count: 0,
+          workspace: ws, file: strip_control_and_bidi(vp.rel_slash()), clean: false, committed: false, degraded: false, introduced_error_count: 0,
           resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted,
           inactive_stacks: Vec::new(), active_stacks: Vec::new(),
           server_status: collect_server_status(statuses),
@@ -2394,7 +2532,7 @@ impl WorkspaceSession {
       SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
         trace_route("-", spec.lang, true);
         return Ok(ValidateEditReport {
-          workspace: ws, file: vp.rel_slash().to_owned(), clean: false, committed: false, degraded: false, introduced_error_count: 0,
+          workspace: ws, file: strip_control_and_bidi(vp.rel_slash()), clean: false, committed: false, degraded: false, introduced_error_count: 0,
           resolved_count: 0, pre_existing_count: 0, introduced_diagnostics: Vec::new(), validated_by: Vec::new(), skipped_untrusted: Vec::new(),
           inactive_stacks, active_stacks,
           server_status: collect_server_status(statuses),
@@ -2403,7 +2541,8 @@ impl WorkspaceSession {
       }
     };
     trace_route(match routes.as_slice() { [only] => only.0.bin_name(), _ => "multi" }, spec.lang, true);
-    let guard = self.inner.lock_uri(vp.file_uri())?;
+    let ci = cfg!(windows) || self.inner.is_drvfs(&ws);
+    let guard = self.inner.lock_uri(vp.file_uri(), ci)?;
     let mut lease = SpeculativeLease {
       sess: self, uri: vp.file_uri().to_owned(),
       handles: Vec::new(), lang: spec.lang, rb: RollbackMode::Unarmed, pinned: false, committed: false, _guard: guard,
@@ -2602,7 +2741,7 @@ impl WorkspaceSession {
     }
     if fc.is_none() { trace_base(base_tok.saturating_mul(if committed { 2 } else { 1 })); }
     Ok(ValidateEditReport {
-      workspace: ws, file: vp.rel_slash().to_owned(), clean, committed, degraded, introduced_error_count,
+      workspace: ws, file: strip_control_and_bidi(vp.rel_slash()), clean, committed, degraded, introduced_error_count,
       resolved_count, pre_existing_count, introduced_diagnostics: intro, validated_by, skipped_untrusted,
       inactive_stacks: Vec::new(), active_stacks: Vec::new(),
       server_status: collect_server_status(statuses),
@@ -2831,7 +2970,7 @@ impl WorkspaceSession {
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
     let skipped_untrusted = skipped_bin_names(&skipped_tools);
 
-    let mut files: Vec<String> = prepared.iter().map(|it| it.vp.rel_slash().to_owned()).collect();
+    let mut files: Vec<String> = prepared.iter().map(|it| strip_control_and_bidi(it.vp.rel_slash())).collect();
     files.sort();
     if !inactive_stacks.is_empty() {
       trace_route("-", "multi", true);
@@ -2894,9 +3033,10 @@ impl WorkspaceSession {
       });
     }
 
+    let ci = cfg!(windows) || self.inner.is_drvfs(&ws);
     let mut guards = Vec::with_capacity(prepared.len());
     for it in &prepared {
-      guards.push(self.inner.lock_uri(&it.lock_key)?);
+      guards.push(self.inner.lock_uri(&it.lock_key, ci)?);
     }
     let mut lease = MultiSpeculativeLease {
       sess: self,
@@ -2960,7 +3100,7 @@ impl WorkspaceSession {
     if can_commit {
       if apply_safe_fixes {
         let (applied, edits_n) = self.apply_safe_fixes_inside_multi_lease(
-          &ws, &mut items, &unique_routes, &mut lease, &base_diags, &extras, cross_file, &wait,
+          &ws, &mut items, &unique_routes, &mut lease, &base_diags, &extras, cross_file, can_parallel, &wait,
         );
         safe_fixes_applied = applied;
         safe_fix_edits_applied = edits_n;
@@ -3007,13 +3147,18 @@ impl WorkspaceSession {
     base_diags: &[NormalizedDiagnostic],
     extras: &HashMap<String, TextBuffer>,
     cross_file: bool,
+    can_parallel: bool,
     wait: &SharedWaitDeadline,
   ) -> (bool, usize) {
     let mut cand_bufs: Vec<(Option<TextBuffer>, DocVersion)> = Vec::with_capacity(items.len());
     let mut total_edits = 0usize;
     let mut any_changed = false;
     for (idx, it) in items.iter().enumerate() {
-      let start_ver = it.spec_ver;
+      let ov_ver = lk(&self.inner.overlay).docs.get(it.vp.file_uri()).map(|e| e.version);
+      let start_ver = match ov_ver {
+        Some(v) if v.get() > it.spec_ver.get() => v,
+        _ => it.spec_ver,
+      };
       let (cand_opt, max_sent_ver) = self.compute_safe_fix_candidate(
         ws, &it.vp, &it.spec, &it.ext, &it.routes, Some(&mut lease.entries[idx].handles), &it.spec_buf, start_ver,
       );
@@ -3077,10 +3222,11 @@ impl WorkspaceSession {
     let recheck_extra = Mutex::new(extras.clone());
     let mut recheck_raw = Vec::new();
     let mut recheck_ok = true;
+    let active_keys: Vec<RouteKey> = unique_routes.iter().map(|(rk, _)| rk.clone()).collect();
+    let mut acquired = Vec::with_capacity(unique_routes.len());
     for (rk, grp) in unique_routes {
       let ext = grp.first().map_or("", |&i| verify_items[i].ext.as_str());
-      let single = [rk.clone()];
-      let Ok(h) = self.inner.acquire_lsp(ws, &rk.1, rk.0, ext, &single, None) else {
+      let Ok(h) = self.inner.acquire_lsp(ws, &rk.1, rk.0, ext, &active_keys, None) else {
         recheck_ok = false;
         break;
       };
@@ -3089,14 +3235,45 @@ impl WorkspaceSession {
           lease.entries[idx].handles.push(Arc::clone(&h));
         }
       }
-      let svers: Vec<(usize, DocVersion)> = grp.iter().map(|&i| (i, verify_items[i].spec_ver)).collect();
-      if let Ok(ds) = self.harvest_multi_spec_for_server(
-        ws, &verify_items, &svers, rk.0, &rk.1, &h, cross_file, false, &recheck_extra, wait,
-      ) {
-        recheck_raw.extend(ds);
+      acquired.push((rk, grp.as_slice(), h));
+    }
+    if recheck_ok {
+      if can_parallel && acquired.len() > 1 {
+        let res_list: Vec<Result<Vec<NormalizedDiagnostic>, KvorError>> = thread::scope(|s| {
+          let hs: Vec<_> = acquired
+            .iter()
+            .map(|(rk, grp, h)| {
+              let (tool, subroot) = (rk.0, rk.1.as_path());
+              let svers: Vec<(usize, DocVersion)> = grp.iter().map(|&i| (i, verify_items[i].spec_ver)).collect();
+              let items_ref = &verify_items;
+              let ex_ref = &recheck_extra;
+              s.spawn(move || {
+                self.harvest_multi_spec_for_server(ws, items_ref, &svers, tool, subroot, h, cross_file, false, ex_ref, wait)
+              })
+            })
+            .collect();
+          hs.into_iter().map(|jh| jh.join().unwrap_or(Err(KvorError::Lsp(LspError::Protocol("worker panicked"))))).collect()
+        });
+        for r in res_list {
+          if let Ok(ds) = r {
+            recheck_raw.extend(ds);
+          } else {
+            recheck_ok = false;
+            break;
+          }
+        }
       } else {
-        recheck_ok = false;
-        break;
+        for (rk, grp, h) in &acquired {
+          let svers: Vec<(usize, DocVersion)> = grp.iter().map(|&i| (i, verify_items[i].spec_ver)).collect();
+          if let Ok(ds) = self.harvest_multi_spec_for_server(
+            ws, &verify_items, &svers, rk.0, &rk.1, h, cross_file, false, &recheck_extra, wait,
+          ) {
+            recheck_raw.extend(ds);
+          } else {
+            recheck_ok = false;
+            break;
+          }
+        }
       }
     }
 
@@ -3831,20 +4008,28 @@ impl WorkspaceSession {
 
   fn resolve_line_col_cached(&self, vp: &ValidatedWorkspacePath, pos: LspPosition, enc: PositionEncoding, buf_cache: &mut HashMap<String, Option<TextBuffer>>) -> (u32, u32) {
     const MAX_LINE_COL_LOAD_BYTES: u64 = 256 * 1024;
-    let b_opt = buf_cache.entry(vp.file_uri().to_owned()).or_insert_with(|| {
-      if let Some(b) = lk(&self.inner.overlay).get_truth(vp.file_uri()) {
-        trace_hit(true);
-        Some(b)
-      } else if fs::symlink_metadata(vp.canonical()).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_LINE_COL_LOAD_BYTES) {
-        read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false))
-      } else {
-        None
-      }
-    });
-    b_opt.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
+    if let Some(b_opt) = buf_cache.get(vp.file_uri()) {
+      return b_opt.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
+        let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
+        (l, c)
+      });
+    }
+    let loaded = if let Some(b) = lk(&self.inner.overlay).get_truth(vp.file_uri()) {
+      trace_hit(true);
+      Some(b)
+    } else if fs::symlink_metadata(vp.canonical()).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_LINE_COL_LOAD_BYTES) {
+      read_utf8(vp.canonical()).ok().map(TextBuffer::from_string).inspect(|_| trace_hit(false))
+    } else {
+      None
+    };
+    let coords = loaded.as_ref().map_or((pos.line.saturating_add(1), pos.character.saturating_add(1)), |b| {
       let (l, c, _) = b.lsp_to_human_line_col(pos, enc);
       (l, c)
-    })
+    });
+    if buf_cache.len() < MAX_LINE_COL_BUF_CACHE {
+      buf_cache.insert(vp.file_uri().to_owned(), loaded);
+    }
+    coords
   }
 
   fn dedup_raw_locs(&self, ws: &Path, locs: &[LspLocation], cap: Option<usize>, uri_cache: &mut HashMap<String, Option<ValidatedWorkspacePath>>) -> Vec<(ValidatedWorkspacePath, LspPosition)> {
@@ -3865,11 +4050,53 @@ struct SnippetReader<'a> {
   buf_cache: &'a HashMap<String, Option<TextBuffer>>,
   cold_opens: usize,
   line_cache: HashMap<(String, u32), Option<String>>,
+  binary_uris: HashMap<String, bool>,
 }
 
 impl<'a> SnippetReader<'a> {
   fn new(sess: &'a WorkspaceSession, buf_cache: &'a HashMap<String, Option<TextBuffer>>) -> Self {
-    Self { sess, buf_cache, cold_opens: 0, line_cache: HashMap::new() }
+    Self { sess, buf_cache, cold_opens: 0, line_cache: HashMap::new(), binary_uris: HashMap::new() }
+  }
+
+  fn buf_is_binary(&mut self, uri: &str, buf: &TextBuffer) -> bool {
+    if let Some(&is_bin) = self.binary_uris.get(uri) {
+      return is_bin;
+    }
+    let is_bin = buf.as_str().as_bytes().contains(&0);
+    self.binary_uris.insert(uri.to_owned(), is_bin);
+    is_bin
+  }
+
+  fn prefetch(&mut self, requests: &[(&ValidatedWorkspacePath, u32)]) {
+    let mut cold_groups: BTreeMap<PathBuf, (String, Vec<u32>)> = BTreeMap::new();
+    for &(vp, line_1b) in requests {
+      if line_1b == 0 {
+        continue;
+      }
+      let key = (vp.file_uri().to_owned(), line_1b);
+      if self.line_cache.contains_key(&key) {
+        continue;
+      }
+      if let Some(buf) = self.buf_cache.get(vp.file_uri()).and_then(Option::as_ref) {
+        let snip = if self.buf_is_binary(vp.file_uri(), buf) { None } else { slice_buf_snippet(buf, line_1b) };
+        self.line_cache.insert(key, snip);
+      } else if let Some(buf) = lk(&self.sess.inner.overlay).get_truth(vp.file_uri()) {
+        let snip = if self.buf_is_binary(vp.file_uri(), &buf) { None } else { slice_buf_snippet(&buf, line_1b) };
+        self.line_cache.insert(key, snip);
+      } else {
+        let entry = cold_groups
+          .entry(vp.canonical().to_path_buf())
+          .or_insert_with(|| (vp.file_uri().to_owned(), Vec::new()));
+        entry.1.push(line_1b);
+      }
+    }
+    for (canon, (uri, lines)) in cold_groups {
+      let mut found = read_bounded_snippet_lines(&canon, &lines, &mut self.cold_opens);
+      for line_1b in lines {
+        let val = found.remove(&line_1b).flatten();
+        self.line_cache.entry((uri.clone(), line_1b)).or_insert(val);
+      }
+    }
   }
 
   fn get(&mut self, vp: &ValidatedWorkspacePath, line_1b: u32) -> Option<String> {
@@ -3881,9 +4108,9 @@ impl<'a> SnippetReader<'a> {
       return hit.clone();
     }
     let val = if let Some(buf) = self.buf_cache.get(vp.file_uri()).and_then(Option::as_ref) {
-      slice_buf_snippet(buf, line_1b)
+      if self.buf_is_binary(vp.file_uri(), buf) { None } else { slice_buf_snippet(buf, line_1b) }
     } else if let Some(buf) = lk(&self.sess.inner.overlay).get_truth(vp.file_uri()) {
-      slice_buf_snippet(&buf, line_1b)
+      if self.buf_is_binary(vp.file_uri(), &buf) { None } else { slice_buf_snippet(&buf, line_1b) }
     } else {
       read_bounded_snippet_file(vp.canonical(), line_1b, &mut self.cold_opens)
     };
@@ -3912,19 +4139,43 @@ fn format_snippet(raw: &str) -> String {
   out
 }
 
-pub(crate) fn read_bounded_snippet_file(path: &Path, line_1b: u32, cold_opens: &mut usize) -> Option<String> {
-  if line_1b == 0 || *cold_opens >= MAX_COLD_SNIPPET_OPENS {
-    return None;
+fn finalize_snippet_bytes(line_buf: &mut Vec<u8>) -> Option<String> {
+  while line_buf.last() == Some(&b'\r') {
+    line_buf.pop();
   }
-  let meta = fs::symlink_metadata(path).ok()?;
+  let text = match std::str::from_utf8(line_buf) {
+    Ok(s) => s,
+    Err(e) if e.error_len().is_none() && line_buf.len() == MAX_SNIPPET_LINE_BYTES => {
+      std::str::from_utf8(&line_buf[..e.valid_up_to()]).ok()?
+    }
+    Err(_) => return None,
+  };
+  Some(format_snippet(text))
+}
+
+pub(crate) fn read_bounded_snippet_lines(path: &Path, lines_1b: &[u32], cold_opens: &mut usize) -> HashMap<u32, Option<String>> {
+  let mut out = HashMap::new();
+  if *cold_opens >= MAX_COLD_SNIPPET_OPENS {
+    return out;
+  }
+  let mut targets: Vec<u32> = lines_1b.iter().copied().filter(|&l| l > 0).collect();
+  if targets.is_empty() {
+    return out;
+  }
+  targets.sort_unstable();
+  targets.dedup();
+  let Ok(meta) = fs::symlink_metadata(path) else { return out };
   if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-    return None;
+    return out;
   }
   *cold_opens += 1;
-  let file = File::open(path).ok()?;
+  let Ok(file) = File::open(path) else { return out };
   let mut reader = BufReader::with_capacity(8 * 1024, file);
+  let max_line = targets[targets.len() - 1];
+  let mut target_idx = 0usize;
   let mut cur_line = 1_u32;
   let mut scanned = 0_u64;
+  let mut saw_bytes_on_line = false;
   let mut line_buf: Vec<u8> = Vec::with_capacity(256);
 
   loop {
@@ -3933,48 +4184,54 @@ pub(crate) fn read_bounded_snippet_file(path: &Path, line_1b: u32, cold_opens: &
       Ok([]) => break,
       Ok(b) => b,
       Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-      Err(_) => return None,
+      Err(_) => return out,
     };
     if fresh && buf.contains(&0) {
-      return None;
+      out.clear();
+      return out;
     }
     let nl_pos = buf.iter().position(|&b| b == b'\n');
     let chunk_len = nl_pos.map_or(buf.len(), |p| p + 1);
     let chunk = &buf[..chunk_len];
     scanned = scanned.saturating_add(chunk_len as u64);
     if scanned > MAX_SNIPPET_READ_BYTES {
-      return None;
+      return out;
     }
-    if cur_line == line_1b {
+    let want_line = targets[target_idx];
+    if cur_line == want_line {
+      saw_bytes_on_line = true;
       let text_part = nl_pos.map_or(chunk, |p| &chunk[..p]);
       let take = text_part.len().min(MAX_SNIPPET_LINE_BYTES.saturating_sub(line_buf.len()));
       line_buf.extend_from_slice(&text_part[..take]);
     }
     reader.consume(chunk_len);
     if nl_pos.is_some() {
-      if cur_line == line_1b {
-        break;
+      if cur_line == want_line {
+        out.insert(want_line, finalize_snippet_bytes(&mut line_buf));
+        line_buf.clear();
+        saw_bytes_on_line = false;
+        target_idx += 1;
+        if target_idx >= targets.len() {
+          break;
+        }
       }
       cur_line = cur_line.saturating_add(1);
-      if cur_line > line_1b {
+      if cur_line > max_line {
         break;
       }
     }
   }
-  if cur_line != line_1b {
+  if target_idx < targets.len() && cur_line == targets[target_idx] && saw_bytes_on_line {
+    out.insert(targets[target_idx], finalize_snippet_bytes(&mut line_buf));
+  }
+  out
+}
+
+pub(crate) fn read_bounded_snippet_file(path: &Path, line_1b: u32, cold_opens: &mut usize) -> Option<String> {
+  if line_1b == 0 {
     return None;
   }
-  while line_buf.last() == Some(&b'\r') {
-    line_buf.pop();
-  }
-  let text = match std::str::from_utf8(&line_buf) {
-    Ok(s) => s,
-    Err(e) if e.error_len().is_none() && line_buf.len() == MAX_SNIPPET_LINE_BYTES => {
-      std::str::from_utf8(&line_buf[..e.valid_up_to()]).ok()?
-    }
-    Err(_) => return None,
-  };
-  Some(format_snippet(text))
+  read_bounded_snippet_lines(path, &[line_1b], cold_opens).remove(&line_1b).flatten()
 }
 impl Drop for WorkspaceSession { fn drop(&mut self) { self.shutdown(); } }
 
@@ -4091,8 +4348,8 @@ fn hunk_miss_err(src: &str, old_text: &str, message: String) -> KvorError {
   }
 }
 
-fn collapse_ws_lower(raw: &str) -> String {
-  let mut out = String::with_capacity(raw.len().min(256));
+fn collapse_ws_lower_into(raw: &str, out: &mut String) {
+  out.clear();
   let mut prev_ws = true;
   for ch in raw.chars() {
     if ch.is_whitespace() {
@@ -4110,7 +4367,6 @@ fn collapse_ws_lower(raw: &str) -> String {
   if out.ends_with(' ') {
     out.pop();
   }
-  out
 }
 
 const MAX_HINT_LINE_SCAN_BYTES: usize = 1024;
@@ -4141,14 +4397,38 @@ fn collect_needle_tokens(needle: &str) -> Vec<&str> {
   out
 }
 
+fn format_hint_window(best_idx: usize, best_window: [Option<&str>; 3]) -> (u32, String) {
+  let start = best_idx.saturating_sub(1);
+  let mut snippet = String::new();
+  for (off, raw_line) in best_window.into_iter().flatten().enumerate() {
+    if !snippet.is_empty() {
+      snippet.push('\n');
+    }
+    let ln = start + off + 1;
+    let clean = strip_control_and_bidi(slice_utf8_at_most(raw_line, MAX_HINT_LINE_SCAN_BYTES));
+    let _ = write!(snippet, "{ln:>4} | {clean}");
+  }
+  if snippet.len() > MAX_EDIT_HINT_BYTES {
+    let mut c = MAX_EDIT_HINT_BYTES.saturating_sub(3);
+    while c > 0 && !snippet.is_char_boundary(c) {
+      c -= 1;
+    }
+    snippet.truncate(c);
+    snippet.push_str("...");
+  }
+  (u32::try_from(best_idx + 1).unwrap_or(u32::MAX), snippet)
+}
+
 fn closest_match_hint(src: &str, old_text: &str) -> Option<(u32, String)> {
   let needle_raw = old_text.lines().map(str::trim).find(|l| !l.is_empty())?;
   let needle = slice_utf8_at_most(needle_raw, 128);
   if needle.is_empty() {
     return None;
   }
-  let needle_ws = collapse_ws_lower(needle);
+  let mut needle_ws = String::with_capacity(needle.len().min(256));
+  collapse_ws_lower_into(needle, &mut needle_ws);
   let needle_tokens = collect_needle_tokens(needle);
+  let mut line_ws = String::with_capacity(256);
 
   let mut best_score = (0_u8, 0_usize);
   let mut best_idx = 0usize;
@@ -4158,16 +4438,16 @@ fn closest_match_hint(src: &str, old_text: &str) -> Option<(u32, String)> {
 
   for (idx, raw_line) in src.lines().take(MAX_HINT_SCAN_LINES + 1).enumerate() {
     if best_after_needed > 0 {
-      let slot = if best_idx == 0 {
-        3 - usize::from(best_after_needed)
-      } else {
-        2
-      };
+      let slot = if best_idx == 0 { 3 - usize::from(best_after_needed) } else { 2 };
       best_window[slot] = Some(raw_line);
       best_after_needed -= 1;
     }
-    if idx >= MAX_HINT_SCAN_LINES {
+    if (best_score.0 == 3 && best_after_needed == 0) || idx >= MAX_HINT_SCAN_LINES {
       break;
+    }
+    if best_score.0 == 3 {
+      prev_line = Some(raw_line);
+      continue;
     }
     let trimmed_full = raw_line.trim();
     if trimmed_full.is_empty() {
@@ -4178,7 +4458,7 @@ fn closest_match_hint(src: &str, old_text: &str) -> Option<(u32, String)> {
     let score = if trimmed_full.len() <= MAX_HINT_LINE_SCAN_BYTES && bounded == needle {
       (3_u8, needle.len())
     } else {
-      let line_ws = collapse_ws_lower(bounded);
+      collapse_ws_lower_into(bounded, &mut line_ws);
       if !needle_ws.is_empty()
         && (line_ws.contains(&needle_ws) || (line_ws.len() >= 4 && needle_ws.contains(&line_ws)))
       {
@@ -4213,29 +4493,7 @@ fn closest_match_hint(src: &str, old_text: &str) -> Option<(u32, String)> {
     }
     prev_line = Some(raw_line);
   }
-  if best_score.0 == 0 {
-    return None;
-  }
-  let start = best_idx.saturating_sub(1);
-  let mut snippet = String::new();
-  for (off, raw_line) in best_window.into_iter().flatten().enumerate() {
-    if !snippet.is_empty() {
-      snippet.push('\n');
-    }
-    let ln = start + off + 1;
-    let clean = strip_control_and_bidi(slice_utf8_at_most(raw_line, MAX_HINT_LINE_SCAN_BYTES));
-    let _ = write!(snippet, "{ln:>4} | {clean}");
-  }
-  if snippet.len() > MAX_EDIT_HINT_BYTES {
-    let mut c = MAX_EDIT_HINT_BYTES.saturating_sub(3);
-    while c > 0 && !snippet.is_char_boundary(c) {
-      c -= 1;
-    }
-    snippet.truncate(c);
-    snippet.push_str("...");
-  }
-  let closest_line = u32::try_from(best_idx + 1).unwrap_or(u32::MAX);
-  Some((closest_line, snippet))
+  (best_score.0 > 0).then(|| format_hint_window(best_idx, best_window))
 }
 
 fn stage_atomic_tmp_file(
@@ -6133,5 +6391,63 @@ mod tests {
 
     sess.shutdown();
     Ok(())
+  }
+
+  #[test]
+  fn cold_snippet_multi_line_scan_uses_single_open() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new("cold-multi")?;
+    let big_file = tmp.0.join("big.rs");
+    let mut body = String::with_capacity(300 * 1024);
+    for i in 1..=6000 {
+      let _ = writeln!(body, "pub fn f_{i:04}() {{ let x = {i}; }} // padding_padding_padding_padding");
+    }
+    fs::write(&big_file, &body)?;
+    assert!(fs::metadata(&big_file)?.len() > 256 * 1024);
+
+    let mut opens = 0usize;
+    let res = read_bounded_snippet_lines(&big_file, &[1, 500, 10, 500, 0, 2000], &mut opens);
+    assert_eq!(opens, 1, "expected exactly 1 cold file open for multiple lines");
+    assert!(res.get(&1).and_then(Option::as_deref).is_some_and(|s| s.contains("f_0001")));
+    assert!(res.get(&10).and_then(Option::as_deref).is_some_and(|s| s.contains("f_0010")));
+    assert!(res.get(&500).and_then(Option::as_deref).is_some_and(|s| s.contains("f_0500")));
+    assert!(res.get(&2000).and_then(Option::as_deref).is_some_and(|s| s.contains("f_2000")));
+    assert!(!res.contains_key(&0));
+    Ok(())
+  }
+
+  #[test]
+  fn profile_cache_lru_eviction_and_stale_gen_guard() {
+    let mut cache = ProfileCacheState::default();
+    let mk = |name: &str| Arc::new(WorkspaceProfile::from_filter_only(PathBuf::from(name), &ToolFilter::strict()));
+
+    for i in 0..MAX_CACHED_PROFILES {
+      let g = cache.next_generation();
+      cache.insert_if_newer(PathBuf::from(format!("/ws/{i}")), g, mk(&format!("/ws/{i}")));
+    }
+    assert_eq!(cache.entries.len(), MAX_CACHED_PROFILES);
+    // Touch /ws/0 so /ws/1 becomes oldest LRU.
+    assert!(cache.get_cached(Path::new("/ws/0")).is_some());
+    let g_new = cache.next_generation();
+    cache.insert_if_newer(PathBuf::from("/ws/new"), g_new, mk("/ws/new"));
+    assert_eq!(cache.entries.len(), MAX_CACHED_PROFILES);
+    assert!(cache.entries.contains_key(Path::new("/ws/0")), "MRU entry must remain");
+    assert!(!cache.entries.contains_key(Path::new("/ws/1")), "oldest LRU entry must be evicted");
+    assert!(cache.entries.contains_key(Path::new("/ws/new")));
+
+    // Stale slower scan cannot overwrite newer refresh result.
+    let slow_gen = cache.next_generation();
+    let refresh_gen = cache.next_generation();
+    let fresh = Arc::new(WorkspaceProfile::from_filter_only(PathBuf::from("/ws/0"), &ToolFilter::all()));
+    let stale = mk("/ws/0");
+    let _ = cache.insert_if_newer(PathBuf::from("/ws/0"), refresh_gen, Arc::clone(&fresh));
+    let kept = cache.insert_if_newer(PathBuf::from("/ws/0"), slow_gen, stale);
+    assert!(Arc::ptr_eq(&kept, &fresh), "stale scan must not overwrite newer refresh");
+  }
+
+  #[test]
+  fn closest_match_hint_breaks_early_on_exact_match() {
+    let src = "line 1\nexact_needle_here\nline 3\nline 4\nline 5\n";
+    let hint = closest_match_hint(src, "exact_needle_here");
+    assert!(hint.is_some_and(|(ln, s)| ln == 2 && s.contains("exact_needle_here") && s.contains("line 3")));
   }
 }

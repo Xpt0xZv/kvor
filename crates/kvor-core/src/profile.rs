@@ -1,5 +1,5 @@
 use crate::path::{is_secret_or_vcs_path, strip_windows_verbatim_prefix};
-use crate::scanner::{IgnoreStack, MAX_TOTAL_RULES, is_pruned_dir_name};
+use crate::scanner::{IgnoreRule, MAX_TOTAL_RULES, is_ignored_rules_chain, is_pruned_dir_name, push_dir_ignore_rules};
 use crate::state::is_inside_protected_state_dir;
 use crate::toolchain::ToolId;
 use crate::trust::strip_control_and_bidi;
@@ -400,6 +400,7 @@ pub struct WorkspaceProfile {
   pub active_stacks: BTreeSet<StackId>,
   pub inactive_stacks: BTreeSet<StackId>,
   pub scan_truncated: bool,
+  pub markerless_tools: Option<BTreeSet<ToolId>>,
 }
 
 impl WorkspaceProfile {
@@ -488,6 +489,7 @@ impl WorkspaceProfile {
       active_stacks,
       inactive_stacks,
       scan_truncated: scan.scan_truncated,
+      markerless_tools: None,
     }
   }
 
@@ -609,7 +611,7 @@ fn classify_marker_name(name: &str) -> Option<MarkerHit> {
 
 struct IgnoreLayer {
   parent: Option<usize>,
-  local: IgnoreStack,
+  rules: Vec<IgnoreRule>,
 }
 
 struct IgnoreArena {
@@ -631,24 +633,86 @@ impl IgnoreArena {
     if self.total_rules >= MAX_TOTAL_RULES {
       return parent;
     }
-    let mut local = IgnoreStack::empty(&self.ws);
-    let _ = local.push_dir_capped(dir, MAX_TOTAL_RULES - self.total_rules);
-    let added = local.rule_count();
-    if added == 0 {
+    let mut rules = Vec::new();
+    push_dir_ignore_rules(&self.ws, dir, &mut rules, MAX_TOTAL_RULES - self.total_rules);
+    if rules.is_empty() {
       return parent;
     }
-    self.total_rules = self.total_rules.saturating_add(added);
+    self.total_rules = self.total_rules.saturating_add(rules.len());
     let idx = self.layers.len();
-    self.layers.push(IgnoreLayer { parent, local });
+    self.layers.push(IgnoreLayer { parent, rules });
     Some(idx)
   }
 
-  fn is_ignored(&self, head: Option<usize>, candidate: &Path, is_dir: bool) -> bool {
-    IgnoreStack::is_ignored_in_chain(&self.ws, candidate, is_dir, head, |idx| {
+  fn is_ignored_child(&self, head: Option<usize>, candidate: &Path, is_dir: bool, approved_anc_len: usize) -> bool {
+    is_ignored_rules_chain(&self.ws, candidate, is_dir, approved_anc_len, true, head, |idx| {
       let layer = &self.layers[idx];
-      (layer.parent, &layer.local)
+      (layer.parent, layer.rules.as_slice())
     })
   }
+}
+
+fn is_marker_already_detected(scan: &MarkerScan, hit: MarkerHit) -> bool {
+  match hit {
+    MarkerHit::Stack(stack) => scan.detected_stacks.contains(&stack),
+    MarkerHit::Toml => scan.has_toml_marker,
+    MarkerHit::Json => scan.has_json_marker,
+    MarkerHit::Xml => scan.has_xml_marker,
+  }
+}
+
+fn all_markers_detected(scan: &MarkerScan) -> bool {
+  scan.detected_stacks.len() == StackId::ALL.len()
+    && scan.has_toml_marker
+    && scan.has_json_marker
+    && scan.has_xml_marker
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_subdirs(
+  ws: &Path,
+  protected: &[PathBuf],
+  arena: &IgnoreArena,
+  layer: Option<usize>,
+  child_approved_len: usize,
+  depth: usize,
+  dirs_visited: usize,
+  subdirs: Vec<(OsString, PathBuf)>,
+  queue: &mut VecDeque<(PathBuf, usize, Option<usize>)>,
+) -> bool {
+  let remaining = MAX_MARKER_SCAN_DIRS.saturating_sub(dirs_visited + queue.len());
+  if remaining == 0 {
+    for (_, path) in subdirs {
+      if path.starts_with(ws)
+        && !is_secret_or_vcs_path(&path)
+        && !is_inside_protected_state_dir(&path, protected)
+        && !arena.is_ignored_child(layer, &path, true, child_approved_len)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+  let mut kept: Vec<(OsString, PathBuf)> = subdirs
+    .into_iter()
+    .filter(|(_, path)| {
+      path.starts_with(ws)
+        && !is_secret_or_vcs_path(path)
+        && !is_inside_protected_state_dir(path, protected)
+        && !arena.is_ignored_child(layer, path, true, child_approved_len)
+    })
+    .collect();
+  let mut truncated = false;
+  if kept.len() > remaining {
+    kept.select_nth_unstable_by(remaining, |a, b| a.0.cmp(&b.0));
+    kept.truncate(remaining);
+    truncated = true;
+  }
+  kept.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+  for (_, path) in kept {
+    queue.push_back((path, depth + 1, layer));
+  }
+  truncated
 }
 
 /// Scans `ws` with a bounded level-order BFS (`depth <= 4`, `entries <= 4096`, `dirs <= 512`)
@@ -657,7 +721,7 @@ impl IgnoreArena {
 #[must_use]
 pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathBuf]) -> WorkspaceProfile {
   if is_secret_or_vcs_path(ws) || is_inside_protected_state_dir(ws, protected) {
-    return WorkspaceProfile::from_scan(ws.to_path_buf(), filter, MarkerScan::default());
+    return WorkspaceProfile::from_scan(ws.to_path_buf(), &ToolFilter::strict(), MarkerScan::default());
   }
 
   let mut scan = MarkerScan::default();
@@ -711,7 +775,9 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
       if matches!(name_str, ".gitignore" | ".kvorignore") {
         has_ignore_file = true;
       }
-      if let Some(hit) = classify_marker_name(name_str) {
+      if let Some(hit) = classify_marker_name(name_str)
+        && !is_marker_already_detected(&scan, hit)
+      {
         marker_candidates.push((hit, strip_windows_verbatim_prefix(&entry.path())));
       }
     }
@@ -723,10 +789,12 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
       parent_layer
     };
 
+    let child_approved_len = depth + 1;
     for (hit, path) in marker_candidates {
-      if is_secret_or_vcs_path(&path)
+      if is_marker_already_detected(&scan, hit)
+        || is_secret_or_vcs_path(&path)
         || is_inside_protected_state_dir(&path, protected)
-        || arena.is_ignored(layer, &path, false)
+        || arena.is_ignored_child(layer, &path, false, child_approved_len)
       {
         continue;
       }
@@ -740,21 +808,12 @@ pub fn scan_workspace_profile(ws: &Path, filter: &ToolFilter, protected: &[PathB
       }
     }
 
-    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, path) in subdirs {
-      if path.starts_with(ws)
-        && !is_secret_or_vcs_path(&path)
-        && !is_inside_protected_state_dir(&path, protected)
-        && !arena.is_ignored(layer, &path, true)
-      {
-        if dirs_visited + queue.len() >= MAX_MARKER_SCAN_DIRS {
-          scan.scan_truncated = true;
-          break;
-        }
-        queue.push_back((path, depth + 1, layer));
-      }
+    if all_markers_detected(&scan) {
+      break;
     }
-
+    if enqueue_subdirs(ws, protected, &arena, layer, child_approved_len, depth, dirs_visited, subdirs, &mut queue) {
+      scan.scan_truncated = true;
+    }
     if hit_entry_cap {
       break;
     }
@@ -933,6 +992,24 @@ mod tests {
     }
     let dirs_prof = scan_workspace_profile(&many_dirs, &ToolFilter::strict(), &[]);
     assert!(dirs_prof.scan_truncated);
+    Ok(())
+  }
+
+  #[test]
+  fn secret_root_returns_strict_empty_profile_without_markerless_fallback() -> std::io::Result<()> {
+    let tmp = TmpDir::new("secret-root")?;
+    let secret = tmp.0.join(".ssh");
+    fs::create_dir_all(&secret)?;
+    let prof = scan_workspace_profile(&secret, &ToolFilter::default(), &[]);
+    assert!(!prof.markerless_fallback);
+    assert!(prof.active_tools.is_empty());
+    assert!(prof.active_stacks.is_empty());
+    assert_eq!(prof.scope, ToolScope::Strict);
+
+    let prof_all = scan_workspace_profile(&secret, &ToolFilter::all(), &[]);
+    assert!(!prof_all.markerless_fallback);
+    assert!(prof_all.active_tools.is_empty());
+    assert_eq!(prof_all.scope, ToolScope::Strict);
     Ok(())
   }
 }

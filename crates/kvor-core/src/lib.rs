@@ -17,7 +17,8 @@ pub mod vfs;
 
 pub use check::{
     CheckReport, DiagSeverity, KvorError, NormalizedDiagnostic, ServerState, ServerStatus,
-    route_extension, run_check, run_check_with_filter, run_check_with_limit, run_check_with_trust,
+    route_extension, run_check, run_check_with_filter, run_check_with_limit,
+    run_check_with_options, run_check_with_trust,
 };
 pub use diagnostics::{
     DiagFingerprint, DiagnosticKey, classify_diagnostic_delta, classify_diagnostic_delta_multi,

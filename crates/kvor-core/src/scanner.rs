@@ -47,7 +47,7 @@ pub fn is_pruned_dir_name(name: &str) -> bool {
 enum PatSeg { DoubleStar, Glob(String) }
 
 #[derive(Clone, Debug)]
-struct IgnoreRule { base_depth: usize, negated: bool, dir_only: bool, anchored: bool, segments: Vec<PatSeg> }
+pub(crate) struct IgnoreRule { base_depth: usize, negated: bool, dir_only: bool, anchored: bool, segments: Vec<PatSeg> }
 
 impl IgnoreRule {
   fn parse(base_depth: usize, raw_line: &str) -> Option<Self> {
@@ -168,6 +168,83 @@ fn match_segments_nfa(pattern_parts: &[PatSeg], candidate_parts: &[&str]) -> boo
   (state & (1_u64 << pat_len)) != 0
 }
 
+fn rel_depth_of(workspace_root: &Path, dir: &Path) -> Option<usize> {
+  let mut depth = 0usize;
+  for comp in dir.strip_prefix(workspace_root).ok()?.components() {
+    match comp { Component::Normal(_) => depth += 1, Component::CurDir => {} _ => return None }
+  }
+  Some(depth)
+}
+
+pub(crate) fn push_dir_ignore_rules(workspace_root: &Path, dir: &Path, rules: &mut Vec<IgnoreRule>, max_total_rules: usize) {
+  let Some(base_depth) = rel_depth_of(workspace_root, dir).filter(|&d| d <= MAX_WALK_DEPTH) else { return };
+  for filename in [".gitignore", ".kvorignore"] {
+    if rules.len() >= max_total_rules { break; }
+    if let Some(content) = read_ignore_file(&dir.join(filename)) {
+      let mut added = 0usize;
+      for line in content.split('\n') {
+        if added >= MAX_RULES_PER_FILE || rules.len() >= max_total_rules { break; }
+        if let Some(rule) = IgnoreRule::parse(base_depth, line) { rules.push(rule); added += 1; }
+      }
+    }
+  }
+}
+
+pub(crate) fn is_ignored_rules_chain<'a, F>(
+  workspace_root: &Path,
+  candidate: &Path,
+  is_dir: bool,
+  approved_anc_len: usize,
+  skip_secret_check: bool,
+  head: Option<usize>,
+  mut get_layer: F,
+) -> bool
+where
+  F: FnMut(usize) -> (Option<usize>, &'a [IgnoreRule]),
+{
+  let rel = candidate.strip_prefix(workspace_root).unwrap_or(candidate);
+  if !skip_secret_check && is_secret_or_vcs_path(rel) { return true; }
+  let mut seg_buf: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
+  for comp in rel.components() {
+    match comp {
+      Component::Normal(os) => {
+        let lossy = os.to_string_lossy();
+        if is_pruned_dir_name(&lossy) { return true; }
+        seg_buf.push(lossy);
+      }
+      Component::CurDir => {}
+      _ => return true,
+    }
+  }
+  if seg_buf.is_empty() || seg_buf.len() > MAX_WALK_DEPTH + 1 { return seg_buf.len() > MAX_WALK_DEPTH + 1; }
+  let seg_refs: Vec<&str> = seg_buf.iter().map(AsRef::as_ref).collect();
+  let mut eval_chain = |segs: &[&str], dir_flag: bool| -> bool {
+    let mut cur = head;
+    while let Some(idx) = cur {
+      let (parent, rules) = get_layer(idx);
+      if let Some(decision) = eval_ignore_rules(rules, segs, dir_flag) {
+        return decision;
+      }
+      cur = parent;
+    }
+    false
+  };
+  let start_anc = approved_anc_len.max(1);
+  for anc_len in start_anc..seg_refs.len() {
+    if eval_chain(&seg_refs[..anc_len], true) { return true; }
+  }
+  eval_chain(&seg_refs, is_dir)
+}
+
+fn eval_ignore_rules(rules: &[IgnoreRule], full_rel_segs: &[&str], is_dir: bool) -> Option<bool> {
+  for rule in rules.iter().rev() {
+    if rule.base_depth < full_rel_segs.len() && rule.matches_rel(&full_rel_segs[rule.base_depth..], is_dir) {
+      return Some(!rule.negated);
+    }
+  }
+  None
+}
+
 #[derive(Clone, Debug)]
 pub struct IgnoreStack { workspace_root: PathBuf, rules: Vec<IgnoreRule> }
 
@@ -193,13 +270,7 @@ impl IgnoreStack {
 
   pub(crate) fn push_dir_capped(&mut self, dir: &Path, max_total_rules: usize) -> usize {
     let checkpoint = self.rules.len();
-    let Some(base_depth) = self.rel_depth(dir).filter(|&d| d <= MAX_WALK_DEPTH) else { return checkpoint };
-    for filename in [".gitignore", ".kvorignore"] {
-      if self.rules.len() >= max_total_rules { break; }
-      if let Some(content) = read_ignore_file(&dir.join(filename)) {
-        self.add_rules_at_depth_capped(base_depth, &content, max_total_rules);
-      }
-    }
+    push_dir_ignore_rules(&self.workspace_root, dir, &mut self.rules, max_total_rules);
     checkpoint
   }
 
@@ -222,67 +293,11 @@ impl IgnoreStack {
 
   #[must_use]
   pub fn is_ignored(&self, candidate: &Path, is_dir: bool) -> bool {
-    Self::is_ignored_in_chain(&self.workspace_root, candidate, is_dir, Some(0), |_| (None, self))
-  }
-
-  pub(crate) fn is_ignored_in_chain<'a, F>(
-    workspace_root: &Path,
-    candidate: &Path,
-    is_dir: bool,
-    head: Option<usize>,
-    mut get_layer: F,
-  ) -> bool
-  where
-    F: FnMut(usize) -> (Option<usize>, &'a Self),
-  {
-    let rel = candidate.strip_prefix(workspace_root).unwrap_or(candidate);
-    if is_secret_or_vcs_path(rel) { return true; }
-    let mut seg_buf: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
-    for comp in rel.components() {
-      match comp {
-        Component::Normal(os) => {
-          let lossy = os.to_string_lossy();
-          if is_pruned_dir_name(&lossy) { return true; }
-          seg_buf.push(lossy);
-        }
-        Component::CurDir => {}
-        _ => return true,
-      }
-    }
-    if seg_buf.is_empty() || seg_buf.len() > MAX_WALK_DEPTH + 1 { return seg_buf.len() > MAX_WALK_DEPTH + 1; }
-    let seg_refs: Vec<&str> = seg_buf.iter().map(AsRef::as_ref).collect();
-    let mut eval_chain = |segs: &[&str], dir_flag: bool| -> bool {
-      let mut cur = head;
-      while let Some(idx) = cur {
-        let (parent, layer) = get_layer(idx);
-        if let Some(decision) = layer.eval_segments_opt(segs, dir_flag) {
-          return decision;
-        }
-        cur = parent;
-      }
-      false
-    };
-    for anc_len in 1..seg_refs.len() {
-      if eval_chain(&seg_refs[..anc_len], true) { return true; }
-    }
-    eval_chain(&seg_refs, is_dir)
-  }
-
-  fn eval_segments_opt(&self, full_rel_segs: &[&str], is_dir: bool) -> Option<bool> {
-    for rule in self.rules.iter().rev() {
-      if rule.base_depth < full_rel_segs.len() && rule.matches_rel(&full_rel_segs[rule.base_depth..], is_dir) {
-        return Some(!rule.negated);
-      }
-    }
-    None
+    is_ignored_rules_chain(&self.workspace_root, candidate, is_dir, 0, false, Some(0), |_| (None, self.rules.as_slice()))
   }
 
   fn rel_depth(&self, dir: &Path) -> Option<usize> {
-    let mut depth = 0usize;
-    for comp in dir.strip_prefix(&self.workspace_root).ok()?.components() {
-      match comp { Component::Normal(_) => depth += 1, Component::CurDir => {} _ => return None }
-    }
-    Some(depth)
+    rel_depth_of(&self.workspace_root, dir)
   }
 }
 
@@ -487,7 +502,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
 
   for (uri, canon_path, doc_ws, lang, routes, old_stamp) in shared.snapshot_unpinned_overlay() {
     if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { break; }
-    let Some(_lease) = shared.try_lock_uri(&uri) else { statted_paths.insert(canon_path); continue };
+    let Some(_lease) = shared.try_lock_uri(&uri, cfg!(windows) || shared.is_drvfs(&doc_ws)) else { statted_paths.insert(canon_path); continue };
     if shared.is_uri_pinned(&uri) { statted_paths.insert(canon_path); continue; }
     stats_used += 1; statted_paths.insert(canon_path.clone());
     let fresh_meta = fs::symlink_metadata(&canon_path).ok().filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_FILE_BYTES);
@@ -534,6 +549,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
     state.subroot_cache.clear();
     state.unanchored_stamps.clear();
   }
+  let ws_ci = cfg!(windows) || shared.is_drvfs(&ws);
   let mut ignore_stack = IgnoreStack::empty(&ws);
   let (mut walk_stack, mut visited, mut walk_complete) = (vec![ScanWalkStep::Enter { dir: ws.clone(), depth: 0 }], 0usize, stats_used < MAX_SCAN_STATS);
   while let Some(step) = walk_stack.pop() {
@@ -545,6 +561,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
         let checkpoint = ignore_stack.push_dir(&dir);
         walk_stack.push(ScanWalkStep::Leave { checkpoint });
         let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut cache_key = (dir.clone(), ToolId::Tvek);
         for entry_res in rd {
           visited += 1;
           if visited > 50_000 || stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { walk_complete = false; break; }
@@ -567,6 +584,11 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           if is_secret_or_vcs_path(name_path) { continue; }
           let clean_path = strip_windows_verbatim_prefix(&entry.path());
           if statted_paths.contains(&clean_path) || is_secret_or_vcs_path(&clean_path) || ignore_stack.is_ignored(&clean_path, false) || crate::state::is_inside_protected_state_dir(&clean_path, &protected) { continue; }
+          if !state.tracked.contains_key(&clean_path)
+            && all_active_tools_cached_unanchored(&mut cache_key, spec.tools, &profile, &state.subroot_cache)
+          {
+            continue;
+          }
           if stats_used >= MAX_SCAN_STATS || lock_unpoison(stop_flag).stopped { walk_complete = false; break; }
           stats_used += 1;
           let Ok(meta) = entry.metadata() else { continue };
@@ -605,7 +627,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           statted_paths.insert(canon.clone());
           state.unanchored_stamps.remove(&clean_path);
           if prev_tracked {
-            let Some(_lease) = shared.try_lock_uri(vp.file_uri()) else { continue };
+            let Some(_lease) = shared.try_lock_uri(vp.file_uri(), ws_ci) else { continue };
             state.tracked.insert(canon, stamp);
             push_watched(&mut watched, &routes, vp.file_uri(), FILE_CHANGE_CHANGED);
           } else {
@@ -629,7 +651,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
         break;
       }
       let Ok(uri) = path_to_file_uri(&del_path) else { state.tracked.remove(&del_path); continue };
-      let Some(_lease) = shared.try_lock_uri(&uri) else { continue };
+      let Some(_lease) = shared.try_lock_uri(&uri, ws_ci) else { continue };
       if let Some((spec, _)) = route_path(&del_path) {
         if let Some(routes) = compute_routes(
           &shared.allowed,
@@ -666,6 +688,29 @@ fn evict_deleted(shared: &SessionShared, tracked: &mut HashMap<PathBuf, FileStam
   tracked.remove(path);
   if shared.remove_unpinned_overlay(uri) { shared.close_on_warm_servers(routes, uri); }
   push_watched(watched, routes, uri, FILE_CHANGE_DELETED);
+}
+
+fn all_active_tools_cached_unanchored(
+  cache_key: &mut (PathBuf, ToolId),
+  tools: &[ToolId],
+  profile: &WorkspaceProfile,
+  subroot_cache: &HashMap<(PathBuf, ToolId), SubrootResolution>,
+) -> bool {
+  let mut saw_active = false;
+  for &t in tools {
+    if !profile.active_tools.contains_key(&t) {
+      continue;
+    }
+    saw_active = true;
+    if !profile.require_subroot_anchor.contains(&t) {
+      return false;
+    }
+    cache_key.1 = t;
+    if !matches!(subroot_cache.get(cache_key), Some(SubrootResolution::WorkspaceFallback(_))) {
+      return false;
+    }
+  }
+  saw_active
 }
 
 fn compute_routes(

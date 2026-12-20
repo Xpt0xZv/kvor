@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HEX_U: &[u8; 16] = b"0123456789ABCDEF";
-pub(crate) const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
+pub const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
 /// `~/.kvor` holds the trust store and telemetry; agent-driven tools must never read or write it.
 pub(crate) const KVOR_STATE_DIR: &str = ".kvor";
 
@@ -69,8 +69,18 @@ impl AllowedRoots {
   }
 
   /// # Errors
-  /// Returns [`PathError`] if `dir` escapes allowed roots or is not a directory.
+  /// Returns [`PathError`] if `dir` escapes allowed roots, is protected/secret, or is not a directory.
   pub fn validate_workspace_dir(&self, dir: &Path) -> Result<PathBuf, PathError> {
+    self.validate_workspace_dir_inner(dir, None)
+  }
+
+  /// # Errors
+  /// Returns [`PathError`] if `dir` escapes allowed roots, is inside `protected`, or is not a directory.
+  pub fn validate_workspace_dir_with_protected(&self, dir: &Path, protected: &[PathBuf]) -> Result<PathBuf, PathError> {
+    self.validate_workspace_dir_inner(dir, Some(protected))
+  }
+
+  fn validate_workspace_dir_inner(&self, dir: &Path, protected: Option<&[PathBuf]>) -> Result<PathBuf, PathError> {
     validate_raw_path_with_roots(dir, Some(self))?;
     let abs = if dir.is_absolute() {
       dir.to_path_buf()
@@ -88,7 +98,16 @@ impl AllowedRoots {
     let canon = canon_clean(&abs)?;
     if !self.contains(&canon) { return Err(PathError::OutsideAllowedRoots(canon)); }
     if has_reserved_device_name(&canon) { return Err(PathError::ReservedDeviceName(canon.display().to_string())); }
-    if is_secret_or_vcs_path(&canon) { return Err(PathError::DeniedSecretPath(canon)); }
+    if is_secret_or_vcs_path(&canon) {
+      return Err(PathError::DeniedSecretPath(canon));
+    }
+    let inside_protected = match protected {
+      Some(p) => is_inside_any_state_dir(&canon, p),
+      None => is_inside_any_state_dir(&canon, &crate::state::protected_state_dirs(None, None)),
+    };
+    if inside_protected {
+      return Err(PathError::DeniedSecretPath(canon));
+    }
     let meta = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
     meta.is_dir().then_some(canon.clone()).ok_or(PathError::NotADirectory(canon))
   }
@@ -125,7 +144,11 @@ impl ValidatedWorkspacePath {
   /// # Errors
   /// Returns [`PathError`] on confinement/symlink escape, reserved device names, secret files, or size > 10 MiB.
   pub fn resolve(allowed: &AllowedRoots, ws_dir: &Path, candidate: &Path) -> Result<Self, PathError> {
-    Self::resolve_under_canonical_workspace(allowed, &allowed.validate_workspace_dir(ws_dir)?, candidate)
+    validate_raw_path_with_roots(candidate, Some(allowed))?;
+    if !candidate.is_absolute() { check_rel_escape(candidate)?; }
+    let protected = crate::state::protected_state_dirs(None, None);
+    let ws = allowed.validate_workspace_dir_with_protected(ws_dir, &protected)?;
+    Self::resolve_under_canonical_workspace_with_protected(allowed, &ws, candidate, &protected)
   }
 
   /// # Errors
@@ -312,7 +335,8 @@ pub fn is_secret_or_vcs_path(p: &Path) -> bool { is_secret_path_impl(p, false) }
 /// telemetry store under `~/.kvor/stats` stays usable while every other secret rule still applies.
 pub(crate) fn is_secret_or_vcs_path_allowing_kvor_state(p: &Path) -> bool { is_secret_path_impl(p, true) }
 
-fn is_secret_filename(raw_name: &str) -> bool {
+#[must_use]
+pub fn is_secret_filename(raw_name: &str) -> bool {
   let l_raw = raw_name.to_ascii_lowercase();
   let l = l_raw.trim_end_matches([' ', '.']);
   if l.is_empty() { return false; }

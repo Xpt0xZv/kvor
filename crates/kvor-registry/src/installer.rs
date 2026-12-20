@@ -592,21 +592,62 @@ fn is_trusted_system_bin_pair(parent_dir: &Path, bin_dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
+fn verify_unix_local_bin_entry(path: &Path) -> Option<PathBuf> {
+  use std::os::unix::fs::MetadataExt;
+  let link_meta = fs::symlink_metadata(path).ok()?;
+  let link_parent = path.parent()?;
+  if !crate::store::is_owned_by_root_or_current_user(link_parent, link_meta.uid()).unwrap_or(false) {
+    return None;
+  }
+  let resolved = if link_meta.file_type().is_symlink() {
+    let target = fs::canonicalize(path).ok()?;
+    let target_parent = target.parent()?;
+    let mut anc_opt = Some(target_parent);
+    while let Some(anc) = anc_opt {
+      let anc_meta = fs::symlink_metadata(anc).ok()?;
+      if anc_meta.file_type().is_symlink()
+        || !anc_meta.is_dir()
+        || (anc_meta.mode() & 0o022 != 0)
+      {
+        return None;
+      }
+      let owner_ref = anc.parent().unwrap_or(anc);
+      if !crate::store::is_owned_by_root_or_current_user(owner_ref, anc_meta.uid()).unwrap_or(false) {
+        return None;
+      }
+      anc_opt = anc.parent();
+    }
+    target
+  } else {
+    path.to_path_buf()
+  };
+  let meta = fs::metadata(&resolved).ok()?;
+  if !meta.is_file() || (meta.mode() & 0o111 == 0) || (meta.mode() & 0o022 != 0) {
+    return None;
+  }
+  let parent = resolved.parent()?;
+  if !crate::store::is_owned_by_root_or_current_user(parent, meta.uid()).unwrap_or(false) {
+    return None;
+  }
+  Some(resolved)
+}
+
+#[cfg(unix)]
 fn resolve_unix_system_tool(candidates: &[&str], err_msg: &str, is_archive: bool) -> Result<PathBuf, RegistryError> {
   use std::os::unix::fs::MetadataExt;
   for candidate in candidates {
     let path = PathBuf::from(candidate);
+    if candidate.starts_with("/usr/local/bin/") {
+      if !is_trusted_usr_local_bin_dir() {
+        continue;
+      }
+      if let Some(verified) = verify_unix_local_bin_entry(&path) {
+        return Ok(verified);
+      }
+      continue;
+    }
     let Ok(meta) = fs::metadata(&path) else { continue };
     if !meta.is_file() || (meta.mode() & 0o111 == 0) { continue; }
-    if candidate.starts_with("/usr/local/bin/") {
-      if meta.mode() & 0o022 != 0 || !is_trusted_usr_local_bin_dir() {
-        continue;
-      }
-      let Some(parent) = path.parent() else { continue };
-      if !crate::store::is_owned_by_root_or_current_user(parent, meta.uid()).unwrap_or(false) {
-        continue;
-      }
-    }
     return Ok(path);
   }
   Err(if is_archive {

@@ -98,10 +98,10 @@ fn push_protected_dir(out: &mut Vec<PathBuf>, raw: &Path) {
   }
   let clean = strip_windows_verbatim_prefix(raw);
   let norm = lex_norm(&clean).unwrap_or(clean);
-  if norm.is_absolute()
-    && norm.components().any(|c| matches!(c, Component::Normal(_)))
-    && !out.contains(&norm)
-  {
+  if norm.is_absolute() && norm.components().any(|c| matches!(c, Component::Normal(_))) {
+    if out.contains(&norm) {
+      return;
+    }
     out.push(norm.clone());
   }
   if let Some(canon) = canonicalize_longest_ancestor(&norm)
@@ -350,7 +350,7 @@ fn parse_effective_id_field(rest: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 pub fn effective_ids() -> io::Result<(u32, u32)> {
   let file = fs::File::open("/proc/self/status")?;
-  let mut raw = Vec::new();
+  let mut raw = Vec::with_capacity(2048.min(MAX_PROC_STATUS_BYTES));
   file
     .take((MAX_PROC_STATUS_BYTES as u64) + 1)
     .read_to_end(&mut raw)?;

@@ -485,6 +485,7 @@ fn home_dir_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
 pub(crate) fn is_clean_abs_path(p: &Path) -> bool {
   !p.as_os_str().is_empty()
     && !crate::state::is_unc_or_leading_double_slash(p)
+    && !crate::path::has_reserved_device_name(p)
     && p.is_absolute()
     && !p.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
 }
@@ -679,6 +680,15 @@ mod tests {
     for t in [ToolId::TypeScriptLanguageServer, ToolId::SvelteServer, ToolId::AstroLs] {
       assert_eq!((t.weight(), t.idle_ttl(), t.default_lsp_args()), (2, Duration::from_secs(900), &["--stdio"][..]));
     }
+  }
+
+  #[test]
+  fn is_clean_abs_path_rejects_reserved_devices_and_ads() {
+    for bad in [r"C:\CON", r"C:\u:ads", r"C:\Users\dev\NUL.txt", r"\\.\pipe\x", "/CON", "/tmp/u:ads"] {
+      assert!(!is_clean_abs_path(Path::new(bad)), "must reject {bad}");
+    }
+    let valid = if cfg!(windows) { r"C:\Users\dev\.kvor" } else { "/home/dev/.kvor" };
+    assert!(is_clean_abs_path(Path::new(valid)));
   }
 
   #[derive(Debug, PartialEq, Eq)]
