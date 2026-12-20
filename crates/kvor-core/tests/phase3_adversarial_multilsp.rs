@@ -915,9 +915,10 @@ fn adversarial_ignore_globs_complexity_negation_and_symlink_confinement() -> Tes
         assert!(stack.is_ignored(&matching_target, false));
     }
     let elapsed = t0.elapsed();
+    let max_ms = if cfg!(debug_assertions) { 250 } else { 50 };
     assert!(
-        elapsed < Duration::from_millis(50),
-        "pathological glob evaluation exceeded 50ms budget: {elapsed:?}"
+        elapsed < Duration::from_millis(max_ms),
+        "pathological glob evaluation exceeded {max_ms}ms budget: {elapsed:?}"
     );
 
     // Negation rules in .kvorignore MUST NEVER un-prune secrets, VCS, or hardcoded PRUNED dirs

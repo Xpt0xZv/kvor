@@ -507,8 +507,21 @@ fn manifest_completeness_and_url_allowlist_adversarial() -> TestResult {
         }
       }
     }
-    if current_target().is_some() {
-      assert!(lookup_current_artifact(tool).is_ok());
+    if let Some(target) = current_target() {
+      let unpinned_musl = matches!(
+        (tool, target),
+        (ManagedTool::Taplo, "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl")
+          | (ManagedTool::Tvek, "aarch64-unknown-linux-musl")
+      );
+      if unpinned_musl {
+        assert!(matches!(
+          lookup_current_artifact(tool),
+          Err(RegistryError::UnsupportedTargetLibc { tool: err_tool, target: err_target })
+            if err_tool == tool && err_target == target
+        ));
+      } else {
+        assert!(lookup_current_artifact(tool).is_ok());
+      }
     }
   }
 

@@ -1,12 +1,23 @@
 #![forbid(unsafe_code)]
 use kvor_core::{TRUST_STORE_FILE_NAME, ToolId, TrustRoot, add_trusted_root, load_store, resolve_tool};
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_request, to_json_string};
-use std::{fs, io::Write as _, path::PathBuf, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{
+  fs,
+  io::Write as _,
+  path::PathBuf,
+  process::{Command, Stdio},
+  sync::atomic::{AtomicU64, Ordering},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Tmp(PathBuf);
 impl Tmp {
   fn new() -> std::io::Result<Self> {
-    let p = std::env::temp_dir().join(format!("kv-e2e-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let p = std::env::temp_dir().join(format!("kv-e2e-{}-{nanos}-{seq}", std::process::id()));
     fs::create_dir_all(&p)?; Ok(Self(p))
   }
 }
@@ -155,7 +166,7 @@ fn cli_trust_subcommand_piped_refusal_check_exit_3_and_trust_workspace_e2e() -> 
     .env("HOME", &home)
     .args(["trust", "--list"])
     .output()?;
-  assert_eq!(list_empty.status.code(), Some(0));
+  assert_eq!(list_empty.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&list_empty.stderr));
   assert_eq!(list_empty.stdout, b"");
 
   // 4. Untrusted `kvor check` on Rust-only workspace skips rust-analyzer BEFORE PATH/spawn and exits 3.
