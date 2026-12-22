@@ -294,7 +294,7 @@ fn mcp_slice2_schemas_boundaries_and_domain_errors() -> Result<(), Box<dyn std::
     ro_wire_in.push('\n');
   }
   let mut out_wire = Vec::new();
-  run_stdio_server_with_config(BufReader::new(Cursor::new(ro_wire_in)), &mut out_wire, ro_sess, McpConfig { read_only: true })?;
+  run_stdio_server_with_config(BufReader::new(Cursor::new(ro_wire_in)), &mut out_wire, ro_sess, McpConfig { read_only: true, dynamic_roots: false })?;
   let reps: Vec<JsonValue> = String::from_utf8(out_wire)?.lines().map(parse_json).collect::<Result<_, _>>()?;
   assert_eq!(reps.len(), 4);
   assert_eq!(tp(&reps[0])?.1.get("error").and_then(JsonValue::as_str), Some("read_only"));

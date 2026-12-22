@@ -497,6 +497,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
     state.active_ws = Some(ws.clone()); state.initialized_baseline = false; state.tracked.clear();
   }
 
+  let allowed = shared.allowed_roots();
   let protected = lock_unpoison(&shared.protected_state_dirs).clone();
   let (mut stats_used, mut statted_paths, mut watched) = (0usize, HashSet::new(), HashMap::<(ToolId, PathBuf), Vec<(String, u8)>>::new());
 
@@ -518,7 +519,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
       continue;
     }
     if !crate::state::is_inside_protected_state_dir(&canon_path, &protected)
-      && ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&shared.allowed, &doc_ws, &canon_path, &protected).is_ok()
+      && ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, &doc_ws, &canon_path, &protected).is_ok()
       && let Ok(raw) = read_utf8(&canon_path)
     {
       let new_buf = TextBuffer::from_string(raw);
@@ -602,7 +603,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
           }
           let prev_tracked = state.tracked.contains_key(&clean_path);
           let Some(routes) = compute_routes(
-            &shared.allowed,
+            &allowed,
             &ws,
             &clean_path,
             spec.tools,
@@ -622,7 +623,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
             }
             continue;
           }
-          let Ok(vp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&shared.allowed, &ws, &clean_path, &protected) else { continue };
+          let Ok(vp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, &ws, &clean_path, &protected) else { continue };
           let canon = vp.canonical().to_path_buf();
           statted_paths.insert(canon.clone());
           state.unanchored_stamps.remove(&clean_path);
@@ -654,7 +655,7 @@ fn run_scan_sweep(shared: &SessionShared, state: &mut ScannerState, stop_flag: &
       let Some(_lease) = shared.try_lock_uri(&uri, ws_ci) else { continue };
       if let Some((spec, _)) = route_path(&del_path) {
         if let Some(routes) = compute_routes(
-          &shared.allowed,
+          &allowed,
           &ws,
           &del_path,
           spec.tools,

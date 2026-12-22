@@ -10,7 +10,7 @@ use kvor_core::{
   remove_trusted_root, resolve_tools_batch, run_check_with_options, run_doctor, run_doctor_for_profile,
   scan_workspace_profile, untrusted_hint,
 };
-use kvor_json::{JsonValue, obj, to_json_string};
+use kvor_json::{JsonValue, obj, parse_json_bytes, to_json_string, write_json};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
 use kvor_registry::{
   BatchInstallReport, Fetcher, InstallResult, LocalDirFetcher, ManagedTool, OsCurlFetcher,
@@ -27,9 +27,12 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const MAX_INIT_CONFIG_BYTES: u64 = 1024 * 1024;
+static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
@@ -130,6 +133,7 @@ enum Cmd {
   Init {
     workspace: Option<PathBuf>,
     client: InitClient,
+    write: bool,
     no_install: bool,
     no_trust: bool,
     json: bool,
@@ -172,8 +176,8 @@ fn main() -> ExitCode {
   match cmd {
     Cmd::Help => { print_help(); ExitCode::SUCCESS }
     Cmd::Version => { print_version(); ExitCode::SUCCESS }
-    Cmd::Init { workspace, client, no_install, no_trust, json } => {
-      run_init(workspace.as_deref(), client, no_install, no_trust, json)
+    Cmd::Init { workspace, client, write, no_install, no_trust, json } => {
+      run_init(workspace.as_deref(), client, InitFlags { write, no_install, no_trust, json })
     }
     Cmd::Doctor { json, workspace, filter } => run_doctor_cmd(json, workspace.as_deref(), &filter),
     Cmd::Check { paths, workspace: ws_opt, max_procs, memory_budget_mb, json, trust_workspace, trust_roots, filter } => {
@@ -223,38 +227,7 @@ fn main() -> ExitCode {
       }
     }
     Cmd::Mcp { workspace: ws_opt, allowed_roots: roots, max_procs, memory_budget_mb, trust_workspace, read_only, trust_roots, filter } => {
-      let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
-      let ws = ws_opt.unwrap_or(cwd);
-      let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(&roots) };
-      let allowed = match allowed {
-        Ok(a) => a,
-        Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
-      };
-      let effective_max_procs = resolve_effective_max_procs(max_procs, memory_budget_mb);
-      let session = match WorkspaceSession::new(allowed, &ws) {
-        Ok(s) => {
-          let s = s.with_max_lsp_procs(effective_max_procs).with_read_only(read_only).with_tool_filter(filter);
-          if let Some(mb) = memory_budget_mb {
-            s.with_memory_budget_bytes(mb.saturating_mul(1024 * 1024))
-          } else {
-            s
-          }
-        }
-        Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
-      };
-      let active_ws = session.active_workspace();
-      let cli_roots = match resolve_cli_trust_roots(trust_workspace.then_some(active_ws.as_path()), &trust_roots, Some(session.allowed_roots())) {
-        Ok(r) => r,
-        Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
-      };
-      let session = if cli_roots.is_empty() { session } else { session.with_cli_trust_roots(cli_roots) };
-      let session = Arc::new(session);
-      let stdin = BufReader::with_capacity(64 * 1024, io::stdin().lock());
-      if let Err(e) = run_stdio_server_with_config(stdin, io::stdout().lock(), session, McpConfig { read_only }) {
-        eprintln!("error: {}", clean_term(&e.to_string()));
-        return ExitCode::from(2);
-      }
-      ExitCode::SUCCESS
+      run_mcp(ws_opt, &roots, max_procs, memory_budget_mb, trust_workspace, read_only, &trust_roots, filter)
     }
     Cmd::Install(target, opts) => run_install(&target, &opts),
     Cmd::Update(tool, json) => run_update(tool, json),
@@ -263,6 +236,57 @@ fn main() -> ExitCode {
     Cmd::Stats(json, ws, reset) => run_stats(json, ws.as_deref(), reset),
     Cmd::Trust(trust_cmd) => run_trust(trust_cmd),
   }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mcp(
+  ws_opt: Option<PathBuf>,
+  roots: &[PathBuf],
+  max_procs: Option<usize>,
+  memory_budget_mb: Option<u64>,
+  trust_workspace: bool,
+  read_only: bool,
+  trust_roots: &[PathBuf],
+  filter: ToolFilter,
+) -> ExitCode {
+  let dynamic_roots = ws_opt.is_none() && roots.is_empty();
+  let Ok(cwd) = std::env::current_dir() else { eprintln!("error: CWD failed"); return ExitCode::from(2); };
+  let ws = ws_opt.unwrap_or(cwd);
+  let allowed = if roots.is_empty() { AllowedRoots::new([&ws]) } else { AllowedRoots::new(roots) };
+  let allowed = match allowed {
+    Ok(a) => a,
+    Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
+  };
+  let effective_max_procs = resolve_effective_max_procs(max_procs, memory_budget_mb);
+  let session = match WorkspaceSession::new(allowed, &ws) {
+    Ok(s) => {
+      let s = s
+        .with_max_lsp_procs(effective_max_procs)
+        .with_read_only(read_only)
+        .with_dynamic_roots(dynamic_roots)
+        .with_tool_filter(filter);
+      if let Some(mb) = memory_budget_mb {
+        s.with_memory_budget_bytes(mb.saturating_mul(1024 * 1024))
+      } else {
+        s
+      }
+    }
+    Err(e) => { eprintln!("error: {}", clean_term(&e.to_string())); return ExitCode::from(2); }
+  };
+  let active_ws = session.active_workspace();
+  let allowed_snap = session.allowed_roots();
+  let cli_roots = match resolve_cli_trust_roots(trust_workspace.then_some(active_ws.as_path()), trust_roots, Some(&allowed_snap)) {
+    Ok(r) => r,
+    Err(msg) => { eprintln!("error: {}", clean_term(&msg)); return ExitCode::from(2); }
+  };
+  let session = if cli_roots.is_empty() { session } else { session.with_cli_trust_roots(cli_roots) };
+  let session = Arc::new(session);
+  let stdin = BufReader::with_capacity(64 * 1024, io::stdin().lock());
+  if let Err(e) = run_stdio_server_with_config(stdin, io::stdout().lock(), session, McpConfig { read_only, dynamic_roots }) {
+    eprintln!("error: {}", clean_term(&e.to_string()));
+    return ExitCode::from(2);
+  }
+  ExitCode::SUCCESS
 }
 
 fn registry_error_code(err: &RegistryError) -> &'static str {
@@ -668,6 +692,24 @@ fn run_install(target: &InstallTarget, opts: &InstallOpts) -> ExitCode {
   emit_install_plan_output(&plan, &report.results, &report.skipped, false, opts.json)
 }
 
+fn project_mcp_server_entry(client: InitClient) -> JsonValue {
+  let args = JsonValue::Array(vec!["mcp".into()]);
+  match client {
+    InitClient::Vscode => obj([("type", "stdio".into()), ("command", "kvor".into()), ("args", args)]),
+    InitClient::Claude | InitClient::Antigravity | InitClient::Cursor => {
+      obj([("command", "kvor".into()), ("args", args)])
+    }
+  }
+}
+
+fn project_mcp_config_snippet(client: InitClient) -> JsonValue {
+  let key = match client {
+    InitClient::Vscode => "servers",
+    InitClient::Claude | InitClient::Antigravity | InitClient::Cursor => "mcpServers",
+  };
+  obj([(key, obj([("kvor", project_mcp_server_entry(client))]))])
+}
+
 fn mcp_config_snippet(client: InitClient, ws: &Path) -> JsonValue {
   let ws_str = clean_term(&ws.display().to_string());
   let args = JsonValue::Array(vec!["mcp".into(), "--workspace".into(), ws_str.into()]);
@@ -684,6 +726,251 @@ fn mcp_config_snippet(client: InitClient, ws: &Path) -> JsonValue {
       )]),
     )]),
   }
+}
+
+fn format_json_pretty(out: &mut String, val: &JsonValue, indent: usize) {
+  let push_scalar = |dst: &mut String, v: &JsonValue| {
+    let mut b = Vec::with_capacity(64);
+    write_json(&mut b, v);
+    if let Ok(s) = std::str::from_utf8(&b) {
+      dst.push_str(s);
+    }
+  };
+  match val {
+    JsonValue::Null | JsonValue::Bool(_) | JsonValue::Num(_) | JsonValue::Str(_) => {
+      push_scalar(out, val);
+    }
+    JsonValue::Array(items) if items.is_empty() => out.push_str("[]"),
+    JsonValue::Array(items) => {
+      out.push('[');
+      for (i, item) in items.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push('\n');
+        for _ in 0..(indent + 2) { out.push(' '); }
+        format_json_pretty(out, item, indent + 2);
+      }
+      out.push('\n');
+      for _ in 0..indent { out.push(' '); }
+      out.push(']');
+    }
+    JsonValue::Object(entries) if entries.is_empty() => out.push_str("{}"),
+    JsonValue::Object(entries) => {
+      out.push('{');
+      for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push('\n');
+        for _ in 0..(indent + 2) { out.push(' '); }
+        let mut kb = Vec::with_capacity(k.len() + 2);
+        write_json(&mut kb, &JsonValue::Str(k.clone()));
+        if let Ok(ks) = std::str::from_utf8(&kb) {
+          out.push_str(ks);
+        }
+        out.push_str(": ");
+        format_json_pretty(out, v, indent + 2);
+      }
+      out.push('\n');
+      for _ in 0..indent { out.push(' '); }
+      out.push('}');
+    }
+  }
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+  for attempt in 0..=5u8 {
+    match fs::rename(src, dst) {
+      Ok(()) => return Ok(()),
+      Err(e) if cfg!(windows) && attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+      }
+      Err(e) => return Err(e),
+    }
+  }
+  unreachable!("loop returns on final attempt")
+}
+
+fn merge_project_mcp_json(
+  existing_bytes: Option<&[u8]>,
+  root_key: &str,
+  kvor_entry: JsonValue,
+) -> Result<String, String> {
+  let mut top_entries: Vec<(String, JsonValue)> = match existing_bytes {
+    None => Vec::new(),
+    Some(bytes) => match parse_json_bytes(bytes) {
+      Ok(JsonValue::Object(entries)) => entries,
+      Ok(_) => return Err("existing MCP config root must be a JSON object".into()),
+      Err(e) => return Err(format!("existing MCP config is malformed JSON ({e})")),
+    },
+  };
+  let root_key_matches: Vec<usize> = top_entries
+    .iter()
+    .enumerate()
+    .filter_map(|(i, (k, _))| (k == root_key).then_some(i))
+    .collect();
+  if root_key_matches.len() > 1 {
+    return Err(format!("existing MCP config has duplicate `{root_key}` keys"));
+  }
+  if let Some(&idx) = root_key_matches.first() {
+    let JsonValue::Object(ref mut servers) = top_entries[idx].1 else {
+      return Err(format!("existing `{root_key}` in MCP config must be a JSON object"));
+    };
+    let kvor_matches: Vec<usize> = servers
+      .iter()
+      .enumerate()
+      .filter_map(|(i, (k, _))| (k == "kvor").then_some(i))
+      .collect();
+    if kvor_matches.len() > 1 {
+      return Err(format!("existing `{root_key}` in MCP config has duplicate `kvor` keys"));
+    }
+    if let Some(&ki) = kvor_matches.first() {
+      servers[ki].1 = kvor_entry;
+    } else {
+      servers.push(("kvor".to_owned(), kvor_entry));
+    }
+  } else {
+    top_entries.push((root_key.to_owned(), obj([("kvor", kvor_entry)])));
+  }
+  let mut rendered = String::with_capacity(128);
+  format_json_pretty(&mut rendered, &JsonValue::Object(top_entries), 0);
+  rendered.push('\n');
+  Ok(rendered)
+}
+
+fn read_existing_config_bounded(target: &Path) -> Result<Option<Vec<u8>>, String> {
+  let link_meta = match fs::symlink_metadata(target) {
+    Ok(m) => m,
+    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    Err(e) => return Err(format!("failed inspecting existing MCP config: {}", e.kind())),
+  };
+  if link_meta.file_type().is_symlink() {
+    return Err("refusing to modify symlinked MCP config file".into());
+  }
+  if !link_meta.is_file() {
+    return Err("existing MCP config path is not a regular file".into());
+  }
+  if link_meta.len() > MAX_INIT_CONFIG_BYTES {
+    return Err(format!("existing MCP config exceeds {MAX_INIT_CONFIG_BYTES} bytes"));
+  }
+  let file = fs::File::open(target).map_err(|e| format!("failed opening existing MCP config: {}", e.kind()))?;
+  let open_meta = file.metadata().map_err(|e| format!("failed stating existing MCP config: {}", e.kind()))?;
+  if open_meta.file_type().is_symlink() || !open_meta.is_file() {
+    return Err("existing MCP config is not a regular file".into());
+  }
+  if open_meta.len() > MAX_INIT_CONFIG_BYTES {
+    return Err(format!("existing MCP config exceeds {MAX_INIT_CONFIG_BYTES} bytes"));
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    if (link_meta.dev(), link_meta.ino()) != (open_meta.dev(), open_meta.ino()) {
+      return Err("existing MCP config changed while opening".into());
+    }
+  }
+  let mut bytes = Vec::with_capacity(usize::try_from(open_meta.len()).unwrap_or(0));
+  file
+    .take(MAX_INIT_CONFIG_BYTES + 1)
+    .read_to_end(&mut bytes)
+    .map_err(|e| format!("failed reading existing MCP config: {}", e.kind()))?;
+  if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_INIT_CONFIG_BYTES {
+    return Err(format!("existing MCP config exceeds {MAX_INIT_CONFIG_BYTES} bytes"));
+  }
+  Ok(Some(bytes))
+}
+
+fn write_project_mcp_config(ws: &Path, client: InitClient) -> Result<Option<PathBuf>, String> {
+  let (subdir_opt, filename, root_key) = match client {
+    InitClient::Antigravity => return Ok(None),
+    InitClient::Vscode => (Some(".vscode"), "mcp.json", "servers"),
+    InitClient::Cursor => (Some(".cursor"), "mcp.json", "mcpServers"),
+    InitClient::Claude => (None, ".mcp.json", "mcpServers"),
+  };
+  let parent = match subdir_opt {
+    Some(sub) => ws.join(sub),
+    None => ws.to_path_buf(),
+  };
+  let mut created_parent = false;
+  match fs::symlink_metadata(&parent) {
+    Ok(m) => {
+      if m.file_type().is_symlink() {
+        return Err("refusing to write through symlinked config parent directory".into());
+      }
+      if !m.is_dir() {
+        return Err("config parent path is not a directory".into());
+      }
+    }
+    Err(e) if e.kind() == io::ErrorKind::NotFound && subdir_opt.is_some() => {
+      fs::create_dir(&parent).map_err(|ce| format!("failed creating config directory: {}", ce.kind()))?;
+      created_parent = true;
+    }
+    Err(e) => return Err(format!("failed inspecting config parent directory: {}", e.kind())),
+  }
+  let cleanup_empty_parent = |created: bool| {
+    if created {
+      let _ = fs::remove_dir(&parent);
+    }
+  };
+  let parent_canon = match fs::canonicalize(&parent) {
+    Ok(c) => kvor_core::strip_windows_verbatim_prefix(&c),
+    Err(e) => {
+      cleanup_empty_parent(created_parent);
+      return Err(format!("failed canonicalizing config directory: {}", e.kind()));
+    }
+  };
+  let expected_parent = match subdir_opt {
+    Some(sub) => ws.join(sub),
+    None => ws.to_path_buf(),
+  };
+  if !parent_canon.starts_with(ws) || parent_canon != expected_parent {
+    cleanup_empty_parent(created_parent);
+    return Err("config parent directory escaped workspace".into());
+  }
+  let target = parent_canon.join(filename);
+  let existing = match read_existing_config_bounded(&target) {
+    Ok(b) => b,
+    Err(e) => {
+      cleanup_empty_parent(created_parent);
+      return Err(e);
+    }
+  };
+  let rendered = match merge_project_mcp_json(existing.as_deref(), root_key, project_mcp_server_entry(client)) {
+    Ok(r) => r,
+    Err(e) => {
+      cleanup_empty_parent(created_parent);
+      return Err(e);
+    }
+  };
+  let seq = INIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let tmp_path = parent_canon.join(format!(".kvor-init-{}-{seq}.tmp", std::process::id()));
+  let mut tmp_file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+    Ok(f) => f,
+    Err(e) => {
+      cleanup_empty_parent(created_parent);
+      return Err(format!("failed staging temp MCP config: {}", e.kind()));
+    }
+  };
+  let write_res = (|| -> Result<(), String> {
+    tmp_file
+      .write_all(rendered.as_bytes())
+      .map_err(|e| format!("failed writing temp MCP config: {}", e.kind()))?;
+    tmp_file
+      .sync_all()
+      .map_err(|e| format!("failed syncing temp MCP config: {}", e.kind()))?;
+    drop(tmp_file);
+    match fs::symlink_metadata(&target) {
+      Ok(m) if m.file_type().is_symlink() => return Err("target MCP config became a symlink".into()),
+      Ok(m) if !m.is_file() => return Err("target MCP config is not a regular file".into()),
+      Ok(_) => {}
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+      Err(e) => return Err(format!("failed re-checking target MCP config: {}", e.kind())),
+    }
+    rename_with_retry(&tmp_path, &target)
+      .map_err(|e| format!("failed replacing MCP config: {}", e.kind()))
+  })();
+  if let Err(e) = write_res {
+    let _ = fs::remove_file(&tmp_path);
+    cleanup_empty_parent(created_parent);
+    return Err(e);
+  }
+  Ok(Some(target))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -715,6 +1002,8 @@ struct InitReport<'a> {
   trust_status: InitTrustStatus,
   trust_hint: Option<&'a str>,
   client: InitClient,
+  config_written: bool,
+  config_path: Option<&'a Path>,
   mcp_config: &'a JsonValue,
 }
 
@@ -753,6 +1042,11 @@ fn init_report_to_json(rep: &InitReport<'_>) -> JsonValue {
   if let Some(path_hint) = rep.client.config_path_hint() {
     fields.push(("config_path_hint".into(), path_hint.into()));
   }
+  fields.push(("config_written".into(), rep.config_written.into()));
+  fields.push((
+    "config_path".into(),
+    rep.config_path.map_or(JsonValue::Null, |p| clean_term(&p.display().to_string()).into()),
+  ));
   fields.push(("mcp_config".into(), rep.mcp_config.clone()));
   JsonValue::Object(fields)
 }
@@ -791,12 +1085,24 @@ fn print_init_human(rep: &InitReport<'_>) {
   if let Some(hint) = rep.trust_hint {
     println!("hint: {hint}");
   }
-  let target_lbl = rep.client.config_path_hint().map_or_else(
-    || format!("{} MCP config", rep.client.as_str()),
-    |p| format!("{} ({p})", rep.client.as_str()),
-  );
-  println!("MCP config snippet for {target_lbl} (copy manually; kvor init does not edit files):");
-  println!("{}", to_json_string(rep.mcp_config));
+  if rep.client == InitClient::Antigravity {
+    println!("Antigravity setup (kvor init never writes ~/.gemini/config/config.json):");
+    println!("  Install the plugin bundle from packaging/plugin/ into your Antigravity plugins directory,");
+    println!("  or add the following MCP server entry manually:");
+    println!("{}", to_json_string(rep.mcp_config));
+  } else if rep.config_written {
+    if let Some(path) = rep.config_path {
+      println!("wrote MCP config: {}", clean_term(&path.display().to_string()));
+    }
+    println!("{}", to_json_string(rep.mcp_config));
+  } else {
+    let target_lbl = rep.client.config_path_hint().map_or_else(
+      || format!("{} MCP config", rep.client.as_str()),
+      |p| format!("{} ({p})", rep.client.as_str()),
+    );
+    println!("MCP config snippet for {target_lbl} (pass --write to materialize project-local config):");
+    println!("{}", to_json_string(rep.mcp_config));
+  }
 }
 
 fn emit_path_error(msg: &str, json: bool) -> ExitCode {
@@ -813,13 +1119,17 @@ fn emit_path_error(msg: &str, json: bool) -> ExitCode {
   ExitCode::from(2)
 }
 
-fn run_init(
-  workspace: Option<&Path>,
-  client: InitClient,
+#[derive(Copy, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+struct InitFlags {
+  write: bool,
   no_install: bool,
   no_trust: bool,
   json: bool,
-) -> ExitCode {
+}
+
+fn run_init(workspace: Option<&Path>, client: InitClient, flags: InitFlags) -> ExitCode {
+  let InitFlags { write, no_install, no_trust, json } = flags;
   let cwd_buf;
   let raw_ws = if let Some(ws) = workspace {
     ws
@@ -879,7 +1189,19 @@ fn run_init(
   };
   let trust_hint = (trust_status == InitTrustStatus::UntrustedRequiresTty)
     .then(|| format!("kvor trust \"{}\"", clean_term(&ws.display().to_string())));
-  let mcp_config = mcp_config_snippet(client, &ws);
+  let written_path = if write {
+    match write_project_mcp_config(&ws, client) {
+      Ok(p) => p,
+      Err(msg) => return emit_path_error(&msg, json),
+    }
+  } else {
+    None
+  };
+  let mcp_config = if write && client != InitClient::Antigravity {
+    project_mcp_config_snippet(client)
+  } else {
+    mcp_config_snippet(client, &ws)
+  };
   let rep = InitReport {
     ws: &ws,
     plan: &plan,
@@ -889,6 +1211,8 @@ fn run_init(
     trust_status,
     trust_hint: trust_hint.as_deref(),
     client,
+    config_written: written_path.is_some(),
+    config_path: written_path.as_deref(),
     mcp_config: &mcp_config,
   };
   if json {
@@ -1280,11 +1604,13 @@ impl FilterAcc {
 }
 
 fn parse_init(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut ws, mut client, mut no_install, mut no_trust, mut json, mut i) = (None, None, false, false, false, 0);
+  let (mut ws, mut client, mut write, mut no_install, mut no_trust, mut json, mut i) =
+    (None, None, false, false, false, false, 0);
   while i < args.len() {
     let s = args[i].to_str().ok_or("invalid UTF-8")?;
     match s {
       "-h" | "--help" => return Ok(Cmd::Help),
+      "--write" => { write = true; i += 1; }
       "--no-install" => { no_install = true; i += 1; }
       "--no-trust" => { no_trust = true; i += 1; }
       "--json" => { json = true; i += 1; }
@@ -1319,6 +1645,7 @@ fn parse_init(args: &[OsString]) -> Result<Cmd, String> {
   Ok(Cmd::Init {
     workspace: ws,
     client: client.unwrap_or_default(),
+    write,
     no_install,
     no_trust,
     json,
@@ -2200,10 +2527,10 @@ mod tests {
 
   #[test]
   fn init_cli_parsing_and_invalid_flags() -> Result<(), Box<dyn std::error::Error>> {
-    assert!(USAGE.contains("kvor init"));
+    assert!(USAGE.contains("kvor init") && USAGE.contains("--write"));
     assert_eq!(
       parse_cli(&["init".into()])?,
-      Cmd::Init { workspace: None, client: InitClient::Claude, no_install: false, no_trust: false, json: false }
+      Cmd::Init { workspace: None, client: InitClient::Claude, write: false, no_install: false, no_trust: false, json: false }
     );
     assert_eq!(
       parse_cli(&[
@@ -2212,6 +2539,7 @@ mod tests {
         "repo".into(),
         "--client".into(),
         "vscode".into(),
+        "--write".into(),
         "--no-install".into(),
         "--no-trust".into(),
         "--json".into(),
@@ -2219,6 +2547,7 @@ mod tests {
       Cmd::Init {
         workspace: Some("repo".into()),
         client: InitClient::Vscode,
+        write: true,
         no_install: true,
         no_trust: true,
         json: true,
@@ -2235,6 +2564,7 @@ mod tests {
         Cmd::Init {
           workspace: Some("myrepo".into()),
           client: expected,
+          write: false,
           no_install: false,
           no_trust: false,
           json: false,
@@ -2313,13 +2643,96 @@ mod tests {
       trust_status: InitTrustStatus::UntrustedRequiresTty,
       trust_hint: Some(r#"kvor trust "/tmp/my-repo""#),
       client: InitClient::Vscode,
+      config_written: false,
+      config_path: None,
       mcp_config: &vscode_cfg,
     };
     let report = init_report_to_json(&rep);
     assert_eq!(report.get("trust_status").and_then(JsonValue::as_str), Some("untrusted_requires_tty"));
     assert_eq!(report.get("config_path_hint").and_then(JsonValue::as_str), Some(".vscode/mcp.json"));
+    assert_eq!(report.get("config_written").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(report.get("config_path"), Some(&JsonValue::Null));
     assert!(report.get("trust_hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("kvor trust")));
     assert!(report.get("mcp_config").and_then(|m| m.get("servers")).is_some());
+  }
+
+  #[test]
+  fn init_write_atomic_merge_and_safety_guards() -> Result<(), Box<dyn std::error::Error>> {
+    let t = Tmp::new()?;
+    let (ws, _) = validate_cli_workspace_dir(&t.0)?;
+
+    // Antigravity never writes any file.
+    assert_eq!(write_project_mcp_config(&ws, InitClient::Antigravity)?, None);
+
+    // VS Code writes .vscode/mcp.json with type: "stdio" and portable args: ["mcp"].
+    let vscode_path = write_project_mcp_config(&ws, InitClient::Vscode)?.ok_or("missing vscode path")?;
+    assert_eq!(vscode_path, ws.join(".vscode").join("mcp.json"));
+    let parsed_vscode = parse_json_bytes(&fs::read(&vscode_path)?)?;
+    assert_eq!(
+      parsed_vscode.get("servers").and_then(|s| s.get("kvor")).and_then(|k| k.get("type")).and_then(JsonValue::as_str),
+      Some("stdio")
+    );
+    assert_eq!(
+      parsed_vscode.get("servers").and_then(|s| s.get("kvor")).and_then(|k| k.get("args")).and_then(JsonValue::as_array),
+      Some(&[JsonValue::from("mcp")][..])
+    );
+
+    // Preserves unrelated top-level keys and sibling servers; updates existing kvor entry.
+    fs::write(
+      &vscode_path,
+      r#"{"inputs":[],"servers":{"other":{"type":"stdio","command":"other"},"kvor":{"type":"stdio","command":"old","args":["mcp","--workspace","/old"]}}}"#,
+    )?;
+    let _ = write_project_mcp_config(&ws, InitClient::Vscode)?;
+    let merged = parse_json_bytes(&fs::read(&vscode_path)?)?;
+    assert!(merged.get("inputs").is_some());
+    assert!(merged.get("servers").and_then(|s| s.get("other")).is_some());
+    assert_eq!(
+      merged.get("servers").and_then(|s| s.get("kvor")).and_then(|k| k.get("command")).and_then(JsonValue::as_str),
+      Some("kvor")
+    );
+
+    // Cursor & Claude write under mcpServers.
+    let cursor_path = write_project_mcp_config(&ws, InitClient::Cursor)?.ok_or("missing cursor path")?;
+    assert_eq!(cursor_path, ws.join(".cursor").join("mcp.json"));
+    assert!(parse_json_bytes(&fs::read(&cursor_path)?)?.get("mcpServers").and_then(|s| s.get("kvor")).is_some());
+    let claude_path = write_project_mcp_config(&ws, InitClient::Claude)?.ok_or("missing claude path")?;
+    assert_eq!(claude_path, ws.join(".mcp.json"));
+    assert!(parse_json_bytes(&fs::read(&claude_path)?)?.get("mcpServers").and_then(|s| s.get("kvor")).is_some());
+
+    // Malformed JSON and non-object servers fail closed without mutating disk.
+    for bad in ["{bad", "[]", r#"{"mcpServers":[]}"#, r#"{"mcpServers":{"kvor":{},"kvor":{}}}"#] {
+      fs::write(&claude_path, bad)?;
+      assert!(write_project_mcp_config(&ws, InitClient::Claude).is_err(), "accepted {bad}");
+      assert_eq!(fs::read_to_string(&claude_path)?, bad);
+    }
+
+    // Oversized file (> 1 MiB) fails closed.
+    fs::write(&claude_path, vec![b' '; usize::try_from(MAX_INIT_CONFIG_BYTES + 1)?])?;
+    assert!(write_project_mcp_config(&ws, InitClient::Claude).is_err());
+
+    // Non-directory parent fails closed.
+    let blocked_ws = t.0.join("blocked_ws");
+    fs::create_dir_all(&blocked_ws)?;
+    let (blocked_canon, _) = validate_cli_workspace_dir(&blocked_ws)?;
+    fs::write(blocked_canon.join(".vscode"), b"file")?;
+    assert!(write_project_mcp_config(&blocked_canon, InitClient::Vscode).is_err());
+
+    // Symlink parent and target file rejected on Unix.
+    #[cfg(unix)]
+    {
+      let ext = t.0.join("ext");
+      fs::create_dir_all(&ext)?;
+      let sym_ws = t.0.join("sym_ws");
+      fs::create_dir_all(&sym_ws)?;
+      let (sym_canon, _) = validate_cli_workspace_dir(&sym_ws)?;
+      std::os::unix::fs::symlink(&ext, sym_canon.join(".vscode"))?;
+      assert!(write_project_mcp_config(&sym_canon, InitClient::Vscode).is_err());
+      let ext_file = ext.join("real.json");
+      fs::write(&ext_file, "{}")?;
+      std::os::unix::fs::symlink(&ext_file, sym_canon.join(".mcp.json"))?;
+      assert!(write_project_mcp_config(&sym_canon, InitClient::Claude).is_err());
+    }
+    Ok(())
   }
 
   #[test]

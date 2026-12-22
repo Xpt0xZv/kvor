@@ -170,11 +170,11 @@ impl TextBuffer {
         bo.saturating_sub(s)
       } else {
         let (mut base_b, mut base_c) = (0usize, 0usize);
-        if e.saturating_sub(s) > CHECKPOINT_STRIDE {
-          if let Some(cp) = self.line_checkpoints(l_u32).last() {
-            base_b = cp.byte_in_line as usize;
-            base_c = cp.char_col as usize;
-          }
+        if e.saturating_sub(s) > CHECKPOINT_STRIDE
+          && let Some(cp) = self.line_checkpoints(l_u32).last()
+        {
+          base_b = cp.byte_in_line as usize;
+          base_c = cp.char_col as usize;
         }
         base_c + self.0.text[(s + base_b)..bo.max(s + base_b)].chars().count()
       };

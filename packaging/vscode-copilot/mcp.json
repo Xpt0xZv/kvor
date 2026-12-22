@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "kvor": {
+      "type": "stdio",
+      "command": "kvor",
+      "args": ["mcp"]
+    }
+  }
+}

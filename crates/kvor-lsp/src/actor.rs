@@ -508,8 +508,10 @@ impl LspServerHandle {
   fn mark_sync(&self, key: &str) -> (u64, Option<u64>) {
     let mut pm = lk(&self.sh.push.0);
     let s0 = pm.next_seq;
-    if !pm.min_seq.contains_key(key) && pm.min_seq.len() >= PUSH_MAP_CAP {
-      if let Some(ek) = pm.min_seq.iter().min_by_key(|(_, s)| **s).map(|(k, _)| k.clone()) { pm.min_seq.remove(&ek); }
+    if !pm.min_seq.contains_key(key) && pm.min_seq.len() >= PUSH_MAP_CAP
+      && let Some(ek) = pm.min_seq.iter().min_by_key(|(_, s)| **s).map(|(k, _)| k.clone())
+    {
+      pm.min_seq.remove(&ek);
     }
     let prev = pm.min_seq.insert(key.to_owned(), s0);
     (s0, prev)
@@ -1204,10 +1206,10 @@ fn progress_token_key(token: Option<&JsonValue>) -> Option<String> {
 }
 
 fn evict_oldest_progress(map: &mut HashMap<String, Instant>, key: &str) {
-  if !map.contains_key(key) && map.len() >= MAX_PROGRESS_TOKENS {
-    if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
-      map.remove(&oldest);
-    }
+  if !map.contains_key(key) && map.len() >= MAX_PROGRESS_TOKENS
+    && let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+  {
+    map.remove(&oldest);
   }
 }
 
@@ -1260,11 +1262,15 @@ fn on_msg(msg: &JsonValue, rtx: &SyncSender<Option<JsonValue>>, sh: &Shared) {
       let ver = p.get("version").and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok());
       let diags = p.get("diagnostics").and_then(JsonValue::as_array).map(parse_diags).unwrap_or_default();
       let (mut pm, k) = (lk(&sh.push.0), norm_uri(u));
-      if let (Some((pseq, Some(pv), _, _)), Some(nv)) = (pm.entries.get(&k), ver) {
-        if *pseq > pm.min_seq.get(&k).copied().unwrap_or(0) && nv < *pv { return; }
+      if let (Some((pseq, Some(pv), _, _)), Some(nv)) = (pm.entries.get(&k), ver)
+        && *pseq > pm.min_seq.get(&k).copied().unwrap_or(0) && nv < *pv
+      {
+        return;
       }
-      if !pm.entries.contains_key(&k) && pm.entries.len() >= PUSH_MAP_CAP {
-        if let Some(evict) = pm.entries.iter().min_by_key(|(_, v)| v.3).map(|(ek, _)| ek.clone()) { pm.entries.remove(&evict); }
+      if !pm.entries.contains_key(&k) && pm.entries.len() >= PUSH_MAP_CAP
+        && let Some(evict) = pm.entries.iter().min_by_key(|(_, v)| v.3).map(|(ek, _)| ek.clone())
+      {
+        pm.entries.remove(&evict);
       }
       pm.next_seq = pm.next_seq.saturating_add(1);
       let seq = pm.next_seq;
@@ -1534,22 +1540,22 @@ pub fn norm_uri(uri: &str) -> String {
   let hx = |b: u8| match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
   let (bytes, mut out, mut i) = (uri.as_bytes(), Vec::with_capacity(uri.len()), 0);
   while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      if let (Some(hi), Some(lo)) = (hx(bytes[i + 1]), hx(bytes[i + 2])) {
-        let v = (hi << 4) | lo;
-        if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') { out.push(v); }
-        else { out.extend_from_slice(&[b'%', HEX[usize::from(hi)], HEX[usize::from(lo)]]); }
-        i += 3; continue;
-      }
+    if bytes[i] == b'%' && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (hx(bytes[i + 1]), hx(bytes[i + 2]))
+    {
+      let v = (hi << 4) | lo;
+      if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') { out.push(v); }
+      else { out.extend_from_slice(&[b'%', HEX[usize::from(hi)], HEX[usize::from(lo)]]); }
+      i += 3; continue;
     }
     out.push(bytes[i]); i += 1;
   }
   let mut s = String::from_utf8(out).unwrap_or_else(|_| uri.to_owned()).replace("%3A", ":");
   if s.len() >= 17 && s.as_bytes()[..17].eq_ignore_ascii_case(b"file://localhost/") { s = format!("file:///{}", &s[17..]); }
-  if let Some(r) = s.strip_prefix("file:///") {
-    if r.len() >= 2 && r.as_bytes()[0].is_ascii_alphabetic() && r.as_bytes()[1] == b':' {
-      return format!("file:///{}{}", char::from(r.as_bytes()[0]).to_ascii_uppercase(), &r[1..]);
-    }
+  if let Some(r) = s.strip_prefix("file:///")
+    && r.len() >= 2 && r.as_bytes()[0].is_ascii_alphabetic() && r.as_bytes()[1] == b':'
+  {
+    return format!("file:///{}{}", char::from(r.as_bytes()[0]).to_ascii_uppercase(), &r[1..]);
   }
   s
 }

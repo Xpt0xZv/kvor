@@ -2,7 +2,7 @@
 
 **Zero-dependency, pure-`std` Rust 2024 multi-LSP multiplexer, verified tool registry, and `stdio` MCP server.**
 
-`kvor` compiles to a single static binary with **0 external crates** (`#![forbid(unsafe_code)]`, Rust `1.85+`), giving AI coding agents and CLI workflows warm, sub-second compiler/linter feedback across polyglot repositories without node/Python runtime bloat or supply-chain sprawl.
+`kvor` compiles to a single static binary with **0 external crates** (`#![forbid(unsafe_code)]`, Rust `1.88+`), giving AI coding agents and CLI workflows warm, sub-second compiler/linter feedback across polyglot repositories without node/Python runtime bloat or supply-chain sprawl.
 
 It combines three pure-`std` subsystems:
 
@@ -47,12 +47,12 @@ It combines three pure-`std` subsystems:
 - **Linux / macOS (`scripts/install.sh`):**
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.sh | sh
-  # Optional overrides: KVOR_VERSION=v0.1.0 KVOR_INSTALL_DIR=/usr/local/bin
+  # Optional overrides: KVOR_VERSION=v0.1.1 KVOR_INSTALL_DIR=/usr/local/bin
   ```
 - **Windows PowerShell (`scripts/install.ps1`):**
   ```powershell
   irm https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.ps1 | iex
-  # Or download first and pass: -Version v0.1.0 -InstallDir C:\kvor\bin -AddToPath
+  # Or download first and pass: -Version v0.1.1 -InstallDir C:\kvor\bin -AddToPath
   ```
 - **Cargo Binstall:**
   ```sh
@@ -63,10 +63,10 @@ It combines three pure-`std` subsystems:
   docker build -t kvor .
   docker run --rm -i -v "$PWD:/workspace" kvor mcp --workspace /workspace --read-only
   ```
-- **Homebrew / Scoop templates:**
-  Release-aligned templates with `REPLACE_WITH_SHA256_*` placeholders live at [`packaging/homebrew/kvor.rb`](packaging/homebrew/kvor.rb) and [`packaging/scoop/kvor.json`](packaging/scoop/kvor.json); populate digests from the release `SHA256SUMS` asset before publishing a tap or bucket.
+- **Homebrew / Scoop manifests:**
+  Release templates live at [`packaging/homebrew/kvor.rb`](packaging/homebrew/kvor.rb) and [`packaging/scoop/kvor.json`](packaging/scoop/kvor.json); tagged releases render concrete digests from `SHA256SUMS`, attest provenance, and upload ready-to-use `kvor.rb` and `kvor.json` assets.
 
-**Install from Source (requires Rust `1.85+`, 2024 edition):**
+**Install from Source (requires Rust `1.88+`, 2024 edition):**
 
 ```sh
 cargo install --path crates/kvor-cli --locked
@@ -77,9 +77,11 @@ This installs `kvor` onto Cargo's bin path (`~/.cargo/bin`). To build in-tree wi
 ### 2. Guided Onboarding & Managed Language Servers
 
 ```sh
-# Read-only workspace scan, install needed managed tools, optional interactive trust prompt, and copyable MCP JSON
-kvor init --workspace /path/to/repo --client claude
-kvor init --workspace /path/to/repo --client vscode --no-install --no-trust --json
+# Scan workspace, install needed managed tools, optional interactive trust prompt, and print or write project-local MCP config
+kvor init --workspace /path/to/repo --client claude --write
+kvor init --workspace /path/to/repo --client vscode --write
+kvor init --workspace /path/to/repo --client cursor --write
+kvor init --workspace /path/to/repo --client antigravity --no-install --no-trust
 
 # Or install only what a workspace needs (dry-run supported)
 kvor install --for-workspace /path/to/repo --dry-run
@@ -101,7 +103,7 @@ kvor remove svol
 kvor doctor
 ```
 
-All registry commands (`install`, `update`, `list`, `remove`), `init`, and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]`. `kvor init` accepts `[--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--no-install] [--no-trust] [--json]` and never writes IDE config files.
+All registry commands (`install`, `update`, `list`, `remove`), `init`, and `doctor` also accept `--json`. `kvor install` accepts `<tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]`. `kvor init` accepts `[--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]`: `--write` atomically merges `"kvor"` into project-local `.mcp.json`, `.cursor/mcp.json`, or `.vscode/mcp.json` (preserving unrelated keys/servers, rejecting symlinks and malformed JSON). `--client antigravity` never edits global `~/.gemini/config/config.json` and instead prints plugin installation guidance and a snippet.
 
 ### 3. Check a Workspace
 
@@ -115,24 +117,47 @@ Exit codes: `0` clean, `1` errors reported, `2` CLI/runtime/missing-tool error, 
 ### 4. Run as an MCP Server (`stdio`)
 
 ```sh
+# Zero-config: dynamically syncs open workspace roots via MCP roots/list & notifications/roots/list_changed
+kvor mcp
+
+# Static confinement: explicit --workspace or --allowed-root disables dynamic host roots
 kvor mcp --workspace /path/to/repo
 kvor mcp --workspace /path/to/repo --read-only
 ```
 
-Optional flags: `--allowed-root <dir>` (repeatable; defaults to `--workspace` or CWD), `--max-lsp-procs <1..32>` (default `4`), `--trust-workspace`, `--read-only` (hides `apply_safe_fixes` and blocks disk writes on `validate_edit`).
+Optional flags: `--workspace <dir>`, `--allowed-root <dir>` (repeatable; passing either pins static confinement and disables host `roots/list`), `--max-lsp-procs <1..32>` (default `4`), `--trust-workspace`, `--read-only` (hides `apply_safe_fixes` and blocks disk writes on `validate_edit`).
 
-Example MCP client configuration (Claude Code `.mcp.json` / Antigravity / Cursor `.cursor/mcp.json`; for VS Code `.vscode/mcp.json`, use `"servers"` with `"type": "stdio"` — `kvor init --client vscode` prints this shape for you):
+Dynamic `roots/list` accepts only local `file://` URIs (empty or `localhost` authority), rejects UNC paths, traversal (`..`), control/bidi bytes, symlinks, filesystem roots (`/` or `X:\`), secret/VCS dirs, and protected state dirs (`~/.kvor`), caps roots at `32`, atomically swaps `AllowedRoots`, and **never** auto-grants LSP execution trust.
 
-```json
-{
-  "mcpServers": {
-    "kvor": {
-      "command": "kvor",
-      "args": ["mcp", "--workspace", "/path/to/repo"]
+**Zero-config client setups:**
+
+- **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`)** (or run `kvor init --client claude|cursor --write`):
+  ```json
+  {
+    "mcpServers": {
+      "kvor": {
+        "command": "kvor",
+        "args": ["mcp"]
+      }
     }
   }
-}
-```
+  ```
+- **VS Code & GitHub Copilot Enterprise (`.vscode/mcp.json` + `.github/instructions/kvor.instructions.md`)** (or run `kvor init --client vscode --write`):
+  Copy [`packaging/vscode-copilot/mcp.json`](packaging/vscode-copilot/mcp.json) to `.vscode/mcp.json` (`"servers"` with `"type": "stdio"`):
+  ```json
+  {
+    "servers": {
+      "kvor": {
+        "type": "stdio",
+        "command": "kvor",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+  Copy [`packaging/vscode-copilot/kvor.instructions.md`](packaging/vscode-copilot/kvor.instructions.md) to `.github/instructions/kvor.instructions.md` (`applyTo: "**"`) so Copilot automatically uses `kvor` for navigation, diagnostics, and atomic edit validation.
+- **Antigravity Plugin Bundle:**
+  Copy [`packaging/plugin/`](packaging/plugin/) (`plugin.json`, `mcp_config.json`, `skills/kvor/SKILL.md`) into your Antigravity plugins directory.
 
 > **Workspace trust:** Trust-gated LSPs (`rust-analyzer`, `typescript-language-server`, `svelteserver`, `astro-ls`) stay disabled until a human runs `kvor trust /path/to/repo` in an interactive terminal (`stdin` and `stderr` TTY; no `--yes` flag). Generated `kvor init` snippets never include `--trust-workspace`, and `kvor init --json` / non-TTY runs report `untrusted_requires_tty` instead of prompting.
 

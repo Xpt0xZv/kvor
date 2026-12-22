@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -104,19 +104,19 @@ jobs:
             install_musl: true
             smoke_test: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
             archive_ext: tar.gz
             bin_ext: ""
             install_musl: false
             smoke_test: true
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15
             archive_ext: tar.gz
             bin_ext: ""
             install_musl: false
             smoke_test: false
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: windows-2022
             archive_ext: zip
             bin_ext: ".exe"
             install_musl: false
@@ -133,7 +133,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -288,7 +288,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -334,6 +334,129 @@ jobs:
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
+      - name: Render Homebrew and Scoop manifests
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          release_tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", release_tag):
+              raise SystemExit(f"error: invalid RELEASE_TAG format: {release_tag}")
+          version = release_tag[1:]
+
+          sums_path = Path("dist/SHA256SUMS")
+          if not sums_path.is_file() or sums_path.is_symlink():
+              raise SystemExit("error: dist/SHA256SUMS missing or not a regular file")
+          sums: dict[str, str] = {}
+          for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+              if not raw_line:
+                  continue
+              m = re.fullmatch(r"([0-9a-f]{64})  ([^/\\]+)", raw_line)
+              if not m:
+                  raise SystemExit(f"error: malformed SHA256SUMS line: {raw_line!r}")
+              digest, fname = m.groups()
+              if fname in sums:
+                  raise SystemExit(f"error: duplicate filename in SHA256SUMS: {fname}")
+              sums[fname] = digest
+
+          def require_digest(target: str, ext: str) -> tuple[str, str]:
+              archive = f"kvor-{release_tag}-{target}.{ext}"
+              digest = sums.get(archive)
+              if digest is None:
+                  raise SystemExit(f"error: missing digest in SHA256SUMS for {archive}")
+              return archive, digest
+
+          # Render Homebrew formula from packaging/homebrew/kvor.rb
+          rb_tpl = Path("packaging/homebrew/kvor.rb")
+          if not rb_tpl.is_file() or rb_tpl.is_symlink():
+              raise SystemExit(f"error: missing template: {rb_tpl}")
+          rb_text = rb_tpl.read_text(encoding="utf-8")
+          rb_text, note_n = re.subn(
+              r"(?m)^# Replace REPLACE_WITH_SHA256_\*.*\n",
+              lambda _: f"# Rendered for {release_tag} with verified SHA-256 digests from SHA256SUMS.\n",
+              rb_text,
+          )
+          if note_n > 1:
+              raise SystemExit(f"error: unexpected comment count in kvor.rb: {note_n}")
+          rb_text, ver_n = re.subn(
+              r'(?m)^  version "[^"]+"$',
+              lambda _: f'  version "{version}"',
+              rb_text,
+          )
+          if ver_n != 1:
+              raise SystemExit(f"error: expected exactly 1 version line in kvor.rb, found {ver_n}")
+
+          hb_targets = [
+              ("REPLACE_WITH_SHA256_AARCH64_APPLE_DARWIN", "aarch64-apple-darwin"),
+              ("REPLACE_WITH_SHA256_X86_64_APPLE_DARWIN", "x86_64-apple-darwin"),
+              ("REPLACE_WITH_SHA256_AARCH64_UNKNOWN_LINUX_GNU", "aarch64-unknown-linux-gnu"),
+              ("REPLACE_WITH_SHA256_X86_64_UNKNOWN_LINUX_GNU", "x86_64-unknown-linux-gnu"),
+          ]
+          for placeholder, target in hb_targets:
+              _, digest = require_digest(target, "tar.gz")
+              count = rb_text.count(placeholder)
+              if count != 1:
+                  raise SystemExit(
+                      f"error: expected exactly 1 occurrence of {placeholder} in kvor.rb, found {count}"
+                  )
+              rb_text = rb_text.replace(placeholder, digest)
+
+          if "REPLACE_WITH_SHA256" in rb_text:
+              raise SystemExit("error: unreplaced REPLACE_WITH_SHA256 placeholder in dist/kvor.rb")
+          out_rb = Path("dist/kvor.rb")
+          with out_rb.open("w", encoding="utf-8", newline="\n") as fh:
+              fh.write(rb_text)
+
+          # Render Scoop manifest from packaging/scoop/kvor.json
+          scoop_tpl = Path("packaging/scoop/kvor.json")
+          if not scoop_tpl.is_file() or scoop_tpl.is_symlink():
+              raise SystemExit(f"error: missing template: {scoop_tpl}")
+          scoop = json.loads(scoop_tpl.read_text(encoding="utf-8"))
+          if not isinstance(scoop, dict):
+              raise SystemExit("error: packaging/scoop/kvor.json root must be a JSON object")
+          scoop["version"] = version
+          scoop["notes"] = f"Rendered for {release_tag} with verified SHA-256 digests from SHA256SUMS."
+          arch = scoop.get("architecture")
+          if not isinstance(arch, dict):
+              raise SystemExit("error: packaging/scoop/kvor.json missing architecture object")
+          scoop_targets = [
+              ("64bit", "x86_64-pc-windows-msvc"),
+              ("arm64", "aarch64-pc-windows-msvc"),
+          ]
+          for arch_key, target in scoop_targets:
+              entry = arch.get(arch_key)
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"error: missing architecture.{arch_key} in kvor.json")
+              expected_placeholder = f"REPLACE_WITH_SHA256_{target.upper().replace('-', '_')}"
+              if entry.get("hash") != expected_placeholder:
+                  raise SystemExit(
+                      f"error: unexpected placeholder in kvor.json architecture.{arch_key}.hash: {entry.get('hash')!r}"
+                  )
+              archive, digest = require_digest(target, "zip")
+              entry["url"] = f"https://github.com/Xpt0xZv/kvor/releases/download/{release_tag}/{archive}"
+              entry["hash"] = digest
+              entry["extract_dir"] = f"kvor-{release_tag}-{target}"
+
+          rendered_json = json.dumps(scoop, indent=2) + "\n"
+          if "REPLACE_WITH_SHA256" in rendered_json:
+              raise SystemExit("error: unreplaced REPLACE_WITH_SHA256 placeholder in dist/kvor.json")
+          json.loads(rendered_json)
+          out_json = Path("dist/kvor.json")
+          with out_json.open("w", encoding="utf-8", newline="\n") as fh:
+              fh.write(rendered_json)
+          PY
+          if grep -n 'REPLACE_WITH_SHA256' dist/kvor.rb dist/kvor.json; then
+            echo "error: unreplaced SHA256 placeholder found in rendered manifests" >&2
+            exit 1
+          fi
+          test -s dist/kvor.rb && test -s dist/kvor.json
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -341,6 +464,8 @@ jobs:
             dist/kvor-*.tar.gz
             dist/kvor-*.zip
             dist/SHA256SUMS
+            dist/kvor.rb
+            dist/kvor.json
 
       - name: Create GitHub Release
         env:
@@ -356,6 +481,8 @@ jobs:
             dist/kvor-*.tar.gz \
             dist/kvor-*.zip \
             dist/SHA256SUMS \
+            dist/kvor.rb \
+            dist/kvor.json \
             --title "$RELEASE_TAG" \
             --verify-tag \
             --generate-notes \

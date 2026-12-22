@@ -1,6 +1,6 @@
 use crate::schema::tools_list_result_with_read_only;
 use crate::tools::dispatch_tool_call_with_read_only;
-use kvor_core::{Trace, WorkspaceSession, resolve_tools_batch, with_call_trace};
+use kvor_core::{MAX_RAW_HOST_URIS, Trace, WorkspaceSession, resolve_tools_batch, with_call_trace};
 use kvor_json::framing::MAX_HEADER_BYTES;
 use kvor_json::{JsonValue, obj, parse_json_bytes, rpc_response_err, rpc_response_ok, write_json};
 use std::fmt;
@@ -100,6 +100,117 @@ fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpConfig {
   pub read_only: bool,
+  pub dynamic_roots: bool,
+}
+
+struct RootsSyncState {
+  enabled: bool,
+  client_supports_roots: bool,
+  in_flight_id: Option<String>,
+  next_seq: u64,
+  resync_needed: bool,
+}
+
+impl RootsSyncState {
+  const fn new(enabled: bool) -> Self {
+    Self {
+      enabled,
+      client_supports_roots: false,
+      in_flight_id: None,
+      next_seq: 1,
+      resync_needed: false,
+    }
+  }
+
+  fn on_initialize(&mut self, msg: &JsonValue) {
+    if !self.client_supports_roots
+      && msg.get("jsonrpc").and_then(JsonValue::as_str) == Some("2.0")
+      && msg.get("id").is_some()
+      && msg.get("method").and_then(JsonValue::as_str) == Some("initialize")
+      && matches!(
+        msg
+          .get("params")
+          .and_then(|p| p.get("capabilities"))
+          .and_then(|c| c.get("roots")),
+        Some(JsonValue::Object(_))
+      )
+    {
+      self.client_supports_roots = true;
+    }
+  }
+
+  fn take_roots_list_request(&mut self, queue_if_in_flight: bool) -> Option<JsonValue> {
+    if !self.enabled || !self.client_supports_roots {
+      return None;
+    }
+    if self.in_flight_id.is_some() {
+      if queue_if_in_flight {
+        self.resync_needed = true;
+      }
+      return None;
+    }
+    let id = format!("kvor-roots-{}", self.next_seq);
+    self.next_seq = self.next_seq.saturating_add(1);
+    self.in_flight_id = Some(id.clone());
+    Some(obj([
+      ("jsonrpc", "2.0".into()),
+      ("id", id.into()),
+      ("method", "roots/list".into()),
+      ("params", obj(Vec::<(&str, JsonValue)>::new())),
+    ]))
+  }
+
+  fn handle_response(&mut self, msg: &JsonValue, session: &WorkspaceSession) -> Option<JsonValue> {
+    let id_matches = msg
+      .get("id")
+      .and_then(JsonValue::as_str)
+      .is_some_and(|id| self.in_flight_id.as_deref() == Some(id));
+    if !id_matches {
+      return None;
+    }
+    self.in_flight_id = None;
+    if self.enabled
+      && msg.get("error").is_none()
+      && let Some(items) = msg
+        .get("result")
+        .and_then(|r| r.get("roots"))
+        .and_then(JsonValue::as_array)
+    {
+      let uris: Vec<String> = items
+        .iter()
+        .take(MAX_RAW_HOST_URIS)
+        .filter_map(|item| item.get("uri").and_then(JsonValue::as_str).map(str::to_owned))
+        .collect();
+      let _ = session.update_roots_from_host(&uris);
+    }
+    if self.resync_needed {
+      self.resync_needed = false;
+      return self.take_roots_list_request(false);
+    }
+    None
+  }
+}
+
+fn is_jsonrpc_response(msg: &JsonValue) -> bool {
+  matches!(msg, JsonValue::Object(_))
+    && msg.get("jsonrpc").and_then(JsonValue::as_str) == Some("2.0")
+    && msg.get("method").is_none()
+    && msg.get("id").is_some()
+    && (msg.get("result").is_some() || msg.get("error").is_some())
+}
+
+fn is_roots_notification(msg: &JsonValue) -> Option<bool> {
+  if !matches!(msg, JsonValue::Object(_))
+    || msg.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0")
+    || msg.get("id").is_some()
+  {
+    return None;
+  }
+  match msg.get("method").and_then(JsonValue::as_str) {
+    Some("notifications/initialized") => Some(false),
+    Some("notifications/roots/list_changed") => Some(true),
+    _ => None,
+  }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,7 +303,9 @@ pub fn run_stdio_server<R: BufRead, W: Write>(reader: R, writer: W, session: Arc
 /// # Errors
 /// Returns [`McpWireError`] on fatal transport or oversized frame errors.
 pub fn run_stdio_server_with_config<R: BufRead, W: Write>(mut reader: R, writer: W, session: Arc<WorkspaceSession>, config: McpConfig) -> Result<(), McpWireError> {
+  let dynamic_enabled = config.dynamic_roots && session.dynamic_roots();
   let (disp, mut bw, mut rb, mut wb) = (McpDispatcher::new(session).with_read_only(config.read_only), BufWriter::with_capacity(64 * 1024, writer), Vec::with_capacity(4096), Vec::with_capacity(4096));
+  let mut roots_sync = RootsSyncState::new(dynamic_enabled);
   let res = (|| -> Result<(), McpWireError> {
     while let Some((st, parsed)) = read_frame(&mut reader, &mut rb)? {
       match parsed {
@@ -200,8 +313,21 @@ pub fn run_stdio_server_with_config<R: BufRead, W: Write>(mut reader: R, writer:
           if batch.is_empty() || batch.len() > 64 {
             write_mcp_frame(&mut bw, &rpc_response_err(JsonValue::Null, -32600, "Invalid Request"), st, &mut wb)?;
           } else {
-            let (mut replies, mut deferred) = (Vec::with_capacity(batch.len()), Vec::new());
+            let (mut replies, mut deferred, mut follow_up_req) = (Vec::with_capacity(batch.len()), Vec::new(), None);
             for item in &batch {
+              if is_jsonrpc_response(item) {
+                if let Some(req) = roots_sync.handle_response(item, &disp.session) {
+                  follow_up_req = Some(req);
+                }
+                continue;
+              }
+              if let Some(queue_if_in_flight) = is_roots_notification(item) {
+                if let Some(req) = roots_sync.take_roots_list_request(queue_if_in_flight) {
+                  follow_up_req = Some(req);
+                }
+                continue;
+              }
+              roots_sync.on_initialize(item);
               if let Some((rep, pending)) = disp.eval_one(item) {
                 if let Some(call) = pending {
                   deferred.push((call, item, replies.len()));
@@ -218,13 +344,27 @@ pub fn run_stdio_server_with_config<R: BufRead, W: Write>(mut reader: R, writer:
                 }
               }
             }
+            if let Some(req) = follow_up_req {
+              write_mcp_frame(&mut bw, &req, st, &mut wb)?;
+            }
           }
         }
         Ok(v) => {
-          if let Some((rep, pending)) = disp.eval_one(&v) {
-            write_mcp_frame(&mut bw, &rep, st, &mut wb)?;
-            if let Some((tr, err, dur)) = pending {
-              disp.session.telemetry().record_mcp_wire(&tr, err, dur, Some(rb.trim_ascii()), &v, Some(&wb), &rep);
+          if is_jsonrpc_response(&v) {
+            if let Some(req) = roots_sync.handle_response(&v, &disp.session) {
+              write_mcp_frame(&mut bw, &req, st, &mut wb)?;
+            }
+          } else if let Some(queue_if_in_flight) = is_roots_notification(&v) {
+            if let Some(req) = roots_sync.take_roots_list_request(queue_if_in_flight) {
+              write_mcp_frame(&mut bw, &req, st, &mut wb)?;
+            }
+          } else {
+            roots_sync.on_initialize(&v);
+            if let Some((rep, pending)) = disp.eval_one(&v) {
+              write_mcp_frame(&mut bw, &rep, st, &mut wb)?;
+              if let Some((tr, err, dur)) = pending {
+                disp.session.telemetry().record_mcp_wire(&tr, err, dur, Some(rb.trim_ascii()), &v, Some(&wb), &rep);
+              }
             }
           }
         }
@@ -449,6 +589,85 @@ mod tests {
     }
     s_all.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+  }
+
+  #[test]
+  fn dynamic_roots_sync_interleaves_without_deadlock_and_drops_unmatched_responses() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("km-dyn-roots-{}-{nonce}", std::process::id()));
+    let init_ws = base.join("init");
+    let host_ws1 = base.join("host1");
+    let host_ws2 = base.join("host2");
+    std::fs::create_dir_all(&init_ws)?;
+    std::fs::create_dir_all(&host_ws1)?;
+    std::fs::create_dir_all(&host_ws2)?;
+    let ws1_c = kvor_core::strip_windows_verbatim_prefix(&std::fs::canonicalize(&host_ws1)?);
+    let ws2_c = kvor_core::strip_windows_verbatim_prefix(&std::fs::canonicalize(&host_ws2)?);
+    let uri1 = kvor_core::path_to_file_uri(&ws1_c)?;
+    let uri2 = kvor_core::path_to_file_uri(&ws2_c)?;
+
+    // Enabled flow: initialize -> initialized -> ping (before reply!) -> unmatched resp -> list_changed x2 (coalesced) -> reply 1 -> reply 2
+    let sess = Arc::new(
+      WorkspaceSession::new(kvor_core::AllowedRoots::new([&init_ws])?, &init_ws)?
+        .with_dynamic_roots(true)
+        .with_trust_policy(kvor_core::TrustPolicy::untrusted()),
+    );
+    let resp1 = format!(r#"{{"jsonrpc":"2.0","id":"kvor-roots-1","result":{{"roots":[{{"uri":"{uri1}"}}]}}}}"#);
+    let resp2 = format!(r#"{{"jsonrpc":"2.0","id":"kvor-roots-2","result":{{"roots":[{{"uri":"{uri2}"}}]}}}}"#);
+    let input = format!(
+      "{}\n{}\n{}\n{}\n{}\n{}\n{resp1}\n{resp2}\n",
+      r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}}}}"#,
+      r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+      r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+      r#"{"jsonrpc":"2.0","id":"stale-99","result":{"roots":[]}}"#,
+      r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+      r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+    );
+    let mut out = Vec::new();
+    run_stdio_server_with_config(
+      io::Cursor::new(input),
+      &mut out,
+      Arc::clone(&sess),
+      McpConfig { read_only: false, dynamic_roots: true },
+    )?;
+    let frames: Vec<JsonValue> = String::from_utf8(out)?
+      .lines()
+      .map(kvor_json::parse_json)
+      .collect::<Result<_, _>>()?;
+    // Expected frames: init reply, kvor-roots-1 req, ping reply, kvor-roots-2 req (no -32600 for stale-99!)
+    assert_eq!(frames.len(), 4, "frames={frames:?}");
+    assert_eq!(frames[0].get("id").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(frames[1].get("id").and_then(JsonValue::as_str), Some("kvor-roots-1"));
+    assert_eq!(frames[1].get("method").and_then(JsonValue::as_str), Some("roots/list"));
+    assert_eq!(frames[2].get("id").and_then(JsonValue::as_i64), Some(2));
+    assert_eq!(frames[3].get("id").and_then(JsonValue::as_str), Some("kvor-roots-2"));
+    assert_eq!(sess.active_workspace(), ws2_c);
+    assert!(!sess.trust_policy().is_trusted(&ws2_c));
+
+    // Static mode (dynamic_roots: false) never emits roots/list and ignores host roots.
+    let sess_static = Arc::new(WorkspaceSession::new(kvor_core::AllowedRoots::new([&init_ws])?, &init_ws)?);
+    let static_init_c = sess_static.active_workspace();
+    let static_in = format!(
+      "{}\n{}\n{resp1}\n",
+      r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}}}}"#,
+      r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    let mut static_out = Vec::new();
+    run_stdio_server_with_config(
+      io::Cursor::new(static_in),
+      &mut static_out,
+      Arc::clone(&sess_static),
+      McpConfig::default(),
+    )?;
+    let static_frames: Vec<JsonValue> = String::from_utf8(static_out)?
+      .lines()
+      .map(kvor_json::parse_json)
+      .collect::<Result<_, _>>()?;
+    assert_eq!(static_frames.len(), 1);
+    assert_eq!(sess_static.active_workspace(), static_init_c);
+
+    let _ = std::fs::remove_dir_all(&base);
     Ok(())
   }
 }

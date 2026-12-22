@@ -29,9 +29,9 @@ validate_install_dir() {
     /*) ;;
     *) die "KVOR_INSTALL_DIR must be an absolute path" ;;
   esac
-  # Reject ASCII control characters while permitting valid UTF-8 paths.
-  bad_ctrl="$(printf '%s' "$1" | LC_ALL=C tr -dc '\000-\037\177')"
-  if [ -n "${bad_ctrl}" ]; then
+  # Reject ASCII control characters (including trailing newlines) while permitting valid UTF-8 paths.
+  bad_ctrl="$(printf '%s' "$1" | LC_ALL=C tr -dc '\000-\037\177'; printf x)"
+  if [ "${bad_ctrl}" != "x" ]; then
     die "KVOR_INSTALL_DIR contains control characters"
   fi
   case "/$1/" in
@@ -126,7 +126,7 @@ download_file() {
   if command -v curl >/dev/null 2>&1; then
     curl -q --proto '=https' --tlsv1.2 --proto-redir '=https' \
       --fail --silent --show-error --location \
-      --max-redirs 5 --connect-timeout 15 --max-time 180 \
+      --max-redirs 5 --max-filesize 262144000 --connect-timeout 15 --max-time 180 \
       --output "${dest}" -- "${url}"
   elif command -v wget >/dev/null 2>&1; then
     wget --https-only --secure-protocol=TLSv1_2 --max-redirect=5 --timeout=30 \
