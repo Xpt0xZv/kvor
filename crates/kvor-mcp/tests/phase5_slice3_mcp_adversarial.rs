@@ -312,7 +312,7 @@ fn mcp_partial_trust_all_5_tools_js_ts_css_toml_svelte_astro_and_telemetry() -> 
     wire_in.push('\n');
   }
   let mut wire_out = Vec::new();
-  run_stdio_server_with_config(BufReader::new(Cursor::new(wire_in)), &mut wire_out, ro_sess, McpConfig { read_only: true })?;
+  run_stdio_server_with_config(BufReader::new(Cursor::new(wire_in)), &mut wire_out, ro_sess, McpConfig { read_only: true, dynamic_roots: false })?;
   let reps: Vec<JsonValue> = String::from_utf8(wire_out)?.lines().map(parse_json).collect::<Result<_, _>>()?;
   assert_eq!(reps.len(), 4);
   assert!(!tp(&reps[0])?.0 && !tp(&reps[1])?.0);

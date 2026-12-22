@@ -282,7 +282,7 @@ fn phase5_slice1_mcp_stateless_paths_counts_readiness_and_readonly() -> R {
     tc_s(4, "validate_edit", r#"{"file":"a.json","full_content":"{\"ok\":1}\n","write_if_clean":true}"#),
     tc_s(5, "validate_edit", r#"{"file":"a.json","full_content":"{\"ok\":1}\n","write_if_clean":false}"#),
   );
-  run_stdio_server_with_config(BufReader::new(Cursor::new(ro_inp)), &mut ro_out, Arc::clone(&ro_sess), McpConfig { read_only: true })?;
+  run_stdio_server_with_config(BufReader::new(Cursor::new(ro_inp)), &mut ro_out, Arc::clone(&ro_sess), McpConfig { read_only: true, dynamic_roots: false })?;
   let ro_lines: Vec<JsonValue> = String::from_utf8(ro_out)?.lines().map(parse_json).collect::<Result<_, _>>()?;
   let instr = ro_lines[0].get("result").and_then(|r| r.get("instructions")).and_then(JsonValue::as_str).ok_or("missing instructions")?;
   assert!(instr.len() <= 900 && instr.contains("inspect_symbol") && instr.contains("Read-only mode"), "instr len={} body={instr}", instr.len());

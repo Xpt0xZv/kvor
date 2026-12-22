@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kvor": {
+      "command": "kvor",
+      "args": ["mcp"]
+    }
+  }
+}

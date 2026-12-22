@@ -7,9 +7,10 @@ use crate::diagnostics::{
   classify_diagnostic_delta, classify_diagnostic_delta_multi, merge_and_dedup_diagnostics,
 };
 use crate::path::{
-  AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, check_rel_escape,
-  file_uri_to_path_with_roots, path_starts_with_in_root, path_to_file_uri,
-  prep_candidate_with_protected, validate_raw_path_with_roots,
+  AllowedRoots, MAX_FILE_BYTES, MAX_HOST_ROOTS, MAX_RAW_HOST_URIS, PathError,
+  ValidatedWorkspacePath, check_rel_escape, file_uri_to_path_with_roots,
+  path_starts_with_in_root, path_to_file_uri, prep_candidate_with_protected,
+  validate_host_root_uri, validate_raw_path_with_roots,
 };
 use crate::profile::{ToolActivation, ToolFilter, ToolScope, WorkspaceProfile, scan_workspace_profile};
 use crate::resources::{
@@ -447,6 +448,15 @@ impl OverlayInner {
     let ks: Vec<String> = self.docs.iter().filter(|(u, e)| e.pins == 0 && norm_uri(u).starts_with(pfx)).map(|(u, _)| u.clone()).collect();
     ks.into_iter().filter_map(|k| self.remove(&k).map(|rm| (rm.routes, k))).collect()
   }
+  pub(crate) fn remove_unpinned_outside(&mut self, allowed: &AllowedRoots) -> Vec<EvictedDoc> {
+    let ks: Vec<String> = self
+      .docs
+      .iter()
+      .filter(|(_, e)| e.pins == 0 && (!allowed.contains(&e.workspace_root) || !allowed.contains(&e.canonical_path)))
+      .map(|(u, _)| u.clone())
+      .collect();
+    ks.into_iter().filter_map(|k| self.remove(&k).map(|rm| (rm.routes, k))).collect()
+  }
   pub(crate) fn evict(&mut self, cap: usize) -> Vec<EvictedDoc> {
     if self.unleased_bytes <= cap { return Vec::new(); }
     let mut cands: Vec<(u64, String)> = self.docs.iter().filter(|(_, e)| e.pins == 0).map(|(u, e)| (e.last_used, u.clone())).collect();
@@ -533,7 +543,7 @@ impl ProfileCacheState {
 }
 
 pub(crate) struct SessionShared {
-  pub allowed: AllowedRoots, pub active_ws: Mutex<PathBuf>, pub servers: Mutex<HashMap<RouteKey, PoolEntry>>,
+  pub allowed: Mutex<Arc<AllowedRoots>>, pub active_ws: Mutex<PathBuf>, pub servers: Mutex<HashMap<RouteKey, PoolEntry>>,
   pub breakers: Mutex<HashMap<RouteKey, Arc<Mutex<CircuitBreaker>>>>, pub spawner: Option<Arc<CustomSpawner>>,
   pub leases: Mutex<HashMap<String, LeaseSlot>>, pub overlay: Mutex<OverlayInner>, pub overlay_cap: usize,
   pub max_lsp_procs: AtomicUsize, pub idle_ttl_override: Mutex<Option<Duration>>, pub telemetry: TelemetryRecorder,
@@ -544,6 +554,7 @@ pub(crate) struct SessionShared {
   /// Active `kvor` state dirs (`KVOR_HOME`, XDG, `KVOR_STATS_DIR`, injected dirs) blocked from MCP access.
   pub protected_state_dirs: Mutex<Arc<[PathBuf]>>,
   pub read_only: AtomicBool,
+  pub dynamic_roots: AtomicBool,
   pub tool_filter: Mutex<ToolFilter>,
   pub profiles: Mutex<ProfileCacheState>,
   pub memory_budget_bytes: AtomicU64,
@@ -732,6 +743,7 @@ pub(crate) fn lease_key_ci(uri: &str, case_insensitive: bool) -> String {
 }
 
 impl SessionShared {
+  pub(crate) fn allowed_roots(&self) -> Arc<AllowedRoots> { Arc::clone(&lk(&self.allowed)) }
   pub(crate) fn active_workspace(&self) -> PathBuf { lk(&self.active_ws).clone() }
 
   pub(crate) fn is_drvfs(&self, ws: &Path) -> bool {
@@ -1105,13 +1117,14 @@ impl WorkspaceSession {
     let mut drvfs_init = HashMap::new();
     drvfs_init.insert(ws.clone(), ws_drvfs);
     let inner = Arc::new(SessionShared {
-      allowed, active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()),
+      allowed: Mutex::new(Arc::new(allowed)), active_ws: Mutex::new(ws), servers: Mutex::new(HashMap::new()), breakers: Mutex::new(HashMap::new()),
       spawner, leases: Mutex::new(HashMap::new()), overlay: Mutex::new(OverlayInner::default()), overlay_cap,
       max_lsp_procs: AtomicUsize::new(default_max_lsp_procs()), idle_ttl_override: Mutex::new(None),
       telemetry: TelemetryRecorder::new(stats_store),
       trust: Mutex::new(Arc::new(trust)), trust_store_dir: Mutex::new(trust_store_dir),
       protected_state_dirs: Mutex::new(Arc::from(protected)),
       read_only: AtomicBool::new(false),
+      dynamic_roots: AtomicBool::new(false),
       tool_filter: Mutex::new(ToolFilter::default()),
       profiles: Mutex::new(ProfileCacheState::default()),
       memory_budget_bytes: AtomicU64::new(0),
@@ -1164,6 +1177,8 @@ impl WorkspaceSession {
   #[must_use] pub fn with_scan_interval(self, interval: Duration) -> Self { self.scanner.restart_with_interval(&self.inner, interval); self }
   #[must_use] pub fn with_read_only(self, read_only: bool) -> Self { self.inner.read_only.store(read_only, Ordering::Relaxed); self }
   #[must_use] pub fn is_read_only(&self) -> bool { self.inner.read_only.load(Ordering::Relaxed) }
+  #[must_use] pub fn with_dynamic_roots(self, enabled: bool) -> Self { self.inner.dynamic_roots.store(enabled, Ordering::Relaxed); self }
+  #[must_use] pub fn dynamic_roots(&self) -> bool { self.inner.dynamic_roots.load(Ordering::Relaxed) }
 
   /// Replaces the trust policy with a fixed, in-memory snapshot that is never reloaded from disk.
   #[must_use]
@@ -1204,19 +1219,85 @@ impl WorkspaceSession {
   pub fn scan_once(&self) { self.scanner.scan_once(&self.inner); }
   #[must_use] pub fn max_lsp_procs(&self) -> usize { self.inner.max_lsp_procs.load(Ordering::Relaxed) }
   #[must_use] pub fn active_server_count(&self) -> usize { self.inner.active_server_count() }
-  #[must_use] pub fn allowed_roots(&self) -> &AllowedRoots { &self.inner.allowed }
+  #[must_use] pub fn allowed_roots(&self) -> Arc<AllowedRoots> { self.inner.allowed_roots() }
+
+  /// Atomically replaces `AllowedRoots` from validated host-provided MCP `roots/list` URIs.
+  ///
+  /// Returns the count of accepted unique canonical roots (`0` means no-op and prior roots stay intact).
+  /// Never modifies trust entries, never accepts updates when [`Self::dynamic_roots`] is `false`,
+  /// and switches `active_workspace` to the first accepted root if the current workspace is outside the new set.
+  pub fn update_roots_from_host(&self, uris: &[String]) -> usize {
+    if !self.dynamic_roots() {
+      return 0;
+    }
+    let protected = lk(&self.inner.protected_state_dirs).clone();
+    let mut valid_roots: Vec<PathBuf> = Vec::new();
+    for raw in uris.iter().take(MAX_RAW_HOST_URIS) {
+      if valid_roots.len() >= MAX_HOST_ROOTS {
+        break;
+      }
+      if let Ok(canon) = validate_host_root_uri(raw, &protected)
+        && !valid_roots.contains(&canon)
+      {
+        valid_roots.push(canon);
+      }
+    }
+    if valid_roots.is_empty() {
+      return 0;
+    }
+    let Ok(new_allowed) = AllowedRoots::from_canonical_roots(valid_roots.clone()) else {
+      return 0;
+    };
+    let count = valid_roots.len();
+    let new_allowed_arc = Arc::new(new_allowed);
+    *lk(&self.inner.allowed) = Arc::clone(&new_allowed_arc);
+    let switched_to = {
+      let mut cur = lk(&self.inner.active_ws);
+      if new_allowed_arc.contains(&cur) {
+        None
+      } else {
+        let next = valid_roots[0].clone();
+        cur.clone_from(&next);
+        Some(next)
+      }
+    };
+    if let Some(ref next) = switched_to {
+      trace_ws(next);
+      let next_drvfs = self.inner.is_drvfs(next);
+      self.inner.active_ws_drvfs.store(next_drvfs, Ordering::Relaxed);
+    }
+    let removed_servers: Vec<PoolEntry> = {
+      let mut s = lk(&self.inner.servers);
+      let ks: Vec<_> = s
+        .iter()
+        .filter(|((_, sr), e)| !new_allowed_arc.contains(&e.workspace_root) || !new_allowed_arc.contains(sr))
+        .map(|(k, _)| k.clone())
+        .collect();
+      ks.into_iter().filter_map(|k| s.remove(&k)).collect()
+    };
+    let evicted = lk(&self.inner.overlay).remove_unpinned_outside(&new_allowed_arc);
+    self.inner.close_evicted(evicted);
+    drop(removed_servers);
+    lk(&self.inner.profiles).clear_and_invalidate();
+    self.inner.reload_trust();
+    self.notify_activity();
+    count
+  }
+
   #[must_use] pub fn active_workspace(&self) -> PathBuf { self.inner.active_workspace() }
   #[must_use] pub fn active_workspace_id(&self) -> WorkspaceId { WorkspaceId::from_canonical_dir(&self.active_workspace()) }
   #[must_use] pub fn unleased_overlay_bytes(&self) -> usize { lk(&self.inner.overlay).unleased_bytes }
   #[must_use] pub fn telemetry(&self) -> &TelemetryRecorder { &self.inner.telemetry }
   pub(crate) fn res_file(&self, ws: &Path, c: &Path) -> Result<ValidatedWorkspacePath, KvorError> {
+    let allowed = self.inner.allowed_roots();
     let protected = lk(&self.inner.protected_state_dirs).clone();
-    Ok(ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, c, &protected)?)
+    Ok(ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, ws, c, &protected)?)
   }
 
   fn res_allow_missing(&self, ws: &Path, c: &Path) -> Result<(ValidatedWorkspacePath, bool), KvorError> {
+    let allowed = self.inner.allowed_roots();
     let protected = lk(&self.inner.protected_state_dirs).clone();
-    Ok(ValidatedWorkspacePath::resolve_allow_missing_with_protected(&self.inner.allowed, ws, c, &protected)?)
+    Ok(ValidatedWorkspacePath::resolve_allow_missing_with_protected(&allowed, ws, c, &protected)?)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1304,12 +1385,13 @@ impl WorkspaceSession {
     };
     let mut trusted_cands: Vec<(ToolId, ToolActivation, PathBuf)> = Vec::with_capacity(tools.len());
     let mut to_resolve: Vec<ToolId> = Vec::new();
+    let allowed = self.inner.allowed_roots();
     for &tool in tools {
       let Some(&activation) = profile.active_tools.get(&tool) else {
         selection.inactive_tools.push(tool);
         continue;
       };
-      let subroot_res = resolve_subroot_detailed_cached(&self.inner.allowed, ws, canon_file, tool, subroot_cache);
+      let subroot_res = resolve_subroot_detailed_cached(&allowed, ws, canon_file, tool, subroot_cache);
       if profile.require_subroot_anchor.contains(&tool) && !subroot_res.is_anchored() {
         selection.inactive_tools.push(tool);
         continue;
@@ -1350,14 +1432,15 @@ impl WorkspaceSession {
   /// Returns [`KvorError::Path`] if `explicit_ws` escapes `AllowedRoots` or is not a directory,
   /// or if any target escapes the resolved workspace or `AllowedRoots`, or targets span multiple workspaces.
   pub fn resolve_call_workspace(&self, explicit_ws: Option<&Path>, targets: &[&Path]) -> Result<PathBuf, KvorError> {
+    let allowed = self.inner.allowed_roots();
     let active = self.active_workspace();
     if let Some(raw_ws) = explicit_ws {
-      validate_raw_path_with_roots(raw_ws, Some(&self.inner.allowed))?;
+      validate_raw_path_with_roots(raw_ws, Some(&allowed))?;
       let candidate = if raw_ws.is_absolute() { raw_ws.to_path_buf() } else { active.join(raw_ws) };
       let protected = self.inner.check_not_protected(&candidate)?;
-      let ws = self.inner.allowed.validate_workspace_dir_with_protected(&candidate, &protected)?;
+      let ws = allowed.validate_workspace_dir_with_protected(&candidate, &protected)?;
       for &raw_target in targets {
-        validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
+        validate_raw_path_with_roots(raw_target, Some(&allowed))?;
         if !raw_target.is_absolute() {
           check_rel_escape(raw_target)?;
         } else if !path_starts_with_in_root(raw_target, &ws) {
@@ -1371,11 +1454,11 @@ impl WorkspaceSession {
     }
     let mut resolved: Option<PathBuf> = None;
     for &raw_target in targets {
-      validate_raw_path_with_roots(raw_target, Some(&self.inner.allowed))?;
+      validate_raw_path_with_roots(raw_target, Some(&allowed))?;
       let cand_ws = if raw_target.is_absolute() {
         if path_starts_with_in_root(raw_target, &active) {
           active.clone()
-        } else if let Some(root) = self.inner.allowed.longest_matching_root(raw_target) {
+        } else if let Some(root) = allowed.longest_matching_root(raw_target) {
           root
         } else {
           return Err(PathError::OutsideAllowedRoots(raw_target.to_path_buf()).into());
@@ -1440,11 +1523,12 @@ impl WorkspaceSession {
   /// Returns [`KvorError`] if `candidate` escapes `AllowedRoots` or is not a directory.
   pub fn set_workspace(&self, candidate: &Path) -> Result<WorkspaceSummary, KvorError> {
     self.notify_activity();
-    validate_raw_path_with_roots(candidate, Some(&self.inner.allowed))?;
+    let allowed = self.inner.allowed_roots();
+    validate_raw_path_with_roots(candidate, Some(&allowed))?;
     let cur = self.active_workspace();
     let target = if candidate.is_absolute() { candidate.to_path_buf() } else { cur.join(candidate) };
     let protected = self.inner.check_not_protected(&target)?;
-    let next = self.inner.allowed.validate_workspace_dir_with_protected(&target, &protected)?;
+    let next = allowed.validate_workspace_dir_with_protected(&target, &protected)?;
     trace_ws(&next);
     let prev = std::mem::replace(&mut *lk(&self.inner.active_ws), next.clone());
     let next_drvfs = self.inner.is_drvfs(&next);
@@ -1468,7 +1552,7 @@ impl WorkspaceSession {
     let profile = self.inner.refresh_workspace_profile(&next);
     let trust = self.inner.trust_policy();
     let (detected_languages, avail, installed_plan_tools) = if profile.markerless_fallback || profile.scope == ToolScope::All {
-      let (langs, tools) = probe_workspace_languages(&self.inner.allowed, &next, &protected);
+      let (langs, tools) = probe_workspace_languages(&allowed, &next, &protected);
       let candidates: Vec<ToolId> = ToolId::ALL
         .into_iter()
         .filter(|t| profile.active_tools.contains_key(t))
@@ -1568,12 +1652,13 @@ impl WorkspaceSession {
     let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
 
+    let allowed = self.inner.allowed_roots();
     let protected = lk(&self.inner.protected_state_dirs).clone();
     if paths.is_none()
       && let Some(raw) = single_path.filter(|_| !root)
-      && !fs::symlink_metadata(prep_candidate_with_protected(&self.inner.allowed, &ws, raw, &protected)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+      && !fs::symlink_metadata(prep_candidate_with_protected(&allowed, &ws, raw, &protected)?).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
-      let vp = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, &ws, raw, &protected)?;
+      let vp = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, &ws, raw, &protected)?;
       let Some((spec, ext)) = route_path(vp.canonical()) else { return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf())) };
       let profile = self.inner.workspace_profile(&ws);
       let (routes, skipped_untrusted) = match self.resolve_single_file_routes(&ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
@@ -1612,13 +1697,13 @@ impl WorkspaceSession {
     }
 
     let (targets, unsupported_skipped, use_dir_default_sev, walk_skipped, lazy_profile) = if let Some(ps) = paths {
-      let (t, u, hd, sk, lp) = collect_targets_lazy(&self.inner.allowed, &ws, ps, true, &protected, || {
+      let (t, u, hd, sk, lp) = collect_targets_lazy(&allowed, &ws, ps, true, &protected, || {
         self.inner.workspace_profile(&ws)
       })?;
       (t, u, hd, sk, lp)
     } else {
       let raw_vec = single_path.filter(|_| !root).map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-      let (t, _, _, sk, lp) = collect_targets_lazy(&self.inner.allowed, &ws, &raw_vec, false, &protected, || {
+      let (t, _, _, sk, lp) = collect_targets_lazy(&allowed, &ws, &raw_vec, false, &protected, || {
         self.inner.workspace_profile(&ws)
       })?;
       (t, 0usize, true, sk, lp)
@@ -1907,7 +1992,8 @@ impl WorkspaceSession {
       if let Some(ref cached) = profile.markerless_tools {
         Some(cached.clone())
       } else {
-        let detected = probe_workspace_languages(&self.inner.allowed, &ws, &protected).1;
+        let allowed = self.inner.allowed_roots();
+        let detected = probe_workspace_languages(&allowed, &ws, &protected).1;
         self.inner.cache_markerless_tools(&ws, &profile, detected.clone());
         Some(detected)
       }
@@ -3912,6 +3998,7 @@ impl WorkspaceSession {
       covered.insert(norm.clone());
       target_map.insert(norm, (vp, buf));
     }
+    let allowed = self.inner.allowed_roots();
     if let Some(ws_items) = h.workspace_diagnostics()? {
       let protected = lk(&self.inner.protected_state_dirs).clone();
       for (raw_uri, raw_diags) in ws_items {
@@ -3922,8 +4009,8 @@ impl WorkspaceSession {
         }
         covered.insert(norm);
         if raw_diags.is_empty() { continue; }
-        let Ok(cp) = file_uri_to_path_with_roots(&raw_uri, Some(&self.inner.allowed)) else { continue };
-        let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, &cp, &protected) else { continue };
+        let Ok(cp) = file_uri_to_path_with_roots(&raw_uri, Some(&allowed)) else { continue };
+        let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, ws, &cp, &protected) else { continue };
         covered.insert(norm_uri(ovp.file_uri()));
         if let Some(obuf) = self.load_extra_buffer(&ovp, extra_buffers) { out.extend(map_diags_raw(&ovp, tool, &obuf, enc, raw_diags)); }
       }
@@ -3950,7 +4037,7 @@ impl WorkspaceSession {
       let protected = lk(&self.inner.protected_state_dirs).clone();
       let mut valid = Vec::with_capacity(warm.len());
       for (uri, cp, lang, ver, buf) in &warm {
-        if let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&self.inner.allowed, ws, cp, &protected) {
+        if let Ok(ovp) = ValidatedWorkspacePath::resolve_under_canonical_workspace_with_protected(&allowed, ws, cp, &protected) {
           valid.push((ovp, uri.as_str(), *lang, *ver, buf));
         }
       }
@@ -3996,10 +4083,11 @@ impl WorkspaceSession {
   }
 
   fn resolve_uri_cached(&self, ws: &Path, raw_uri: &str, uri_cache: &mut HashMap<String, Option<ValidatedWorkspacePath>>) -> Option<ValidatedWorkspacePath> {
+    let allowed = self.inner.allowed_roots();
     uri_cache
       .entry(norm_uri(raw_uri))
       .or_insert_with(|| {
-        file_uri_to_path_with_roots(raw_uri, Some(&self.inner.allowed))
+        file_uri_to_path_with_roots(raw_uri, Some(&allowed))
           .ok()
           .and_then(|rp| self.res_file(ws, &rp).ok())
       })
@@ -6507,5 +6595,53 @@ mod tests {
     assert!(cache.peek("file:///f0.rs").is_some(), "MRU entry must remain");
     assert!(cache.peek("file:///f1.rs").is_none(), "LRU entry must be evicted");
     assert!(cache.peek("file:///f16.rs").is_some(), "newly inserted file #17 must stay hot");
+  }
+
+  #[test]
+  fn update_roots_from_host_enforces_flag_cap_switch_and_never_grants_trust() -> Result<(), Box<dyn std::error::Error>> {
+    let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kv-dyn-roots-{}-{nonce}", std::process::id()));
+    let initial = base.join("initial");
+    let next_a = base.join("next_a");
+    fs::create_dir_all(&initial)?;
+    fs::create_dir_all(&next_a)?;
+    fs::write(next_a.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")?;
+    let next_a_c = crate::path::strip_windows_verbatim_prefix(&fs::canonicalize(&next_a)?);
+    let next_a_uri = path_to_file_uri(&next_a_c)?;
+
+    // Disabled by default: fail-closed no-op.
+    let sess_static = WorkspaceSession::new(AllowedRoots::new([&initial])?, &initial)?;
+    assert!(!sess_static.dynamic_roots());
+    assert_eq!(sess_static.update_roots_from_host(std::slice::from_ref(&next_a_uri)), 0);
+    assert!(!sess_static.allowed_roots().contains(&next_a_c));
+    sess_static.shutdown();
+
+    // Enabled: invalid batch is a no-op; valid batch swaps roots, switches active_workspace, never grants trust.
+    let sess = WorkspaceSession::new(AllowedRoots::new([&initial])?, &initial)?
+      .with_dynamic_roots(true)
+      .with_trust_policy(TrustPolicy::untrusted());
+    let initial_c = sess.active_workspace();
+    assert_eq!(sess.update_roots_from_host(&["http://evil/x".to_owned(), "file://host/share".to_owned()]), 0);
+    assert!(sess.allowed_roots().contains(&initial_c));
+
+    // Seed profile cache before switching.
+    assert!(sess.active_workspace_profile().markerless_fallback);
+
+    let mut many_uris = vec![next_a_uri];
+    for idx in 0..40 {
+      let d = base.join(format!("r_{idx:02}"));
+      fs::create_dir_all(&d)?;
+      many_uris.push(path_to_file_uri(&crate::path::strip_windows_verbatim_prefix(&fs::canonicalize(&d)?))?);
+    }
+    let accepted = sess.update_roots_from_host(&many_uris);
+    assert_eq!(accepted, MAX_HOST_ROOTS);
+    assert_eq!(sess.active_workspace(), next_a_c);
+    assert!(!sess.allowed_roots().contains(&initial_c));
+    assert!(sess.allowed_roots().contains(&next_a_c));
+    assert!(!sess.trust_policy().is_trusted(&next_a_c));
+    assert!(!sess.active_workspace_profile().markerless_fallback);
+    sess.shutdown();
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
   }
 }

@@ -222,7 +222,7 @@ fn mcp_read_only_rejects_mutations_and_allows_dry_run() -> Result<(), Box<dyn st
     inp.push('\n');
   }
   let mut out = Vec::new();
-  run_stdio_server_with_config(BufReader::new(Cursor::new(inp)), &mut out, sess, McpConfig { read_only: true })?;
+  run_stdio_server_with_config(BufReader::new(Cursor::new(inp)), &mut out, sess, McpConfig { read_only: true, dynamic_roots: false })?;
   let reps: Vec<JsonValue> = String::from_utf8(out)?.lines().map(parse_json).collect::<Result<_, _>>()?;
   assert_eq!(reps.len(), 6);
   for idx in [0_usize, 1] {

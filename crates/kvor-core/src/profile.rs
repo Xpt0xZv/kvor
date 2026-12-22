@@ -716,18 +716,18 @@ fn enqueue_subdirs(
 }
 
 fn canonical_scan_inputs(ws: &Path, protected: &[PathBuf]) -> (PathBuf, Option<Vec<PathBuf>>) {
-  if protected.is_empty()
-    || !fs::symlink_metadata(ws).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-  {
+  if !fs::symlink_metadata(ws).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
     return (ws.to_path_buf(), None);
   }
   let scan_root = fs::canonicalize(ws).map_or_else(|_| ws.to_path_buf(), |c| strip_windows_verbatim_prefix(&c));
-  if scan_root == ws {
+  if protected.is_empty() || scan_root == ws {
     return (scan_root, None);
   }
   let mut expanded = Vec::with_capacity(protected.len().saturating_mul(2));
   for p in protected {
-    expanded.push(p.clone());
+    if !expanded.contains(p) {
+      expanded.push(p.clone());
+    }
     if let Ok(c) = fs::canonicalize(p) {
       let clean = strip_windows_verbatim_prefix(&c);
       if !expanded.contains(&clean) {
@@ -1040,6 +1040,28 @@ mod tests {
     assert!(!prof_all.markerless_fallback);
     assert!(prof_all.active_tools.is_empty());
     assert_eq!(prof_all.scope, ToolScope::Strict);
+    Ok(())
+  }
+
+  #[test]
+  fn canonical_scan_inputs_canonicalizes_with_empty_protected_and_dedups() -> std::io::Result<()> {
+    let tmp = TmpDir::new("canon-inputs")?;
+    let ws = tmp.0.join("proj");
+    fs::create_dir_all(&ws)?;
+    let (scan_root, exp_empty) = canonical_scan_inputs(&ws, &[]);
+    assert_eq!(scan_root, strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?));
+    assert!(exp_empty.is_none());
+
+    let p = tmp.0.join("state");
+    fs::create_dir_all(&p)?;
+    let ws_noncanon = tmp.0.join("a").join("..").join("proj");
+    let (_, exp_dup) = canonical_scan_inputs(&ws_noncanon, &[p.clone(), p.clone()]);
+    if let Some(list) = exp_dup {
+      let mut uniq = list.clone();
+      uniq.sort();
+      uniq.dedup();
+      assert_eq!(list.len(), uniq.len(), "expanded protected dirs must be deduplicated");
+    }
     Ok(())
   }
 }

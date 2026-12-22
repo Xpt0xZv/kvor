@@ -5,6 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_RAW_HOST_URIS: usize = 64;
+pub const MAX_HOST_ROOTS: usize = 32;
+pub const MAX_HOST_URI_BYTES: usize = 4096;
 const HEX_U: &[u8; 16] = b"0123456789ABCDEF";
 pub const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".kube", ".gnupg", ".docker", ".azure", ".gcloud", ".m2", KVOR_STATE_DIR];
 /// `~/.kvor` holds the trust store and telemetry; agent-driven tools must never read or write it.
@@ -64,6 +67,20 @@ impl AllowedRoots {
       if let Some(bad) = check_device_or_ads(&r_norm) { return Err(PathError::ReservedDeviceName(bad)); }
       let c = canon_dir(r, None)?;
       if !out.contains(&c) { out.push(c); }
+    }
+    if out.is_empty() { Err(PathError::EmptyPath) } else { Ok(Self { roots: out }) }
+  }
+
+  /// Builds an [`AllowedRoots`] directly from already-validated canonical directory paths.
+  ///
+  /// # Errors
+  /// Returns [`PathError::EmptyPath`] if `roots` is empty.
+  pub fn from_canonical_roots(roots: Vec<PathBuf>) -> Result<Self, PathError> {
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+      if !out.contains(&root) {
+        out.push(root);
+      }
     }
     if out.is_empty() { Err(PathError::EmptyPath) } else { Ok(Self { roots: out }) }
   }
@@ -405,12 +422,12 @@ pub fn path_to_file_uri(path: &Path) -> Result<String, PathError> {
     if rest.is_empty() { o.push('/'); } else { for s in rest.split(['\\', '/']) { o.push('/'); pct_enc(&mut o, s); } }
     return Ok(o);
   }
-  if !cfg!(windows) {
-    if let Some(ur) = raw.strip_prefix('/') {
-      let mut o = String::from("file://");
-      if ur.is_empty() { o.push('/'); } else { for s in ur.split('/') { o.push('/'); pct_enc(&mut o, s); } }
-      return Ok(o);
-    }
+  if !cfg!(windows)
+    && let Some(ur) = raw.strip_prefix('/')
+  {
+    let mut o = String::from("file://");
+    if ur.is_empty() { o.push('/'); } else { for s in ur.split('/') { o.push('/'); pct_enc(&mut o, s); } }
+    return Ok(o);
   }
   Err(PathError::InvalidUri(raw.to_owned()))
 }
@@ -450,16 +467,104 @@ pub fn file_uri_to_path_with_roots(uri: &str, allowed: Option<&AllowedRoots>) ->
 
 fn decode_local_uri_body(sb: &str) -> Result<PathBuf, PathError> {
   let dec = pct_dec(sb)?;
-  if dec.starts_with(['/', '\\']) { return Err(PathError::InvalidUri(sb.to_owned())); }
+  decode_local_uri_body_str(&dec, sb)
+}
+
+fn decode_local_uri_body_str(dec: &str, raw_body: &str) -> Result<PathBuf, PathError> {
+  if dec.starts_with(['/', '\\']) { return Err(PathError::InvalidUri(raw_body.to_owned())); }
   let full = format!("/{dec}");
   if cfg!(windows) {
     let b = full.as_bytes();
     if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && matches!(b.get(3), Some(b'/' | b'\\')) {
       return Ok(PathBuf::from(full[1..].replace('/', r"\")));
     }
-    return Err(PathError::InvalidUri(sb.to_owned()));
+    return Err(PathError::InvalidUri(raw_body.to_owned()));
   }
   Ok(PathBuf::from(full))
+}
+
+#[must_use]
+fn is_filesystem_root(p: &Path) -> bool {
+  !p.components().any(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Validates a host-provided MCP `roots/list` `file://` URI into a canonical non-root local directory.
+///
+/// Rejects non-`file://` schemes, non-`localhost` authorities (including all UNC paths),
+/// malformed percent-encoding, NUL/control/bidi characters, `.`/`..` segments, reserved device names/ADS,
+/// filesystem roots (`/` or `X:\`), symlinks, non-directories, secret/VCS paths, and protected state dirs.
+///
+/// # Errors
+/// Returns [`PathError`] if any URI, confinement, symlink, or secret/protected-dir invariant fails.
+pub fn validate_host_root_uri(uri: &str, protected: &[PathBuf]) -> Result<PathBuf, PathError> {
+  if uri.is_empty() || uri.len() > MAX_HOST_URI_BYTES {
+    return Err(PathError::InvalidUri(uri.to_owned()));
+  }
+  if uri.bytes().any(|b| b < 0x20 || b == 0x7F) || crate::trust::has_control_or_bidi(uri) {
+    return Err(PathError::InvalidUri(uri.to_owned()));
+  }
+  let after = uri.strip_prefix("file://").ok_or_else(|| PathError::InvalidUri(uri.to_owned()))?;
+  let body = if let Some(sb) = after.strip_prefix('/') {
+    sb
+  } else {
+    let Some((auth, rest)) = after.split_once('/') else {
+      return Err(PathError::InvalidUri(uri.to_owned()));
+    };
+    if !auth.eq_ignore_ascii_case("localhost") {
+      return Err(PathError::InvalidUri(uri.to_owned()));
+    }
+    rest
+  };
+  let dec = pct_dec(body)?;
+  if dec.bytes().any(|b| b < 0x20 || b == 0x7F) || crate::trust::has_control_or_bidi(&dec) {
+    return Err(PathError::InvalidUri(uri.to_owned()));
+  }
+  if dec.starts_with(['/', '\\']) || dec.split(['/', '\\']).any(|seg| seg == "." || seg == "..") {
+    return Err(PathError::InvalidUri(uri.to_owned()));
+  }
+  let raw_path = decode_local_uri_body_str(&dec, body)?;
+  if is_filesystem_root(&raw_path) {
+    return Err(PathError::OutsideAllowedRoots(raw_path));
+  }
+  let raw_str = raw_path.to_str().ok_or_else(|| PathError::InvalidUri(uri.to_owned()))?;
+  // Strip trailing separators before `symlink_metadata` so POSIX `lstat` never follows a leaf symlink.
+  let trimmed = raw_str.trim_end_matches(['/', '\\']);
+  let path = PathBuf::from(trimmed);
+  if is_filesystem_root(&path) {
+    return Err(PathError::OutsideAllowedRoots(path));
+  }
+  validate_raw_path_with_roots(&path, None)?;
+  let norm_raw = to_backslashes(trimmed);
+  if unc_share(&norm_raw).is_some() || norm_raw.starts_with(r"\\") {
+    return Err(PathError::OutsideAllowedRoots(path));
+  }
+  if is_secret_or_vcs_path(&path) || is_inside_any_state_dir(&path, protected) {
+    return Err(PathError::DeniedSecretPath(path));
+  }
+  let meta = fs::symlink_metadata(&path).map_err(|e| PathError::Io(path.clone(), e))?;
+  if meta.file_type().is_symlink() || !meta.is_dir() {
+    return Err(PathError::NotADirectory(path));
+  }
+  let canon = canon_clean(&path)?;
+  if is_filesystem_root(&canon) {
+    return Err(PathError::OutsideAllowedRoots(canon));
+  }
+  let canon_raw = canon.as_os_str().to_string_lossy();
+  let canon_norm = to_backslashes(&canon_raw);
+  if unc_share(&canon_norm).is_some() || canon_norm.starts_with(r"\\") {
+    return Err(PathError::OutsideAllowedRoots(canon));
+  }
+  if has_reserved_device_name(&canon) {
+    return Err(PathError::ReservedDeviceName(canon_raw.into_owned()));
+  }
+  if is_secret_or_vcs_path(&canon) || is_inside_any_state_dir(&canon, protected) {
+    return Err(PathError::DeniedSecretPath(canon));
+  }
+  let canon_meta = fs::metadata(&canon).map_err(|e| PathError::Io(canon.clone(), e))?;
+  if !canon_meta.is_dir() {
+    return Err(PathError::NotADirectory(canon));
+  }
+  Ok(canon)
 }
 
 fn canon_clean(p: &Path) -> Result<PathBuf, PathError> {
@@ -513,8 +618,10 @@ pub(crate) fn validate_raw_path_with_roots(p: &Path, allowed: Option<&AllowedRoo
   if is_drive_relative(&norm) { return Err(PathError::OutsideWorkspace(p.to_path_buf())); }
   if let Some((srv, sh)) = unc_share(&norm) {
     if srv.is_empty() || sh.is_empty() { return Err(PathError::OutsideAllowedRoots(p.to_path_buf())); }
-    if let Some(al) = allowed {
-      if !al.allows_unc(srv, sh) { return Err(PathError::OutsideAllowedRoots(p.to_path_buf())); }
+    if let Some(al) = allowed
+      && !al.allows_unc(srv, sh)
+    {
+      return Err(PathError::OutsideAllowedRoots(p.to_path_buf()));
     }
   }
   Ok(())
@@ -821,6 +928,72 @@ mod tests {
     assert!(ValidatedWorkspacePath::resolve(&al, &short_ws, &short_ws.join("ok.json")).is_ok());
     let (_, exists_missing) = ValidatedWorkspacePath::resolve_allow_missing(&al, &ws_canon, &short_ws.join("sub/new.json"))?;
     assert!(!exists_missing);
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+  }
+
+  #[test]
+  fn host_root_uri_validator_and_from_canonical_roots() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(AllowedRoots::from_canonical_roots(Vec::new()), Err(PathError::EmptyPath)));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kv-hru-{}-{nonce}", std::process::id()));
+    let repo = base.join("repo");
+    let secret = base.join(".git");
+    let kvor_dir = base.join(".kvor");
+    let custom_state = base.join("custom_state");
+    let file_path = base.join("not_a_dir.txt");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&secret)?;
+    fs::create_dir_all(&kvor_dir)?;
+    fs::create_dir_all(&custom_state)?;
+    fs::write(&file_path, "x")?;
+
+    let repo_canon = strip_windows_verbatim_prefix(&fs::canonicalize(&repo)?);
+    let protected = vec![strip_windows_verbatim_prefix(&fs::canonicalize(&custom_state)?)];
+    let ok_uri = path_to_file_uri(&repo_canon)?;
+    assert_eq!(validate_host_root_uri(&ok_uri, &protected)?, repo_canon);
+    assert_eq!(
+      validate_host_root_uri(&format!("{ok_uri}/"), &protected)?,
+      repo_canon
+    );
+    let localhost_uri = ok_uri.replacen("file:///", "file://LOCALHOST/", 1);
+    assert_eq!(validate_host_root_uri(&localhost_uri, &protected)?, repo_canon);
+
+    let dedup = AllowedRoots::from_canonical_roots(vec![repo_canon.clone(), repo_canon.clone()])?;
+    assert_eq!(dedup.roots.len(), 1);
+
+    let fs_root_uri = if cfg!(windows) { "file:///C:/" } else { "file:///" };
+    let bad_uris = [
+      String::new(),
+      "http://example.com/repo".to_owned(),
+      "file://server/share/repo".to_owned(),
+      "file:////server/share/repo".to_owned(),
+      format!("{ok_uri}%00"),
+      format!("{ok_uri}%0a"),
+      format!("{ok_uri}%e2%80%ae"),
+      format!("{ok_uri}/../repo"),
+      format!("{ok_uri}/./"),
+      format!("{ok_uri}%2f..%2frepo"),
+      fs_root_uri.to_owned(),
+      path_to_file_uri(&secret)?,
+      path_to_file_uri(&kvor_dir)?,
+      path_to_file_uri(&custom_state)?,
+      path_to_file_uri(&file_path)?,
+      format!("file:///{}", "a".repeat(MAX_HOST_URI_BYTES)),
+    ];
+    for bad in &bad_uris {
+      assert!(validate_host_root_uri(bad, &protected).is_err(), "accepted bad host URI: {bad}");
+    }
+
+    #[cfg(unix)]
+    {
+      let sym = base.join("sym_repo");
+      std::os::unix::fs::symlink(&repo_canon, &sym)?;
+      let sym_uri = path_to_file_uri(&sym)?;
+      assert!(validate_host_root_uri(&sym_uri, &protected).is_err());
+      assert!(validate_host_root_uri(&format!("{sym_uri}/"), &protected).is_err());
+    }
+
     let _ = fs::remove_dir_all(&base);
     Ok(())
   }

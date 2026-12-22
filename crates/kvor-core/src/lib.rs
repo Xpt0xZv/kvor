@@ -27,9 +27,10 @@ pub use diagnostics::{
 };
 pub use fixes::{BatchSafeFixesItem, BatchSafeFixesReport, MAX_SAFE_FIX_PATHS, SafeFixReport};
 pub use path::{
-    AllowedRoots, MAX_FILE_BYTES, PathError, ValidatedWorkspacePath, file_uri_to_path,
-    file_uri_to_path_with_roots, has_reserved_device_name, is_safe_cli_rel_probe,
-    path_to_file_uri, strip_windows_verbatim_prefix,
+    AllowedRoots, MAX_FILE_BYTES, MAX_HOST_ROOTS, MAX_HOST_URI_BYTES, MAX_RAW_HOST_URIS,
+    PathError, ValidatedWorkspacePath, file_uri_to_path, file_uri_to_path_with_roots,
+    has_reserved_device_name, is_safe_cli_rel_probe, path_to_file_uri,
+    strip_windows_verbatim_prefix, validate_host_root_uri,
 };
 pub use profile::{
     CompanionKind, LangSpec, MAX_CSV_BYTES, MAX_CSV_ITEMS, MAX_MARKER_SCAN_DEPTH,

@@ -1527,10 +1527,14 @@ fn decompress_gzip_bounded(archive_path: &Path, out_dir: &Path, exe_name: &str) 
 }
 
 fn check_tar_stderr(stderr_bytes: &[u8]) -> Result<(), RegistryError> {
-  if !stderr_bytes.is_empty()
-    && String::from_utf8_lossy(stderr_bytes)
-      .to_ascii_lowercase()
-      .contains("removing leading")
+  if stderr_bytes.len() > usize::try_from(MAX_STDERR_BYTES).unwrap_or(usize::MAX) {
+    return Err(RegistryError::ArchiveAudit(
+      "tar stderr exceeded 16 KiB limit (truncated audit)".into(),
+    ));
+  }
+  if stderr_bytes
+    .windows(16)
+    .any(|w| w.eq_ignore_ascii_case(b"removing leading"))
   {
     return Err(RegistryError::ArchiveAudit(
       "tar stripped leading path prefix (possible traversal or absolute path)".into(),
@@ -1553,7 +1557,7 @@ fn run_tar_list(tar_path: &Path, archive_path: &Path, format: ArchiveFormat) -> 
   let limit = u64::try_from(MAX_TAR_LIST_BYTES).unwrap_or(u64::MAX);
 
   let (stdout_bytes, stderr_bytes) = thread::scope(|scope| {
-    let err_handle = scope.spawn(move || drain_bounded(stderr, MAX_STDERR_BYTES));
+    let err_handle = scope.spawn(move || drain_bounded(stderr, MAX_STDERR_BYTES + 1));
     let out_bytes = drain_bounded(stdout, limit + 1);
     let err_bytes = err_handle.join().unwrap_or_default();
     (out_bytes, err_bytes)
@@ -1629,7 +1633,7 @@ fn run_tar_extract(
   let stderr = child.stderr.take();
   let stderr_bytes = thread::scope(|scope| {
     let out_handle = scope.spawn(move || drain_bounded(stdout, 4096));
-    let err_bytes = drain_bounded(stderr, MAX_STDERR_BYTES);
+    let err_bytes = drain_bounded(stderr, MAX_STDERR_BYTES + 1);
     let _ = out_handle.join();
     err_bytes
   });
@@ -2148,6 +2152,11 @@ drwxrwxrwx  0 0      0           0 Dec 14 09:51 ./
   fn tar_stderr_rejects_stripped_leading_prefixes() {
     assert!(check_tar_stderr(b"").is_ok());
     assert!(check_tar_stderr(b"tar: benign notice\n").is_ok());
+    assert!(check_tar_stderr(&vec![b'x'; 16 * 1024]).is_ok());
+    assert!(matches!(
+      check_tar_stderr(&vec![b'x'; 16 * 1024 + 1]),
+      Err(RegistryError::ArchiveAudit(_))
+    ));
     for bad in [
       &b"tar: removing leading '../' from member names\n"[..],
       &b"tar: Removing leading '/' from member names\n"[..],
