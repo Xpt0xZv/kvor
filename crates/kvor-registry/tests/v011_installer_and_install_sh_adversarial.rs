@@ -7,6 +7,7 @@ use kvor_registry::{
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -153,36 +154,32 @@ fn install_sh_sentinel_newline_and_curl_max_filesize_contract() -> TestResult {
   assert!(install_sh.contains("[ \"${bad_ctrl}\" != \"x\" ]"));
   assert!(install_sh.contains("*/../*|*/./*"));
 
-  // Extract validate_install_dir and run it directly when POSIX `sh` is present (Linux/macOS/Alpine CI).
-  let has_sh = Command::new("sh")
-    .args(["-c", "exit 0"])
-    .output()
-    .is_ok_and(|o| o.status.success());
-  if !has_sh {
-    return Ok(());
-  }
+  // Extract validate_install_dir and run it directly on Unix (Linux/macOS/Alpine CI).
+  // Windows MSYS2 sh.exe performs path conversion/CRLF handling unsuitable for POSIX shell checks.
+  #[cfg(unix)]
+  {
+    let fn_start = install_sh.find("validate_install_dir() {").ok_or("missing validate_install_dir")?;
+    let fn_end = install_sh[fn_start..].find("\n}\n").ok_or("missing validate_install_dir end")? + fn_start + 3;
+    let snippet = format!(
+      "set -eu\ndie() {{ printf '%s\\n' \"$1\" >&2; exit 1; }}\n{}\nvalidate_install_dir \"$1\"\n",
+      &install_sh[fn_start..fn_end]
+    );
 
-  let fn_start = install_sh.find("validate_install_dir() {").ok_or("missing validate_install_dir")?;
-  let fn_end = install_sh[fn_start..].find("\n}\n").ok_or("missing validate_install_dir end")? + fn_start + 3;
-  let snippet = format!(
-    "set -eu\ndie() {{ printf '%s\\n' \"$1\" >&2; exit 1; }}\n{}\nvalidate_install_dir \"$1\"\n",
-    &install_sh[fn_start..fn_end]
-  );
+    let ok_out = Command::new("sh").args(["-c", &snippet, "sh", "/tmp/kvor-ok/bin"]).output()?;
+    assert!(ok_out.status.success(), "valid dir failed: {}", String::from_utf8_lossy(&ok_out.stderr));
 
-  let ok_out = Command::new("sh").args(["-c", &snippet, "sh", "/tmp/kvor-ok/bin"]).output()?;
-  assert!(ok_out.status.success(), "valid dir failed: {}", String::from_utf8_lossy(&ok_out.stderr));
-
-  for bad in [
-    "",
-    "relative/bin",
-    "/tmp/kvor/bin\n",
-    "/tmp/kvor\n/bin",
-    "/tmp/kvor\t/bin",
-    "/tmp/kvor/../bin",
-    "/tmp/kvor/./bin",
-  ] {
-    let out = Command::new("sh").args(["-c", &snippet, "sh", bad]).output()?;
-    assert!(!out.status.success(), "validate_install_dir accepted bad input: {bad:?}");
+    for bad in [
+      "",
+      "relative/bin",
+      "/tmp/kvor/bin\n",
+      "/tmp/kvor\n/bin",
+      "/tmp/kvor\t/bin",
+      "/tmp/kvor/../bin",
+      "/tmp/kvor/./bin",
+    ] {
+      let out = Command::new("sh").args(["-c", &snippet, "sh", bad]).output()?;
+      assert!(!out.status.success(), "validate_install_dir accepted bad input: {bad:?}");
+    }
   }
   Ok(())
 }

@@ -769,7 +769,8 @@ mod tests {
     let stack = IgnoreStack::new(&ws);
     assert!(!stack.is_ignored(&ws.join("src/deep/sub").join(format!("{}.txt", "a".repeat(240))), false));
     assert!(stack.is_ignored(&ws.join("src/deep/sub/x.tmp"), false));
-    assert!(t0.elapsed() < Duration::from_millis(5), "adversarial glob took {:?}", t0.elapsed());
+    let max_ms = if cfg!(debug_assertions) { 50 } else { 5 };
+    assert!(t0.elapsed() < Duration::from_millis(max_ms), "adversarial glob took {:?}", t0.elapsed());
 
     assert!(stack.is_ignored(&ws.join("src/foo.gen.py"), false) && stack.is_ignored(&ws.join("build_out/app.py"), false));
     assert!(stack.is_ignored(&ws.join("abc/drop.py"), false) && !stack.is_ignored(&ws.join("abc/keep.py"), false));
