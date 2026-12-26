@@ -28,6 +28,7 @@ use kvor_lsp::{
   LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic,
   ServerCapabilities, SymbolAnchor, TextBuffer, norm_uri, symbol_kind_name,
 };
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -622,6 +623,14 @@ impl SemanticRouteCache {
   }
 }
 
+/// Type-erased, session-scoped cache cleared on shutdown and root/workspace evictions.
+pub trait SessionCache: Send + Sync + 'static {
+  fn clear(&self);
+  fn evict_workspace(&self, ws: &Path);
+  fn evict_outside(&self, allowed: &AllowedRoots);
+  fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
 pub(crate) struct SessionShared {
   pub allowed: Mutex<Arc<AllowedRoots>>, pub active_ws: Mutex<PathBuf>, pub servers: Mutex<HashMap<RouteKey, PoolEntry>>,
   pub breakers: Mutex<HashMap<RouteKey, Arc<Mutex<CircuitBreaker>>>>, pub spawner: Option<Arc<CustomSpawner>>,
@@ -640,6 +649,7 @@ pub(crate) struct SessionShared {
   pub memory_budget_bytes: AtomicU64,
   pub drvfs_cache: Mutex<HashMap<PathBuf, bool>>,
   pub active_ws_drvfs: AtomicBool,
+  pub session_cache: Mutex<Option<Arc<dyn SessionCache>>>,
 }
 
 pub struct WorkspaceSession { pub(crate) inner: Arc<SessionShared>, scanner: WorkspaceScanner }
@@ -1210,6 +1220,7 @@ impl WorkspaceSession {
       memory_budget_bytes: AtomicU64::new(0),
       drvfs_cache: Mutex::new(drvfs_init),
       active_ws_drvfs: AtomicBool::new(ws_drvfs),
+      session_cache: Mutex::new(None),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
     Ok(Self { inner, scanner })
@@ -1219,6 +1230,24 @@ impl WorkspaceSession {
   pub fn with_memory_budget_bytes(self, budget_bytes: u64) -> Self {
     self.inner.memory_budget_bytes.store(budget_bytes, Ordering::Relaxed);
     self
+  }
+
+  #[must_use]
+  pub fn memory_budget_bytes(&self) -> u64 {
+    self.inner.memory_budget_bytes.load(Ordering::Relaxed)
+  }
+
+  pub fn session_cache<T: SessionCache>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+    let mut slot = lk(&self.inner.session_cache);
+    if let Some(existing) = slot.as_ref()
+      && let Ok(typed) = Arc::clone(existing).as_any().downcast::<T>()
+    {
+      return typed;
+    }
+    let created = Arc::new(init());
+    let erased: Arc<dyn SessionCache> = created.clone();
+    *slot = Some(erased);
+    created
   }
 
   pub fn notify_activity(&self) {
@@ -1360,6 +1389,10 @@ impl WorkspaceSession {
     self.inner.close_evicted(evicted);
     drop(removed_servers);
     lk(&self.inner.profiles).clear_and_invalidate();
+    let cache = lk(&self.inner.session_cache).clone();
+    if let Some(c) = cache {
+      c.evict_outside(&new_allowed_arc);
+    }
     self.inner.reload_trust();
     self.notify_activity();
     count
@@ -1564,7 +1597,9 @@ impl WorkspaceSession {
   /// # Errors
   /// Returns [`KvorError::Path`] if `explicit_ws` or any target violates confinement invariants.
   pub fn resolve_workspace_for_call(&self, explicit_ws: Option<&Path>, targets: &[&Path]) -> Result<PathBuf, KvorError> {
-    self.resolve_call_workspace(explicit_ws, targets)
+    let ws = self.resolve_call_workspace(explicit_ws, targets)?;
+    trace_ws(&ws);
+    Ok(ws)
   }
 
   /// Acquires an initialized semantic LSP handle with `file` opened and pinned in the VFS overlay.
@@ -1756,6 +1791,7 @@ impl WorkspaceSession {
         self.inner.close_evicted(ev);
       }
       drop(old);
+      if let Some(c) = lk(&self.inner.session_cache).clone() { c.evict_workspace(&prev); }
     }
     self.inner.reload_trust();
     let protected = lk(&self.inner.protected_state_dirs).clone();
@@ -4281,6 +4317,10 @@ impl WorkspaceSession {
 
   pub fn shutdown(&self) {
     self.scanner.shutdown();
+    let cache = lk(&self.inner.session_cache).take();
+    if let Some(c) = cache {
+      c.clear();
+    }
     let v: Vec<_> = lk(&self.inner.servers).drain().map(|(_, e)| e).collect();
     drop(v);
     self.inner.telemetry.shutdown();

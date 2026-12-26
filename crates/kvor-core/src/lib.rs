@@ -84,7 +84,7 @@ pub use vfs::{
     MAX_FULL_CONTENT_LINES, MAX_HUNK_EDITS, MAX_MAX_LSP_PROCS, MAX_MULTI_EDIT_FILES,
     MAX_OUTLINE_SYMBOLS, MAX_OVERLAY_BYTES, MAX_SNIPPET_BYTES, MAX_SNIPPET_LINE_BYTES,
     MAX_SNIPPET_READ_BYTES, MAX_WAIT_READY_MS, MIN_MAX_LSP_PROCS, MultiValidateEditReport,
-    OutlineSymbol, SemanticFileHandle, SemanticHandleOutcome, SemanticRouteCache, SymbolLocation,
-    ValidateEditReport, WorkspaceSession, WorkspaceSummary,
+    OutlineSymbol, SemanticFileHandle, SemanticHandleOutcome, SemanticRouteCache, SessionCache,
+    SymbolLocation, ValidateEditReport, WorkspaceSession, WorkspaceSummary,
     apply_hunk_edits, apply_lsp_text_edits,
 };

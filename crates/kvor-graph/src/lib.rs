@@ -24,8 +24,9 @@ pub use model::{
 };
 pub use query::{
   EdgeSummary, EgoResult, FileCouplingEntry, FileHashCache, FileStatStamp, HotspotEntry,
-  ImpactEntry, ImpactResult, NodeSummary, StalenessReport, ego, file_coupling, hotspots, impact,
-  is_racy_clean, staleness_check, staleness_check_cached, staleness_check_cached_with_deadline,
+  ImpactEntry, ImpactResult, NodeSummary, StalenessReport, ego, estimated_file_hash_cache_bytes,
+  file_coupling, hotspots, impact, is_racy_clean, staleness_check, staleness_check_cached,
+  staleness_check_cached_with_deadline,
 };
 pub use storage::{
   EDGE_RECORD_BYTES, FILE_RECORD_BYTES, GRAPHS_DIR_NAME, HEADER_BYTES, LoadedSnapshot,

@@ -215,14 +215,35 @@ fn create_private_dir_all(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn warn_if_file_readable(mode: u32) {
+  use std::sync::atomic::AtomicBool;
+  static WARNED_FILE_READABLE: AtomicBool = AtomicBool::new(false);
+  if mode & 0o044 != 0 && !WARNED_FILE_READABLE.swap(true, Ordering::Relaxed) {
+    eprintln!(
+      "kvor: warning: graph snapshot file is group/world-readable (mode {:04o}); consider chmod 600",
+      mode & 0o777
+    );
+  }
+}
+
+#[cfg(unix)]
 fn verify_dir_security(dir: &Path, meta: &fs::Metadata) -> Result<(), SnapshotError> {
   use std::os::unix::fs::MetadataExt;
-  if meta.mode() & 0o022 != 0 {
+  use std::sync::atomic::AtomicBool;
+  static WARNED_DIR_READABLE: AtomicBool = AtomicBool::new(false);
+  let mode = meta.mode();
+  if mode & 0o022 != 0 {
     return Err(SnapshotError::InsecurePermissions);
   }
   let parent = dir.parent().ok_or(SnapshotError::Io(io::ErrorKind::InvalidInput))?;
   if !kvor_core::state::verify_owner_uid(parent, meta.uid())? {
     return Err(SnapshotError::WrongOwner);
+  }
+  if mode & 0o044 != 0 && !WARNED_DIR_READABLE.swap(true, Ordering::Relaxed) {
+    eprintln!(
+      "kvor: warning: graph cache directory is group/world-readable (mode {:04o}); consider chmod 700",
+      mode & 0o777
+    );
   }
   Ok(())
 }
@@ -246,6 +267,7 @@ fn verify_file_security(dir: &Path, link_meta: &fs::Metadata, open_meta: &fs::Me
   if !kvor_core::state::verify_owner_uid(parent, open_meta.uid())? {
     return Err(SnapshotError::WrongOwner);
   }
+  warn_if_file_readable(open_meta.mode());
   Ok(())
 }
 
@@ -493,6 +515,7 @@ fn verify_link_meta_security(dir: &Path, link_meta: &fs::Metadata) -> Result<(),
   if !kvor_core::state::verify_owner_uid(parent, link_meta.uid())? {
     return Err(SnapshotError::WrongOwner);
   }
+  warn_if_file_readable(link_meta.mode());
   Ok(())
 }
 
@@ -1093,5 +1116,36 @@ mod tests {
       decode_snapshot(&resign(p), None),
       Err(SnapshotError::Graph(GraphError::DuplicateEntry("string table")))
     ));
+  }
+
+  #[test]
+  fn load_snapshot_drops_edge_dedup_for_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpDir::new("ro-dedup")?;
+    let ws = WorkspaceId { leaf: "ro".to_owned(), hash: "0123456789abcdef".to_owned() };
+    let path = snapshot_path(&tmp.0, &ws);
+    let mut g = CodeGraph::new();
+    let fa = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    let sa = g.add_symbol(
+      fa,
+      &SymbolInput {
+        kind: NodeKind::Function,
+        name: "f".to_owned(),
+        container: None,
+        start_line: 1,
+        start_col: 1,
+        end_line: 2,
+        end_col: 1,
+        lang: "rust".to_owned(),
+      },
+    )?;
+    assert!(g.has_edge_dedup());
+    save_snapshot(&path, &ws, &mut g, 1)?;
+    let mut loaded = load_snapshot(&path, Some(&ws))?;
+    assert!(!loaded.graph.has_edge_dedup());
+    // Re-adding existing edge lazily rebuilds and merges cleanly.
+    loaded.graph.add_edge(fa, sa, EdgeKind::Defines, fa)?;
+    assert!(loaded.graph.has_edge_dedup());
+    assert_eq!(loaded.graph.edge_count(), 1);
+    Ok(())
   }
 }

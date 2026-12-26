@@ -6,7 +6,6 @@ use crate::harvest::{
 use crate::model::{CodeGraph, EdgeKind, MAX_FILES, NodeId};
 use kvor_core::MAX_FILE_BYTES;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::cmp::Reverse;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,28 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const RACY_CLEAN_MARGIN: Duration = Duration::from_secs(2);
-type BfsHeapItem = Reverse<(u8, String, u32, String, NodeId)>;
+pub(crate) const MAX_EXPORT_EDGES_PER_NODE: usize = 16;
+pub(crate) const MAX_EXPORT_EDGES_CAP: usize = 32_768;
+
+#[must_use]
+pub(crate) const fn edge_cap_for_nodes(max_nodes: usize) -> usize {
+  let scaled = max_nodes.saturating_mul(MAX_EXPORT_EDGES_PER_NODE);
+  if scaled < MAX_EXPORT_EDGES_CAP { scaled } else { MAX_EXPORT_EDGES_CAP }
+}
+
+/// Estimates resident heap bytes owned by a [`FileHashCache`] for cache budgeting.
+#[must_use]
+pub fn estimated_file_hash_cache_bytes(cache: &FileHashCache) -> usize {
+  let keys: usize = cache.keys().fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+  cache
+    .capacity()
+    .saturating_mul(
+      size_of::<String>()
+        .saturating_add(size_of::<(FileStatStamp, [u8; 32])>())
+        .saturating_add(8),
+    )
+    .saturating_add(keys)
+}
 
 /// File metadata stamp used for racy-clean `(mtime, len)` hash caching and snapshot validation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -37,10 +57,23 @@ pub fn is_racy_clean(stamp: FileStatStamp, now: SystemTime) -> bool {
 pub(crate) fn sha256_file_with_cache(
   path: &Path,
   rel_slash: &str,
+  hint_stamp: Option<FileStatStamp>,
   cache: &mut FileHashCache,
   now: SystemTime,
+  deadline: Option<Instant>,
   buf: &mut [u8],
-) -> io::Result<[u8; 32]> {
+) -> io::Result<Option<[u8; 32]>> {
+  // Reuse `entry.metadata()` stamp on racy-clean hits to skip a duplicate `symlink_metadata`.
+  if let Some(stamp) = hint_stamp
+    && let Some(&(cached_stamp, cached_sha)) = cache.get(rel_slash)
+    && cached_stamp == stamp
+    && is_racy_clean(stamp, now)
+  {
+    return Ok(Some(cached_sha));
+  }
+  if deadline.is_some_and(|at| Instant::now() >= at) {
+    return Ok(None);
+  }
   let link_meta = fs::symlink_metadata(path)?;
   if link_meta.file_type().is_symlink() || !link_meta.is_file() {
     return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
@@ -56,13 +89,13 @@ pub(crate) fn sha256_file_with_cache(
     && cached_stamp == stamp
     && is_racy_clean(stamp, now)
   {
-    return Ok(cached_sha);
+    return Ok(Some(cached_sha));
   }
   let sha = sha256_file_with_meta(path, &link_meta, buf)?;
   if cache.contains_key(rel_slash) || cache.len() < MAX_FILES {
     cache.insert(rel_slash.to_owned(), (stamp, sha));
   }
-  Ok(sha)
+  Ok(Some(sha))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +223,34 @@ struct HotspotScore<'a> {
   sort_key: (&'a str, u32, &'a str, NodeId),
 }
 
+impl PartialEq for HotspotScore<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.total_degree == other.total_degree
+      && self.fan_in == other.fan_in
+      && self.sort_key == other.sort_key
+  }
+}
+
+impl Eq for HotspotScore<'_> {}
+
+impl Ord for HotspotScore<'_> {
+  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    // Max-heap places the worst-ranked candidate at peek(): lower total_degree,
+    // lower fan_in, or greater sort_key compares Greater.
+    other
+      .total_degree
+      .cmp(&self.total_degree)
+      .then_with(|| other.fan_in.cmp(&self.fan_in))
+      .then_with(|| self.sort_key.cmp(&other.sort_key))
+  }
+}
+
+impl PartialOrd for HotspotScore<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
 /// Derives cross-file `Calls` + `References` coupling on-the-fly in O(|E|).
 #[must_use]
 pub fn file_coupling(graph: &CodeGraph, limit: usize) -> Vec<FileCouplingEntry> {
@@ -228,14 +289,18 @@ pub fn file_coupling(graph: &CodeGraph, limit: usize) -> Vec<FileCouplingEntry> 
       edge_count,
     })
     .collect();
-  rows.sort_by(|a, b| {
+  let cmp_row = |a: &CouplingRow<'_>, b: &CouplingRow<'_>| {
     b.total_sites
       .cmp(&a.total_sites)
       .then_with(|| b.edge_count.cmp(&a.edge_count))
       .then_with(|| a.from_file.cmp(b.from_file))
       .then_with(|| a.to_file.cmp(b.to_file))
-  });
-  rows.truncate(limit);
+  };
+  if rows.len() > limit {
+    rows.select_nth_unstable_by(limit, cmp_row);
+    rows.truncate(limit);
+  }
+  rows.sort_by(cmp_row);
   rows
     .into_iter()
     .map(|r| FileCouplingEntry {
@@ -255,7 +320,7 @@ pub fn hotspots(graph: &CodeGraph, limit: usize) -> Vec<HotspotEntry> {
   if limit == 0 {
     return Vec::new();
   }
-  let mut scored: Vec<HotspotScore<'_>> = Vec::new();
+  let mut top: BinaryHeap<HotspotScore<'_>> = BinaryHeap::with_capacity(limit.min(1024));
   for node in graph.live_nodes() {
     if node.kind == crate::model::NodeKind::File {
       continue;
@@ -277,8 +342,15 @@ pub fn hotspots(graph: &CodeGraph, limit: usize) -> Vec<HotspotEntry> {
     }
     let fan_in = call_in + ref_in;
     let fan_out = call_out + ref_out;
-    scored.push(HotspotScore {
-      total_degree: fan_in + fan_out,
+    let total_degree = fan_in + fan_out;
+    if top.len() == limit
+      && let Some(worst) = top.peek()
+      && (total_degree, fan_in) < (worst.total_degree, worst.fan_in)
+    {
+      continue;
+    }
+    let cand = HotspotScore {
+      total_degree,
       fan_in,
       call_in,
       ref_in,
@@ -290,16 +362,16 @@ pub fn hotspots(graph: &CodeGraph, limit: usize) -> Vec<HotspotEntry> {
         graph.str_of(node.name),
         node.id,
       ),
-    });
+    };
+    if top.len() < limit {
+      top.push(cand);
+    } else if top.peek().is_some_and(|worst| cand < *worst) {
+      let _ = top.pop();
+      top.push(cand);
+    }
   }
-  scored.sort_by(|a, b| {
-    b.total_degree
-      .cmp(&a.total_degree)
-      .then_with(|| b.fan_in.cmp(&a.fan_in))
-      .then_with(|| a.sort_key.cmp(&b.sort_key))
-  });
-  scored.truncate(limit);
-  scored
+  top
+    .into_sorted_vec()
     .into_iter()
     .filter_map(|s| {
       let node = NodeSummary::from_graph(graph, s.sort_key.3)?;
@@ -332,7 +404,10 @@ fn resolve_seed_nodes(graph: &CodeGraph, symbol: &str) -> Vec<NodeId> {
       if let Some(node) = graph.node(nid) {
         let file_rel = graph.file_rel_path(node.file);
         let container = node.container.map_or("", |c| graph.str_of(c));
-        if container == q || file_rel == q || file_rel.ends_with(&format!("/{q}")) {
+        if container == q
+          || file_rel == q
+          || file_rel.strip_suffix(q).is_some_and(|p| p.ends_with('/'))
+        {
           seeds.push(nid);
         }
       }
@@ -343,30 +418,140 @@ fn resolve_seed_nodes(graph: &CodeGraph, symbol: &str) -> Vec<NodeId> {
   seeds
 }
 
-fn collect_induced_edges(graph: &CodeGraph, included: &BTreeSet<NodeId>) -> Vec<EdgeSummary> {
+fn collect_induced_edges(
+  graph: &CodeGraph,
+  included: &BTreeSet<NodeId>,
+  max_edges: usize,
+) -> (Vec<EdgeSummary>, bool) {
   let mut edges = Vec::new();
+  let mut truncated = false;
   for &nid in included {
+    let remaining = max_edges.saturating_sub(edges.len());
+    if remaining == 0 {
+      if graph
+        .out_edges_of(nid)
+        .any(|(_, e)| e.kind != EdgeKind::Defines && included.contains(&e.to))
+      {
+        truncated = true;
+        break;
+      }
+      continue;
+    }
+    // Bounded max-heap keeps only the smallest `remaining` edges in canonical `(to, kind, site_file)` order.
+    let mut node_heap: BinaryHeap<(NodeId, &'static str, &str, u32)> = BinaryHeap::new();
     for (_, e) in graph.out_edges_of(nid) {
       if e.kind == EdgeKind::Defines || !included.contains(&e.to) {
         continue;
       }
+      let cand = (e.to, e.kind.as_str(), graph.file_rel_path(e.site_file), e.kind.site_count());
+      if node_heap.len() < remaining {
+        node_heap.push(cand);
+      } else {
+        truncated = true;
+        if node_heap.peek().is_some_and(|top| cand < *top) {
+          let _ = node_heap.pop();
+          node_heap.push(cand);
+        }
+      }
+    }
+    for (to, kind, site_file, site_count) in node_heap.into_sorted_vec() {
       edges.push(EdgeSummary {
-        from: e.from,
-        to: e.to,
-        kind: e.kind.as_str(),
-        site_count: e.kind.site_count(),
-        site_file: graph.file_rel_path(e.site_file).to_owned(),
+        from: nid,
+        to,
+        kind,
+        site_count,
+        site_file: site_file.to_owned(),
       });
     }
+    if truncated {
+      break;
+    }
   }
-  edges.sort_by(|a, b| {
-    a.from
-      .cmp(&b.from)
-      .then_with(|| a.to.cmp(&b.to))
-      .then_with(|| a.kind.cmp(b.kind))
-      .then_with(|| a.site_file.cmp(&b.site_file))
-  });
-  edges
+  (edges, truncated)
+}
+
+fn bfs_select_levels<F>(
+  graph: &CodeGraph,
+  all_seeds: &[NodeId],
+  max_hops: u8,
+  limit: usize,
+  mut record_hop: Option<&mut HashMap<NodeId, u8>>,
+  mut for_each_neighbor: F,
+) -> (BTreeSet<NodeId>, bool)
+where
+  F: FnMut(NodeId, &mut dyn FnMut(NodeId)),
+{
+  let mut visited: HashSet<NodeId> = HashSet::with_capacity(all_seeds.len());
+  let mut frontier: Vec<NodeId> = Vec::with_capacity(all_seeds.len());
+  for &sid in all_seeds {
+    if visited.insert(sid) {
+      frontier.push(sid);
+    }
+  }
+  let mut selected: BTreeSet<NodeId> = BTreeSet::new();
+  let mut truncated = false;
+
+  for dist in 0..=max_hops {
+    if frontier.is_empty() {
+      break;
+    }
+    let rem = limit.saturating_sub(selected.len());
+    if frontier.len() >= rem {
+      if frontier.len() > rem {
+        if rem > 0 {
+          frontier.select_nth_unstable_by(rem, |&a, &b| {
+            node_sort_key(graph, a).cmp(&node_sort_key(graph, b))
+          });
+          frontier.truncate(rem);
+        } else {
+          frontier.clear();
+        }
+        truncated = true;
+      }
+      for &nid in &frontier {
+        selected.insert(nid);
+        if let Some(hops) = record_hop.as_deref_mut() {
+          hops.insert(nid, dist);
+        }
+      }
+      if !truncated && dist < max_hops {
+        for &nid in &frontier {
+          let mut found_extra = false;
+          for_each_neighbor(nid, &mut |nb| {
+            if !selected.contains(&nb) {
+              found_extra = true;
+            }
+          });
+          if found_extra {
+            truncated = true;
+            break;
+          }
+        }
+      }
+      break;
+    }
+
+    for &nid in &frontier {
+      selected.insert(nid);
+      if let Some(hops) = record_hop.as_deref_mut() {
+        hops.insert(nid, dist);
+      }
+    }
+    if dist == max_hops {
+      break;
+    }
+    let mut next_frontier: Vec<NodeId> = Vec::new();
+    for &nid in &frontier {
+      for_each_neighbor(nid, &mut |nb| {
+        if visited.insert(nb) {
+          next_frontier.push(nb);
+        }
+      });
+    }
+    frontier = next_frontier;
+  }
+
+  (selected, truncated)
 }
 
 /// Bidirectional bounded BFS over `Calls` + `References` edges starting at `symbol`.
@@ -391,48 +576,18 @@ pub fn ego(graph: &CodeGraph, symbol: &str, hops: u8, limit: usize) -> EgoResult
     };
   }
 
-  let mut visited: HashMap<NodeId, u8> = HashMap::new();
-  let mut heap: BinaryHeap<BfsHeapItem> = BinaryHeap::new();
-  let mut truncated = false;
-
-  for &sid in &all_seeds {
-    let key = node_sort_key(graph, sid);
-    visited.insert(sid, 0);
-    heap.push(Reverse((0, key.0.to_owned(), key.1, key.2.to_owned(), sid)));
-  }
-
-  let mut selected: BTreeSet<NodeId> = BTreeSet::new();
-  while let Some(Reverse((dist, _, _, _, nid))) = heap.pop() {
-    if selected.len() >= limit {
-      truncated = true;
-      break;
-    }
-    if !selected.insert(nid) {
-      continue;
-    }
-    if dist >= max_hops {
-      continue;
-    }
-    let next_dist = dist + 1;
-    let neighbors = graph
-      .out_edges_of(nid)
-      .filter(|(_, e)| e.kind != EdgeKind::Defines)
-      .map(|(_, e)| e.to)
-      .chain(
-        graph
-          .in_edges_of(nid)
-          .filter(|(_, e)| e.kind != EdgeKind::Defines)
-          .map(|(_, e)| e.from),
-      );
-    for nb in neighbors {
-      if visited.get(&nb).is_some_and(|&d| d <= next_dist) {
-        continue;
+  let (selected, truncated) = bfs_select_levels(graph, &all_seeds, max_hops, limit, None, |nid, emit| {
+    for (_, e) in graph.out_edges_of(nid) {
+      if e.kind != EdgeKind::Defines {
+        emit(e.to);
       }
-      visited.insert(nb, next_dist);
-      let key = node_sort_key(graph, nb);
-      heap.push(Reverse((next_dist, key.0.to_owned(), key.1, key.2.to_owned(), nb)));
     }
-  }
+    for (_, e) in graph.in_edges_of(nid) {
+      if e.kind != EdgeKind::Defines {
+        emit(e.from);
+      }
+    }
+  });
 
   let seeds: Vec<NodeSummary> = all_seeds
     .into_iter()
@@ -444,8 +599,8 @@ pub fn ego(graph: &CodeGraph, symbol: &str, hops: u8, limit: usize) -> EgoResult
     .filter_map(|&id| NodeSummary::from_graph(graph, id))
     .collect();
   nodes.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-  let edges = collect_induced_edges(graph, &selected);
-  EgoResult { seeds, nodes, edges, truncated }
+  let (edges, edge_truncated) = collect_induced_edges(graph, &selected, edge_cap_for_nodes(limit));
+  EgoResult { seeds, nodes, edges, truncated: truncated || edge_truncated }
 }
 
 /// Reverse-BFS over incoming `Calls` + `References` edges starting at `symbol`.
@@ -462,46 +617,22 @@ pub fn impact(graph: &CodeGraph, symbol: &str, hops: u8, limit: usize) -> Impact
     };
   }
 
-  let mut visited: HashMap<NodeId, u8> = HashMap::new();
-  let mut heap: BinaryHeap<BfsHeapItem> = BinaryHeap::new();
   let seed_set: BTreeSet<NodeId> = all_seeds.iter().copied().collect();
-  let mut truncated = false;
-
-  for &sid in &all_seeds {
-    let key = node_sort_key(graph, sid);
-    visited.insert(sid, 0);
-    heap.push(Reverse((0, key.0.to_owned(), key.1, key.2.to_owned(), sid)));
-  }
-
-  let mut selected: BTreeSet<NodeId> = BTreeSet::new();
   let mut hop_of: HashMap<NodeId, u8> = HashMap::new();
-
-  while let Some(Reverse((dist, _, _, _, nid))) = heap.pop() {
-    if selected.len() >= limit {
-      truncated = true;
-      break;
-    }
-    if !selected.insert(nid) {
-      continue;
-    }
-    hop_of.insert(nid, dist);
-    if dist >= max_hops {
-      continue;
-    }
-    let next_dist = dist + 1;
-    for (_, e) in graph.in_edges_of(nid) {
-      if e.kind == EdgeKind::Defines {
-        continue;
+  let (selected, truncated) = bfs_select_levels(
+    graph,
+    &all_seeds,
+    max_hops,
+    limit,
+    Some(&mut hop_of),
+    |nid, emit| {
+      for (_, e) in graph.in_edges_of(nid) {
+        if e.kind != EdgeKind::Defines {
+          emit(e.from);
+        }
       }
-      let caller = e.from;
-      if visited.get(&caller).is_some_and(|&d| d <= next_dist) {
-        continue;
-      }
-      visited.insert(caller, next_dist);
-      let key = node_sort_key(graph, caller);
-      heap.push(Reverse((next_dist, key.0.to_owned(), key.1, key.2.to_owned(), caller)));
-    }
-  }
+    },
+  );
 
   let seeds: Vec<NodeSummary> = all_seeds
     .into_iter()
@@ -524,8 +655,8 @@ pub fn impact(graph: &CodeGraph, symbol: &str, hops: u8, limit: usize) -> Impact
       .cmp(&b.hop)
       .then_with(|| a.node.sort_key().cmp(&b.node.sort_key()))
   });
-  let edges = collect_induced_edges(graph, &selected);
-  ImpactResult { seeds, impacted, edges, truncated }
+  let (edges, edge_truncated) = collect_induced_edges(graph, &selected, edge_cap_for_nodes(limit));
+  ImpactResult { seeds, impacted, edges, truncated: truncated || edge_truncated }
 }
 
 /// Zero-LSP disk diff comparing `graph` against the current workspace files.
@@ -578,9 +709,21 @@ pub fn staleness_check_cached_with_deadline(
         hash_cache.remove(&df.rel_slash);
         added_files.push(df.rel_slash.clone());
       }
-      Some(meta) => match sha256_file_with_cache(&df.path, &df.rel_slash, hash_cache, now, &mut hash_buf) {
-        Ok(sha) if sha != meta.content_sha256 => stale_files.push(df.rel_slash.clone()),
-        Ok(_) => {}
+      Some(meta) => match sha256_file_with_cache(
+        &df.path,
+        &df.rel_slash,
+        df.stat_stamp,
+        hash_cache,
+        now,
+        deadline,
+        &mut hash_buf,
+      ) {
+        Ok(Some(sha)) if sha != meta.content_sha256 => stale_files.push(df.rel_slash.clone()),
+        Ok(Some(_)) => {}
+        Ok(None) => {
+          truncated = true;
+          break;
+        }
         Err(_) => {
           hash_cache.remove(&df.rel_slash);
           stale_files.push(df.rel_slash.clone());
@@ -595,8 +738,9 @@ pub fn staleness_check_cached_with_deadline(
     hash_cache.retain(|k, _| seen.contains(k.as_str()));
     graph
       .files_iter()
-      .map(|m| graph.str_of(m.rel_path).to_owned())
-      .filter(|rel| !seen.contains(rel.as_str()))
+      .map(|m| graph.str_of(m.rel_path))
+      .filter(|rel| !seen.contains(rel))
+      .map(str::to_owned)
       .collect()
   };
 
@@ -707,5 +851,77 @@ mod tests {
     })();
     let _ = fs::remove_dir_all(&ws);
     res
+  }
+
+  #[test]
+  fn bfs_early_stop_induced_edge_cap_and_cached_hash_stamp_hit() -> Result<(), Box<dyn std::error::Error>> {
+    let mut g = CodeGraph::new();
+    let f1 = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    let f2 = g.add_file("src/sub/b.rs", [2; 32], "rust", true)?;
+    let s1 = g.add_symbol(f1, &sym("root", 1, 2))?;
+    let s2 = g.add_symbol(f2, &sym("leaf", 1, 2))?;
+    let s3 = g.add_symbol(f2, &sym("leaf2", 3, 4))?;
+    g.add_edge(s1, s2, EdgeKind::Calls { site_count: 1 }, f1)?;
+    g.add_edge(s1, s3, EdgeKind::Calls { site_count: 1 }, f1)?;
+    g.add_edge(s2, s3, EdgeKind::References { site_count: 1 }, f2)?;
+
+    // Suffix qualifier matching without format!("/{q}")
+    let q_res = ego(&g, "sub/b.rs::leaf", 1, 10);
+    assert_eq!(q_res.seeds.len(), 1);
+    assert_eq!(q_res.seeds[0].name, "leaf");
+    assert_eq!(ego(&g, "xsub/b.rs::leaf", 1, 10).seeds, Vec::new());
+
+    // Early stop at limit sets truncated accurately when unselected reachable nodes remain
+    let capped_ego = ego(&g, "root", 2, 1);
+    assert_eq!(capped_ego.nodes.len(), 1);
+    assert!(capped_ego.truncated);
+    let capped_imp = impact(&g, "leaf2", 2, 1);
+    assert_eq!(capped_imp.seeds.len(), 1);
+    assert_eq!(capped_imp.impacted, Vec::new());
+    assert!(capped_imp.truncated);
+
+    // Deterministic induced edge cap
+    let included: BTreeSet<NodeId> = [s1, s2, s3].into_iter().collect();
+    let (ed1, tr1) = collect_induced_edges(&g, &included, 2);
+    let (ed2, tr2) = collect_induced_edges(&g, &included, 2);
+    assert!(tr1 && tr2);
+    assert_eq!(ed1, ed2);
+    assert_eq!(ed1.len(), 2);
+
+    // hotspots top-K selection preserves canonical order
+    let hs_top = hotspots(&g, 2);
+    let hs_all = hotspots(&g, 10);
+    assert_eq!(hs_top, hs_all[..2]);
+
+    // Hint stamp cache hit skips symlink_metadata (verified via nonexistent path) and miss respects deadline
+    let old_mtime = SystemTime::now().checked_sub(Duration::from_secs(10));
+    let stamp = FileStatStamp { mtime: old_mtime, len: 42 };
+    let mut cache = FileHashCache::new();
+    cache.insert("src/ghost.rs".to_owned(), (stamp, [9; 32]));
+    assert!(estimated_file_hash_cache_bytes(&cache) > 0);
+    let mut buf = [0u8; 64];
+    let hit = sha256_file_with_cache(
+      Path::new("/nonexistent/path/for/stamp-hit-test"),
+      "src/ghost.rs",
+      Some(stamp),
+      &mut cache,
+      SystemTime::now(),
+      None,
+      &mut buf,
+    )?;
+    assert_eq!(hit, Some([9; 32]));
+
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    let miss_expired = sha256_file_with_cache(
+      Path::new("/nonexistent/path/for/deadline-test"),
+      "src/miss.rs",
+      None,
+      &mut cache,
+      SystemTime::now(),
+      Some(expired),
+      &mut buf,
+    )?;
+    assert_eq!(miss_expired, None);
+    Ok(())
   }
 }

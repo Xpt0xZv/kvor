@@ -3,20 +3,22 @@ use kvor_core::{
   FileEditRequest, FindSymbolItem, HunkEdit, InspectSymbolOptions, KvorError, MAX_DIAG_PATHS,
   MAX_FIND_SYMBOL_QUERY_BYTES, MAX_FIND_SYMBOL_RESULTS, MAX_HUNK_EDITS, MAX_MULTI_EDIT_FILES,
   MAX_OUTLINE_SYMBOLS, MAX_SAFE_FIX_PATHS, MAX_WAIT_READY_MS, NormalizedDiagnostic, OutlineSymbol,
-  ServerStatus, SymbolLocation, WorkspaceSession, estimate_tokens, stack_inactive_hint,
-  trace_base, untrusted_hint,
+  ServerStatus, SessionCache, SymbolLocation, WorkspaceSession, estimate_tokens,
+  stack_inactive_hint, trace_base, untrusted_hint,
 };
 use kvor_graph::{
   CodeGraph, DEFAULT_MAX_EDGE_SYMBOLS, EdgeSummary, FileCouplingEntry, FileHashCache,
   FileStatStamp, HarvestOptions, HotspotEntry, ImpactEntry, NodeSummary, SnapshotError, ego,
-  file_coupling, harvest_workspace_cached, hotspots, impact, is_racy_clean, load_snapshot,
-  snapshot_file_stamp, snapshot_path, staleness_check_cached_with_deadline,
+  estimated_file_hash_cache_bytes, file_coupling, harvest_workspace_cached, hotspots, impact,
+  is_racy_clean, load_snapshot, snapshot_file_stamp, snapshot_path,
+  staleness_check_cached_with_deadline,
 };
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const MAX_DIAG_PAYLOAD_BYTES: usize = 16_384;
@@ -29,19 +31,26 @@ const MAX_GRAPH_REFRESH_FILES: usize = 10;
 const DEFAULT_GRAPH_REFRESH_WAIT_MS: u64 = 1_500;
 const MAX_STALE_FILES_SHOWN: usize = 10;
 const MAX_GRAPH_CACHE_ENTRIES: usize = 8;
+const MIN_GRAPH_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_GRAPH_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_GRAPH_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 type GraphCacheKey = (PathBuf, kvor_core::WorkspaceId, PathBuf);
+type CachedGraphHit = (FileStatStamp, Arc<CodeGraph>, usize, Arc<Mutex<FileHashCache>>);
 
 struct CachedGraphEntry {
   snap_stamp: FileStatStamp,
   graph: Arc<CodeGraph>,
+  graph_bytes: usize,
   hash_cache: Arc<Mutex<FileHashCache>>,
+  est_bytes: usize,
   last_used: u64,
 }
 
 #[derive(Default)]
 struct GraphCache {
   entries: HashMap<GraphCacheKey, CachedGraphEntry>,
+  total_bytes: usize,
   clock: u64,
 }
 
@@ -51,42 +60,166 @@ impl GraphCache {
     self.clock
   }
 
-  fn get(&mut self, key: &GraphCacheKey) -> Option<(FileStatStamp, Arc<CodeGraph>, Arc<Mutex<FileHashCache>>)> {
+  fn get(&mut self, key: &GraphCacheKey) -> Option<CachedGraphHit> {
     let clk = self.next_clock();
     let entry = self.entries.get_mut(key)?;
     entry.last_used = clk;
-    Some((entry.snap_stamp, Arc::clone(&entry.graph), Arc::clone(&entry.hash_cache)))
+    Some((
+      entry.snap_stamp,
+      Arc::clone(&entry.graph),
+      entry.graph_bytes,
+      Arc::clone(&entry.hash_cache),
+    ))
   }
 
   fn take(&mut self, key: &GraphCacheKey) -> Option<CachedGraphEntry> {
-    self.entries.remove(key)
+    let rm = self.entries.remove(key)?;
+    self.total_bytes = self.total_bytes.saturating_sub(rm.est_bytes);
+    Some(rm)
   }
 
   fn remove(&mut self, key: &GraphCacheKey) {
-    self.entries.remove(key);
+    if let Some(rm) = self.entries.remove(key) {
+      self.total_bytes = self.total_bytes.saturating_sub(rm.est_bytes);
+    }
   }
 
-  fn upsert(
+  fn clear(&mut self) {
+    self.entries.clear();
+    self.total_bytes = 0;
+  }
+
+  fn retain_keys(&mut self, mut keep: impl FnMut(&GraphCacheKey) -> bool) {
+    let mut bytes = self.total_bytes;
+    self.entries.retain(|k, e| {
+      let ok = keep(k);
+      if !ok {
+        bytes = bytes.saturating_sub(e.est_bytes);
+      }
+      ok
+    });
+    self.total_bytes = bytes;
+  }
+
+  fn evict_lru_one(&mut self) -> bool {
+    let Some(lru_key) = self
+      .entries
+      .iter()
+      .min_by_key(|(_, e)| e.last_used)
+      .map(|(k, _)| k.clone())
+    else {
+      return false;
+    };
+    self.remove(&lru_key);
+    true
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn upsert_with_budget(
     &mut self,
     key: GraphCacheKey,
     snap_stamp: FileStatStamp,
     graph: Arc<CodeGraph>,
+    graph_bytes: usize,
     hash_cache: Arc<Mutex<FileHashCache>>,
-  ) {
-    if !self.entries.contains_key(&key)
-      && self.entries.len() >= MAX_GRAPH_CACHE_ENTRIES
-      && let Some(lru_key) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone())
-    {
-      self.entries.remove(&lru_key);
+    hc_bytes: usize,
+    max_bytes: usize,
+  ) -> bool {
+    let entry_bytes = graph_bytes.saturating_add(hc_bytes);
+    self.remove(&key);
+    if entry_bytes > max_bytes {
+      while self.total_bytes > max_bytes && self.evict_lru_one() {}
+      return false;
     }
+    while (self.entries.len() >= MAX_GRAPH_CACHE_ENTRIES
+      || self.total_bytes.saturating_add(entry_bytes) > max_bytes)
+      && self.evict_lru_one()
+    {}
     let last_used = self.next_clock();
-    self.entries.insert(key, CachedGraphEntry { snap_stamp, graph, hash_cache, last_used });
+    self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    self.entries.insert(
+      key,
+      CachedGraphEntry {
+        snap_stamp,
+        graph,
+        graph_bytes,
+        hash_cache,
+        est_bytes: entry_bytes,
+        last_used,
+      },
+    );
+    true
+  }
+
+  fn update_entry_bytes(
+    &mut self,
+    key: &GraphCacheKey,
+    hash_cache: &Arc<Mutex<FileHashCache>>,
+    new_bytes: usize,
+    max_bytes: usize,
+  ) {
+    let old_bytes = match self.entries.get(key) {
+      Some(entry) if Arc::ptr_eq(&entry.hash_cache, hash_cache) => entry.est_bytes,
+      _ => return,
+    };
+    if new_bytes == old_bytes && self.total_bytes <= max_bytes {
+      return;
+    }
+    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+    if new_bytes > max_bytes {
+      self.entries.remove(key);
+    } else if let Some(entry) = self.entries.get_mut(key) {
+      entry.est_bytes = new_bytes;
+      self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+    }
+    while self.total_bytes > max_bytes && self.evict_lru_one() {}
   }
 }
 
-fn graph_cache() -> &'static Mutex<GraphCache> {
-  static CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
-  CACHE.get_or_init(|| Mutex::new(GraphCache::default()))
+struct SessionGraphCache(Mutex<GraphCache>);
+
+impl SessionCache for SessionGraphCache {
+  fn clear(&self) {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+  }
+
+  fn evict_workspace(&self, ws: &Path) {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain_keys(|k| k.0 != ws);
+  }
+
+  fn evict_outside(&self, allowed: &kvor_core::AllowedRoots) {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain_keys(|k| allowed.contains(&k.0));
+  }
+
+  fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+    self
+  }
+}
+
+fn max_graph_cache_bytes(session: &WorkspaceSession) -> usize {
+  let raw = session.memory_budget_bytes();
+  if raw == 0 {
+    return DEFAULT_GRAPH_CACHE_BYTES;
+  }
+  let budget = usize::try_from(raw).unwrap_or(usize::MAX);
+  (budget / 4).clamp(MIN_GRAPH_CACHE_BYTES, MAX_GRAPH_CACHE_BYTES)
+}
+
+fn session_graph_cache(session: &WorkspaceSession) -> Arc<SessionGraphCache> {
+  session.session_cache(|| SessionGraphCache(Mutex::new(GraphCache::default())))
+}
+
+fn hash_cache_estimated_bytes(hash_cache: &Arc<Mutex<FileHashCache>>) -> usize {
+  let hc = hash_cache.lock().unwrap_or_else(PoisonError::into_inner);
+  estimated_file_hash_cache_bytes(&hc)
 }
 
 #[derive(Debug)]
@@ -890,12 +1023,14 @@ enum GraphLoadOutcome {
   Loaded {
     snap_stamp: Option<FileStatStamp>,
     graph: Arc<CodeGraph>,
+    graph_bytes: Option<usize>,
     hash_cache: Arc<Mutex<FileHashCache>>,
     cache_hit: bool,
   },
 }
 
 fn load_or_reuse_graph(
+  cache: &SessionGraphCache,
   ws: &Path,
   ws_id: &kvor_core::WorkspaceId,
   snap_path: &Path,
@@ -903,11 +1038,12 @@ fn load_or_reuse_graph(
   refresh: bool,
 ) -> Result<GraphLoadOutcome, CallErr> {
   let empty_or_missing = || {
-    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
+    cache.0.lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
     if refresh {
       GraphLoadOutcome::Loaded {
         snap_stamp: None,
         graph: Arc::new(CodeGraph::new()),
+        graph_bytes: None,
         hash_cache: Arc::new(Mutex::new(FileHashCache::new())),
         cache_hit: false,
       }
@@ -916,7 +1052,7 @@ fn load_or_reuse_graph(
     }
   };
   let evict_io_err = |err: SnapshotError| {
-    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
+    cache.0.lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
     CallErr::Domain(KvorError::Io(
       ws.to_path_buf(),
       std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
@@ -933,29 +1069,33 @@ fn load_or_reuse_graph(
   // On refresh, take ownership out of the cache so Arc::make_mut mutates in place when uncontended
   // and never leaves partial state in GraphCache if harvesting fails.
   let cached = {
-    let mut gc = graph_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut gc = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
     if refresh {
-      gc.take(cache_key).map(|e| (e.snap_stamp, e.graph, e.hash_cache))
+      gc.take(cache_key).map(|e| (e.snap_stamp, e.graph, e.graph_bytes, e.hash_cache))
     } else {
       gc.get(cache_key)
     }
   };
   let hash_cache = match cached {
-    Some((cached_stamp, cached_graph, cached_hashes)) if cached_stamp == disk_stamp && racy_clean => {
+    Some((cached_stamp, cached_graph, cached_graph_bytes, cached_hashes))
+      if cached_stamp == disk_stamp && racy_clean =>
+    {
       return Ok(GraphLoadOutcome::Loaded {
         snap_stamp: Some(disk_stamp),
         graph: cached_graph,
+        graph_bytes: Some(cached_graph_bytes),
         hash_cache: cached_hashes,
         cache_hit: true,
       });
     }
-    Some((_, _, cached_hashes)) => cached_hashes,
+    Some((_, _, _, cached_hashes)) => cached_hashes,
     None => Arc::new(Mutex::new(FileHashCache::new())),
   };
   match load_snapshot(snap_path, Some(ws_id)) {
     Ok(loaded) => Ok(GraphLoadOutcome::Loaded {
       snap_stamp: Some(disk_stamp),
       graph: Arc::new(loaded.graph),
+      graph_bytes: None,
       hash_cache,
       cache_hit: false,
     }),
@@ -964,8 +1104,10 @@ fn load_or_reuse_graph(
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_cached_graph(
   s: &WorkspaceSession,
+  cache: &SessionGraphCache,
   ws: &Path,
   snap_path: &Path,
   cache_key: GraphCacheKey,
@@ -990,13 +1132,22 @@ fn refresh_cached_graph(
   .map_err(|err| {
     CallErr::Domain(KvorError::Io(ws.to_path_buf(), std::io::Error::other(err.to_string())))
   })?;
+  graph_mut.shrink_for_read_only();
   let rem_stale = rep.remaining_staleness.unwrap_or_default();
-  if let Ok(new_stamp) = snapshot_file_stamp(snap_path) {
-    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).upsert(
+  if let Ok(new_stamp) = snapshot_file_stamp(snap_path)
+    && s.allowed_roots().contains(ws)
+  {
+    let graph_bytes = graph_arc.estimated_heap_bytes();
+    let hc_bytes = hash_cache_estimated_bytes(hash_cache);
+    let max_bytes = max_graph_cache_bytes(s);
+    cache.0.lock().unwrap_or_else(PoisonError::into_inner).upsert_with_budget(
       cache_key,
       new_stamp,
       Arc::clone(graph_arc),
+      graph_bytes,
       Arc::clone(hash_cache),
+      hc_bytes,
+      max_bytes,
     );
   }
   Ok((
@@ -1010,6 +1161,44 @@ fn refresh_cached_graph(
     },
     rem_stale,
   ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_cache_after_staleness(
+  s: &WorkspaceSession,
+  cache: &SessionGraphCache,
+  ws: &Path,
+  cache_key: GraphCacheKey,
+  snap_stamp_opt: Option<FileStatStamp>,
+  graph_arc: &Arc<CodeGraph>,
+  graph_bytes_opt: Option<usize>,
+  hash_cache: Arc<Mutex<FileHashCache>>,
+  cache_hit: bool,
+) {
+  let hc_bytes = hash_cache_estimated_bytes(&hash_cache);
+  let max_bytes = max_graph_cache_bytes(s);
+  if cache_hit {
+    let graph_bytes = graph_bytes_opt.unwrap_or_else(|| graph_arc.estimated_heap_bytes());
+    cache.0.lock().unwrap_or_else(PoisonError::into_inner).update_entry_bytes(
+      &cache_key,
+      &hash_cache,
+      graph_bytes.saturating_add(hc_bytes),
+      max_bytes,
+    );
+  } else if let Some(stamp) = snap_stamp_opt
+    && s.allowed_roots().contains(ws)
+  {
+    let graph_bytes = graph_arc.estimated_heap_bytes();
+    cache.0.lock().unwrap_or_else(PoisonError::into_inner).upsert_with_budget(
+      cache_key,
+      stamp,
+      Arc::clone(graph_arc),
+      graph_bytes,
+      hash_cache,
+      hc_bytes,
+      max_bytes,
+    );
+  }
 }
 
 fn explore_graph_with_state_dir(
@@ -1044,10 +1233,11 @@ fn explore_graph_with_state_dir(
   let ws_id = kvor_core::WorkspaceId::from_canonical_dir(&ws);
   let snap_path = snapshot_path(kvor_dir, &ws_id);
   let cache_key: GraphCacheKey = (ws.clone(), ws_id.clone(), snap_path.clone());
+  let cache = session_graph_cache(s);
   let protected = s.protected_state_dirs();
 
-  let (snap_stamp_opt, mut graph_arc, hash_cache, cache_hit) =
-    match load_or_reuse_graph(&ws, &ws_id, &snap_path, &cache_key, args.refresh)? {
+  let (snap_stamp_opt, mut graph_arc, graph_bytes_opt, hash_cache, cache_hit) =
+    match load_or_reuse_graph(&cache, &ws, &ws_id, &snap_path, &cache_key, args.refresh)? {
       GraphLoadOutcome::Missing => {
         return Ok(obj([
           ("mode", args.mode.as_str().into()),
@@ -1056,14 +1246,14 @@ fn explore_graph_with_state_dir(
           ("hint", "No graph cache found. Run `kvor graph build` or call explore_graph with refresh: true.".into()),
         ]));
       }
-      GraphLoadOutcome::Loaded { snap_stamp, graph, hash_cache, cache_hit } => {
-        (snap_stamp, graph, hash_cache, cache_hit)
+      GraphLoadOutcome::Loaded { snap_stamp, graph, graph_bytes, hash_cache, cache_hit } => {
+        (snap_stamp, graph, graph_bytes, hash_cache, cache_hit)
       }
     };
 
   let effective_wait_ms = args.wait_ms.unwrap_or(DEFAULT_GRAPH_REFRESH_WAIT_MS);
   let (refresh_meta, stale) = if args.refresh {
-    let (meta, rem) = refresh_cached_graph(s, &ws, &snap_path, cache_key, effective_wait_ms, &mut graph_arc, &hash_cache)?;
+    let (meta, rem) = refresh_cached_graph(s, &cache, &ws, &snap_path, cache_key, effective_wait_ms, &mut graph_arc, &hash_cache)?;
     (Some(meta), rem)
   } else {
     let stale_deadline = Some(Instant::now() + Duration::from_millis(effective_wait_ms));
@@ -1071,14 +1261,7 @@ fn explore_graph_with_state_dir(
       let mut hc = hash_cache.lock().unwrap_or_else(PoisonError::into_inner);
       staleness_check_cached_with_deadline(&graph_arc, &ws, &protected, &mut hc, stale_deadline)
     };
-    if !cache_hit && let Some(stamp) = snap_stamp_opt {
-      graph_cache().lock().unwrap_or_else(PoisonError::into_inner).upsert(
-        cache_key,
-        stamp,
-        Arc::clone(&graph_arc),
-        hash_cache,
-      );
-    }
+    sync_cache_after_staleness(s, &cache, &ws, cache_key, snap_stamp_opt, &graph_arc, graph_bytes_opt, hash_cache, cache_hit);
     (None, stale)
   };
   let stale_files: Vec<JsonValue> = stale
@@ -1092,7 +1275,7 @@ fn explore_graph_with_state_dir(
   let status = if refresh_meta
     .as_ref()
     .is_some_and(|m| !m.skipped_untrusted.is_empty())
-    && !snap_path.exists()
+    && std::fs::symlink_metadata(&snap_path).is_err()
   {
     "missing"
   } else if stale.stale_file_count == 0 && !stale.truncated {
@@ -1989,5 +2172,110 @@ mod tests {
     assert!(snapshot_path(&tkvor, &WorkspaceId::from_canonical_dir(&tws)).exists());
     tsess.shutdown();
     Ok(())
+  }
+
+  #[test]
+  fn session_graph_cache_byte_cap_isolation_root_eviction_and_shutdown_purge() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_core::{AllowedRoots, WorkspaceId, strip_windows_verbatim_prefix};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("kv-gc-iso-{}-{nanos}", std::process::id()));
+    let ws1_raw = base.join("ws1");
+    let ws2_raw = base.join("ws2");
+    fs::create_dir_all(&ws1_raw)?;
+    fs::create_dir_all(&ws2_raw)?;
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+      let ws1 = strip_windows_verbatim_prefix(&fs::canonicalize(&ws1_raw)?);
+      let ws2 = strip_windows_verbatim_prefix(&fs::canonicalize(&ws2_raw)?);
+      let spawner: Arc<kvor_core::CustomSpawner> = Arc::new(|tool, _, ext| {
+        Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() })
+      });
+      let s1 = WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, Arc::clone(&spawner), 1 << 20)?
+        .with_memory_budget_bytes(128 * 1024 * 1024);
+      let s2 = WorkspaceSession::with_spawner(AllowedRoots::new([&ws1, &ws2])?, &ws1, spawner, 1 << 20)?;
+      assert_eq!(max_graph_cache_bytes(&s1), 32 * 1024 * 1024);
+      assert_eq!(max_graph_cache_bytes(&s2), DEFAULT_GRAPH_CACHE_BYTES);
+
+      let c1 = session_graph_cache(&s1);
+      let c2 = session_graph_cache(&s2);
+      assert!(!Arc::ptr_eq(&c1, &c2));
+
+      let stamp = FileStatStamp { mtime: None, len: 1 };
+      let k1: GraphCacheKey = (ws1.clone(), WorkspaceId::from_canonical_dir(&ws1), base.join("1.kgraph"));
+      let k2: GraphCacheKey = (ws2.clone(), WorkspaceId::from_canonical_dir(&ws2), base.join("2.kgraph"));
+      let k3: GraphCacheKey = (ws2.clone(), WorkspaceId::from_canonical_dir(&ws2), base.join("3.kgraph"));
+      let empty_g = Arc::new(CodeGraph::new());
+      let empty_hc = Arc::new(Mutex::new(FileHashCache::new()));
+
+      // Byte cap evicts LRU and skips entries exceeding max_bytes.
+      {
+        let mut gc = c1.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(gc.upsert_with_budget(k1.clone(), stamp, Arc::clone(&empty_g), 60, Arc::clone(&empty_hc), 0, 100));
+        assert!(gc.upsert_with_budget(k2.clone(), stamp, Arc::clone(&empty_g), 60, Arc::clone(&empty_hc), 0, 100));
+        assert_eq!(gc.entries.len(), 1);
+        assert_eq!(gc.total_bytes, 60);
+        assert!(!gc.entries.contains_key(&k1));
+        assert!(gc.entries.contains_key(&k2));
+        assert!(!gc.upsert_with_budget(k3.clone(), stamp, Arc::clone(&empty_g), 150, Arc::clone(&empty_hc), 0, 100));
+        assert_eq!(gc.total_bytes, 60);
+        assert!(gc.upsert_with_budget(k1.clone(), stamp, Arc::clone(&empty_g), 40, Arc::clone(&empty_hc), 0, 100));
+        assert_eq!(gc.total_bytes, 100);
+        // Post-hit hash_cache growth updates est_bytes/total_bytes and evicts LRU when exceeding max_bytes.
+        gc.update_entry_bytes(&k1, &empty_hc, 70, 100);
+        assert_eq!(gc.total_bytes, 70);
+        assert!(gc.entries.contains_key(&k1));
+        assert!(!gc.entries.contains_key(&k2));
+        // Growing past max_bytes removes the oversized entry cleanly without resurrecting evicted keys.
+        gc.update_entry_bytes(&k1, &empty_hc, 120, 100);
+        assert!(gc.entries.is_empty());
+        assert_eq!(gc.total_bytes, 0);
+        // Re-seed k2/k1 for subsequent assertions.
+        assert!(gc.upsert_with_budget(k2.clone(), stamp, Arc::clone(&empty_g), 60, Arc::clone(&empty_hc), 0, 100));
+        assert!(gc.upsert_with_budget(k1.clone(), stamp, Arc::clone(&empty_g), 40, Arc::clone(&empty_hc), 0, 100));
+        assert_eq!(gc.total_bytes, 100);
+      }
+      // Session 2 cache remains isolated.
+      assert_eq!(c2.0.lock().unwrap_or_else(PoisonError::into_inner).entries.len(), 0);
+
+      // set_workspace evicts previous workspace entry.
+      let _ = s1.set_workspace(&ws2)?;
+      {
+        let gc = c1.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!gc.entries.contains_key(&k1));
+        assert!(gc.entries.contains_key(&k2));
+        assert_eq!(gc.total_bytes, 60);
+      }
+
+      // Dynamic roots eviction removes entries outside new allowed roots.
+      let dyn_s = WorkspaceSession::new(AllowedRoots::new([&ws1, &ws2])?, &ws1)?.with_dynamic_roots(true);
+      let dc = session_graph_cache(&dyn_s);
+      {
+        let mut gc = dc.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(gc.upsert_with_budget(k1.clone(), stamp, Arc::clone(&empty_g), 25, Arc::clone(&empty_hc), 0, 100));
+        assert!(gc.upsert_with_budget(k2.clone(), stamp, Arc::clone(&empty_g), 35, Arc::clone(&empty_hc), 0, 100));
+      }
+      let ws2_uri = kvor_core::path_to_file_uri(&ws2)?;
+      assert_eq!(dyn_s.update_roots_from_host(&[ws2_uri]), 1);
+      {
+        let gc = dc.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!gc.entries.contains_key(&k1));
+        assert!(gc.entries.contains_key(&k2));
+        assert_eq!(gc.total_bytes, 35);
+      }
+
+      // shutdown purges cache entries and total_bytes even if an Arc clone is still held.
+      s1.shutdown();
+      {
+        let gc = c1.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(gc.entries.is_empty());
+        assert_eq!(gc.total_bytes, 0);
+      }
+      dyn_s.shutdown();
+      s2.shutdown();
+      Ok(())
+    })();
+    let _ = fs::remove_dir_all(&base);
+    res
   }
 }

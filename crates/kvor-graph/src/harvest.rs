@@ -4,14 +4,15 @@ use crate::model::{
   CodeGraph, EdgeKind, GraphError, MAX_STRING_BYTES, NodeId, NodeKind, SymbolInput,
   filter_function_local_variables,
 };
-use crate::query::{FileHashCache, StalenessReport, sha256_file_with_cache};
+use crate::query::{FileHashCache, FileStatStamp, StalenessReport, sha256_file_with_cache};
 use crate::storage::{SnapshotError, now_unix_secs, save_snapshot, save_snapshot_reporting_compaction};
 use kvor_core::{
   AllowedRoots, CallOptions, DEFAULT_COLD_WAIT_READY_MS, IgnoreStack, KvorError, MAX_FILE_BYTES,
   MAX_WALK_DEPTH, SemanticHandleOutcome, SemanticRouteCache, ServerState, ToolId,
   ValidatedWorkspacePath, WorkspaceId, WorkspaceSession, file_uri_to_path_with_roots,
-  is_pruned_dir_name, is_secret_or_vcs_path, is_unc_or_leading_double_slash, route_path,
-  state::is_inside_protected_state_dir, strip_control_and_bidi, strip_windows_verbatim_prefix,
+  has_reserved_device_name, is_pruned_dir_name, is_secret_or_vcs_path,
+  is_unc_or_leading_double_slash, route_path, state::is_inside_protected_state_dir,
+  strip_control_and_bidi, strip_windows_verbatim_prefix,
 };
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{
@@ -38,12 +39,14 @@ const MAX_DISCOVERED_FILES: usize = crate::model::MAX_FILES;
 const MAX_ERRORS_RECORDED: usize = 64;
 const MAX_URI_CACHE_ENTRIES: usize = 65_536;
 const HASH_BUF_BYTES: usize = 64 * 1024;
+const MAX_LINE_SCAN_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct HarvestOptions {
   pub scope: Vec<PathBuf>,
   pub max_edge_symbols: usize,
   pub full: bool,
+  pub force: bool,
   pub wait_ready_ms: Option<u64>,
   pub snapshot_path: Option<PathBuf>,
   pub checkpoint_files: usize,
@@ -59,6 +62,7 @@ impl Default for HarvestOptions {
       scope: Vec::new(),
       max_edge_symbols: DEFAULT_MAX_EDGE_SYMBOLS,
       full: false,
+      force: false,
       wait_ready_ms: None,
       snapshot_path: None,
       checkpoint_files: DEFAULT_CHECKPOINT_FILES,
@@ -135,6 +139,7 @@ impl HarvestReport {
 pub(crate) struct DiscoveredFile {
   pub rel_slash: String,
   pub path: PathBuf,
+  pub stat_stamp: Option<FileStatStamp>,
 }
 
 enum WalkStep {
@@ -197,6 +202,7 @@ pub(crate) fn discover_workspace_files_bounded(
           let name = entry.file_name();
           let name_lossy = name.to_string_lossy();
           let clean_path = strip_windows_verbatim_prefix(&entry.path());
+          if has_reserved_device_name(&clean_path) { continue; }
           if ft.is_dir() {
             if !is_pruned_dir_name(&name_lossy)
               && clean_path.starts_with(ws)
@@ -220,9 +226,13 @@ pub(crate) fn discover_workspace_files_bounded(
           }
           let Ok(meta) = entry.metadata() else { continue };
           if !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
+          let stat_stamp = Some(FileStatStamp {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+          });
           let Some(rel_slash) = path_to_rel_slash(ws, &clean_path) else { continue };
           if !crate::model::is_valid_rel_path(&rel_slash) { continue; }
-          out.push(DiscoveredFile { rel_slash, path: clean_path });
+          out.push(DiscoveredFile { rel_slash, path: clean_path, stat_stamp });
         }
         if truncated { break; }
         // Push subdirs in reverse lexical order for deterministic DFS traversal.
@@ -269,6 +279,13 @@ pub(crate) fn sha256_file_with_meta(
   }
   let mut file = File::open(path)?;
   let open_meta = file.metadata()?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    if (link_meta.dev(), link_meta.ino()) != (open_meta.dev(), open_meta.ino()) {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "file replaced while opening"));
+    }
+  }
   if !open_meta.is_file() || open_meta.len() > MAX_FILE_BYTES {
     return Err(io::Error::new(io::ErrorKind::InvalidData, "file changed or too large"));
   }
@@ -297,6 +314,9 @@ fn normalize_scopes(ws: &Path, scopes: &[PathBuf]) -> Option<Vec<String>> {
   }
   let mut out = Vec::with_capacity(scopes.len());
   for raw in scopes {
+    if has_reserved_device_name(raw) {
+      continue;
+    }
     let abs = if raw.is_absolute() {
       strip_windows_verbatim_prefix(raw)
     } else {
@@ -449,6 +469,7 @@ fn resolve_symbol_lsp_pos(
   start_col: u32,
   end_line: u32,
 ) -> LspPosition {
+  let mut window_capped = false;
   if !name.is_empty() && start_line >= 1 {
     let is_python = lang == "python";
     let nested_block_comments = lang == "rust";
@@ -464,7 +485,23 @@ fn resolve_symbol_lsp_pos(
         break;
       };
       let raw_line = &text[ls..le];
-      let mut rest = raw_line;
+      let mut col_start = if line_1b == start_line && start_col > 1 {
+        (start_col.saturating_sub(1) as usize).min(raw_line.len())
+      } else {
+        0
+      };
+      while col_start > 0 && !raw_line.is_char_boundary(col_start) {
+        col_start -= 1;
+      }
+      let mut col_end = col_start.saturating_add(MAX_LINE_SCAN_BYTES).min(raw_line.len());
+      while col_end > col_start && !raw_line.is_char_boundary(col_end) {
+        col_end -= 1;
+      }
+      if col_start > 0 || col_end < raw_line.len() {
+        window_capped = true;
+      }
+      let window = &raw_line[col_start..col_end];
+      let mut rest = window;
 
       loop {
         if attr_bracket_depth > 0 {
@@ -527,12 +564,13 @@ fn resolve_symbol_lsp_pos(
         continue;
       }
       if let Some(rel) = first_ident_hit(rest, name) {
-        let rest_start = ls + (raw_line.len() - rest.len());
+        let rest_start = ls + col_start + (window.len() - rest.len());
         return buf.byte_offset_to_lsp(rest_start + rel, enc);
       }
     }
   }
-  if !name.is_empty()
+  if !window_capped
+    && !name.is_empty()
     && let Some(line_1b) = OneBasedLine::new(start_line)
     && let Ok(anc) = (SymbolAnchor {
       line: line_1b,
@@ -664,6 +702,54 @@ fn tool_not_ready(sem: &kvor_core::SemanticFileHandle) -> bool {
     || sem.handle.has_active_progress()
 }
 
+fn record_unvisited_staleness(
+  graph: &CodeGraph,
+  unvisited: &[DiscoveredFile],
+  rem_added: &mut Vec<String>,
+  rem_stale: &mut Vec<String>,
+) {
+  for df in unvisited {
+    if graph.file_id_by_path(&df.rel_slash).is_none() {
+      rem_added.push(df.rel_slash.clone());
+    } else {
+      rem_stale.push(df.rel_slash.clone());
+    }
+  }
+}
+
+fn try_with_compact_retry<T>(
+  graph: &mut CodeGraph,
+  mut op: impl FnMut(&mut CodeGraph) -> Result<T, GraphError>,
+) -> Result<T, GraphError> {
+  match op(graph) {
+    Err(GraphError::LimitExceeded(_)) if graph.has_tombstones() => {
+      graph.compact();
+      op(graph)
+    }
+    other => other,
+  }
+}
+
+fn collect_file_symbols(
+  graph: &CodeGraph,
+  file_id: NodeId,
+) -> Vec<(NodeId, NodeKind, String, u32, u32, u32)> {
+  graph
+    .symbols_in_file(file_id)
+    .filter_map(|sid| {
+      let n = graph.node(sid)?;
+      Some((
+        sid,
+        n.kind,
+        graph.str_of(n.name).to_owned(),
+        n.start_line,
+        n.start_col,
+        n.end_line,
+      ))
+    })
+    .collect()
+}
+
 /// Runs two-tier incremental harvesting against `session` and updates `graph` in place.
 ///
 /// # Errors
@@ -744,17 +830,26 @@ pub fn harvest_workspace_cached(
       report.capped = true;
       stop_tier2 = true;
       rem_truncated = true;
-      for unvisited in &discovered[idx..] {
-        if graph.file_id_by_path(&unvisited.rel_slash).is_none() {
-          rem_added.push(unvisited.rel_slash.clone());
-        } else {
-          rem_stale.push(unvisited.rel_slash.clone());
-        }
-      }
+      record_unvisited_staleness(graph, &discovered[idx..], &mut rem_added, &mut rem_stale);
       break;
     }
-    let sha = match sha256_file_with_cache(&df.path, &df.rel_slash, hash_cache, now_sys, &mut hash_buf) {
-      Ok(s) => s,
+    let sha = match sha256_file_with_cache(
+      &df.path,
+      &df.rel_slash,
+      df.stat_stamp,
+      hash_cache,
+      now_sys,
+      opts.deadline,
+      &mut hash_buf,
+    ) {
+      Ok(Some(s)) => s,
+      Ok(None) => {
+        report.capped = true;
+        stop_tier2 = true;
+        rem_truncated = true;
+        record_unvisited_staleness(graph, &discovered[idx..], &mut rem_added, &mut rem_stale);
+        break;
+      }
       Err(e) => {
         hash_cache.remove(&df.rel_slash);
         rem_stale.push(df.rel_slash.clone());
@@ -835,12 +930,20 @@ pub fn harvest_workspace_cached(
             if let Some(fid) = existing_id {
               graph.invalidate_file(fid);
             }
-            match graph.add_file(&df.rel_slash, sha, sem.spec.lang, false) {
-              Ok(file_id) => {
+            match try_with_compact_retry(graph, |g| g.add_file(&df.rel_slash, sha, sem.spec.lang, false)) {
+              Ok(mut file_id) => {
                 updated_in_graph = true;
                 let mut sym_limit_hit = false;
                 for sym in &filtered {
-                  if let Err(err) = graph.add_symbol(file_id, sym) {
+                  let mut sym_res = graph.add_symbol(file_id, sym);
+                  if matches!(sym_res, Err(GraphError::LimitExceeded(_))) && graph.has_tombstones() {
+                    graph.compact();
+                    if let Some(refreshed_fid) = graph.file_id_by_path(&df.rel_slash) {
+                      file_id = refreshed_fid;
+                      sym_res = graph.add_symbol(file_id, sym);
+                    }
+                  }
+                  if let Err(err) = sym_res {
                     if matches!(err, GraphError::LimitExceeded(_)) {
                       report.capped = true;
                       sym_limit_hit = true;
@@ -929,23 +1032,10 @@ pub fn harvest_workspace_cached(
       }
       dirty_handled.insert(rel_path.clone());
     }
-    let Some(file_id) = graph.file_id_by_path(rel_path) else {
+    let Some(mut file_id) = graph.file_id_by_path(rel_path) else {
       continue;
     };
-    let symbols: Vec<(NodeId, NodeKind, String, u32, u32, u32)> = graph
-      .symbols_in_file(file_id)
-      .filter_map(|sid| {
-        let n = graph.node(sid)?;
-        Some((
-          sid,
-          n.kind,
-          graph.str_of(n.name).to_owned(),
-          n.start_line,
-          n.start_col,
-          n.end_line,
-        ))
-      })
-      .collect();
+    let mut symbols = collect_file_symbols(graph, file_id);
 
     if symbols.is_empty() {
       graph.set_file_hydrated(file_id, true);
@@ -991,17 +1081,46 @@ pub fn harvest_workspace_cached(
               false
             } else {
               report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
-              let ok = hydrate_file_symbols(
-                &sem,
-                file_id,
-                &symbols,
-                graph,
-                &mut uri_resolver,
-                opts,
-                max_edge_symbols,
-                &mut report,
-                &mut stop_tier2,
-              );
+              let mut start_sym_idx = 0usize;
+              let mut compact_retried = false;
+              let mut acc_complete = true;
+              let ok = loop {
+                match hydrate_file_symbols(
+                  &sem,
+                  file_id,
+                  &symbols,
+                  start_sym_idx,
+                  acc_complete,
+                  graph,
+                  &mut uri_resolver,
+                  opts,
+                  max_edge_symbols,
+                  &mut report,
+                  &mut stop_tier2,
+                ) {
+                  HydrateOutcome::Complete => break true,
+                  HydrateOutcome::Incomplete => break false,
+                  HydrateOutcome::CompactAndRetry { at_sym_idx, complete_so_far }
+                    if !compact_retried && graph.has_tombstones() =>
+                  {
+                    compact_retried = true;
+                    acc_complete = complete_so_far;
+                    start_sym_idx = at_sym_idx;
+                    graph.compact();
+                    uri_resolver.clear_cache();
+                    let Some(new_fid) = graph.file_id_by_path(rel_path) else {
+                      break false;
+                    };
+                    file_id = new_fid;
+                    symbols = collect_file_symbols(graph, file_id);
+                  }
+                  HydrateOutcome::CompactAndRetry { .. } => {
+                    report.capped = true;
+                    stop_tier2 = true;
+                    break false;
+                  }
+                }
+              };
               if !ok && tool_not_ready(&sem) {
                 tier2_indexing_routes.insert(route_key);
               }
@@ -1081,14 +1200,21 @@ pub fn harvest_workspace_cached(
   report.total_edges = graph.edge_count();
 
   if let Some(snap_path) = opts.snapshot_path.as_deref() {
+    let snap_meta = fs::symlink_metadata(snap_path).ok();
+    let snap_present = snap_meta.is_some();
+    let snap_is_symlink = snap_meta.is_some_and(|m| m.file_type().is_symlink());
     let skip_empty_untrusted =
-      !snap_path.exists() && graph.file_count() == 0 && !report.skipped_untrusted.is_empty();
+      !snap_present && graph.file_count() == 0 && !report.skipped_untrusted.is_empty();
+    let force_purge_empty =
+      opts.force && report.skipped_untrusted.is_empty() && snap_present;
     let changed = report.added_files > 0
       || report.modified_files > 0
       || report.deleted_files > 0
       || report.hydrated_files > 0
       || graph.has_tombstones()
-      || !snap_path.exists();
+      || !snap_present
+      || snap_is_symlink
+      || force_purge_empty;
     if changed && !skip_empty_untrusted {
       save_snapshot(snap_path, &ws_id, graph, now_unix_secs())?;
       report.checkpoints_written += 1;
@@ -1203,37 +1329,106 @@ fn record_reference_edges(
   result
 }
 
+enum HydrateOutcome {
+  Complete,
+  Incomplete,
+  CompactAndRetry { at_sym_idx: usize, complete_so_far: bool },
+}
+
+enum CallHierarchyOutcome {
+  Used { complete: bool },
+  FallbackToRefs,
+  LimitHit,
+  DeadlineHit,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_hydrate_call_hierarchy(
+  sem: &kvor_core::SemanticFileHandle,
+  file_id: NodeId,
+  sym_id: NodeId,
+  name: &str,
+  pos: LspPosition,
+  graph: &mut CodeGraph,
+  uri_resolver: &mut UriResolver<'_>,
+  deadline: Option<Instant>,
+  report: &mut HarvestReport,
+) -> CallHierarchyOutcome {
+  let uri = sem.vp.file_uri();
+  let deadline_hit = || deadline.is_some_and(|at| Instant::now() >= at);
+  let item = match sem.handle.prepare_call_hierarchy(uri, pos) {
+    Ok(Some(Some(item))) => item,
+    Ok(Some(None) | None) => return CallHierarchyOutcome::FallbackToRefs,
+    Err(err) => {
+      report.push_error(&format!("{name}: prepareCallHierarchy failed ({err})"));
+      return CallHierarchyOutcome::Used { complete: false };
+    }
+  };
+  if deadline_hit() {
+    return CallHierarchyOutcome::DeadlineHit;
+  }
+  // Evaluate outgoing calls first; skip incoming calls on Err or Ok(None).
+  let outgoing = match sem.handle.outgoing_calls_for_item(item.clone()) {
+    Ok(Some(outgoing)) => outgoing,
+    Ok(None) => return CallHierarchyOutcome::FallbackToRefs,
+    Err(err) => {
+      report.push_error(&format!("{name}: callHierarchy failed ({err})"));
+      return CallHierarchyOutcome::Used { complete: false };
+    }
+  };
+  if deadline_hit() {
+    return CallHierarchyOutcome::DeadlineHit;
+  }
+  match sem.handle.incoming_calls_for_item(item) {
+    Ok(Some(incoming)) => {
+      match record_call_hierarchy_edges(sym_id, file_id, outgoing, incoming, graph, uri_resolver, report) {
+        EdgeRecordResult::Ok => CallHierarchyOutcome::Used { complete: true },
+        EdgeRecordResult::Err => CallHierarchyOutcome::Used { complete: false },
+        EdgeRecordResult::LimitHit => CallHierarchyOutcome::LimitHit,
+      }
+    }
+    Ok(None) => CallHierarchyOutcome::FallbackToRefs,
+    Err(err) => {
+      report.push_error(&format!("{name}: callHierarchy failed ({err})"));
+      CallHierarchyOutcome::Used { complete: false }
+    }
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hydrate_file_symbols(
   sem: &kvor_core::SemanticFileHandle,
   file_id: NodeId,
   symbols: &[(NodeId, NodeKind, String, u32, u32, u32)],
+  start_sym_idx: usize,
+  initial_complete: bool,
   graph: &mut CodeGraph,
   uri_resolver: &mut UriResolver<'_>,
   opts: &HarvestOptions,
   max_edge_symbols: usize,
   report: &mut HarvestReport,
   stop_tier2: &mut bool,
-) -> bool {
+) -> HydrateOutcome {
   let uri = sem.vp.file_uri();
   let enc = sem.caps.position_encoding;
+  let deadline_hit = || opts.deadline.is_some_and(|at| Instant::now() >= at);
   if tool_not_ready(sem) {
     report.push_error(&format!(
       "{}: {} is still indexing (not ready); edges not cached",
       sem.vp.rel_slash(),
       sem.tool.bin_name()
     ));
-    return false;
+    return HydrateOutcome::Incomplete;
   }
-  let mut file_complete = true;
+  let mut file_complete = initial_complete;
 
-  for (sym_id, kind, name, start_line, start_col, end_line) in symbols {
-    if opts.deadline.is_some_and(|at| Instant::now() >= at)
-      || (!opts.full && report.hydrated_symbols >= max_edge_symbols)
-    {
+  for (sym_idx, (sym_id, kind, name, start_line, start_col, end_line)) in
+    symbols.iter().enumerate().skip(start_sym_idx)
+  {
+    if deadline_hit() || (!opts.full && report.hydrated_symbols >= max_edge_symbols) {
       report.capped = true;
       *stop_tier2 = true;
-      return false;
+      return HydrateOutcome::Incomplete;
     }
     let pos = resolve_symbol_lsp_pos(
       &sem.buffer,
@@ -1247,49 +1442,52 @@ fn hydrate_file_symbols(
     let mut used_call_hierarchy = false;
 
     if *kind == NodeKind::Function && sem.caps.call_hierarchy_provider {
-      match sem.handle.prepare_call_hierarchy(uri, pos) {
-        Ok(Some(Some(item))) => match (
-          sem.handle.outgoing_calls_for_item(item.clone()),
-          sem.handle.incoming_calls_for_item(item),
-        ) {
-          (Ok(Some(outgoing)), Ok(Some(incoming))) => {
-            used_call_hierarchy = true;
-            match record_call_hierarchy_edges(*sym_id, file_id, outgoing, incoming, graph, uri_resolver, report) {
-              EdgeRecordResult::Ok => {}
-              EdgeRecordResult::Err => file_complete = false,
-              EdgeRecordResult::LimitHit => {
-                report.capped = true;
-                *stop_tier2 = true;
-                return false;
-              }
-            }
-          }
-          (Ok(None), _) | (_, Ok(None)) => {}
-          (Err(err), _) | (_, Err(err)) => {
-            report.push_error(&format!("{name}: callHierarchy failed ({err})"));
-            file_complete = false;
-            used_call_hierarchy = true;
-          }
-        },
-        Ok(Some(None) | None) => {}
-        Err(err) => {
-          report.push_error(&format!("{name}: prepareCallHierarchy failed ({err})"));
-          file_complete = false;
+      match try_hydrate_call_hierarchy(
+        sem,
+        file_id,
+        *sym_id,
+        name,
+        pos,
+        graph,
+        uri_resolver,
+        opts.deadline,
+        report,
+      ) {
+        CallHierarchyOutcome::Used { complete } => {
           used_call_hierarchy = true;
+          file_complete &= complete;
+        }
+        CallHierarchyOutcome::FallbackToRefs => {}
+        CallHierarchyOutcome::LimitHit => {
+          return HydrateOutcome::CompactAndRetry {
+            at_sym_idx: sym_idx,
+            complete_so_far: file_complete,
+          };
+        }
+        CallHierarchyOutcome::DeadlineHit => {
+          report.capped = true;
+          *stop_tier2 = true;
+          return HydrateOutcome::Incomplete;
         }
       }
     }
 
     if !used_call_hierarchy && sem.caps.references_provider {
+      if deadline_hit() {
+        report.capped = true;
+        *stop_tier2 = true;
+        return HydrateOutcome::Incomplete;
+      }
       match sem.handle.references(uri, pos) {
         Ok(locs) => {
           match record_reference_edges(*sym_id, file_id, sem, locs, graph, uri_resolver, report) {
             EdgeRecordResult::Ok => {}
             EdgeRecordResult::Err => file_complete = false,
             EdgeRecordResult::LimitHit => {
-              report.capped = true;
-              *stop_tier2 = true;
-              return false;
+              return HydrateOutcome::CompactAndRetry {
+                at_sym_idx: sym_idx,
+                complete_so_far: file_complete,
+              };
             }
           }
         }
@@ -1309,10 +1507,10 @@ fn hydrate_file_symbols(
       sem.vp.rel_slash(),
       sem.tool.bin_name()
     ));
-    return false;
+    return HydrateOutcome::Incomplete;
   }
 
-  file_complete
+  if file_complete { HydrateOutcome::Complete } else { HydrateOutcome::Incomplete }
 }
 
 #[cfg(test)]
@@ -2700,6 +2898,208 @@ pub fn attr_fn() {}
     )?;
     assert_eq!(rep.hydrated_files, 2);
     assert_eq!(rep.checkpoints_written, 1, "only final snapshot should write before checkpoint_interval elapses");
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn resolve_symbol_lsp_pos_uses_bounded_window_from_start_col() {
+    let prefix = "x".repeat(20_000);
+    let mid_gap = "y".repeat(20_000);
+    let src = format!("{prefix};function target(){{}} {mid_gap} function far(){{}}");
+    let buf = TextBuffer::from_string(src);
+    let start_col = u32::try_from(prefix.len() + 2).unwrap_or(1);
+    let found = resolve_symbol_lsp_pos(&buf, PositionEncoding::Utf8, "javascript", "target", 1, start_col, 1);
+    assert_eq!(found.line, 0);
+    assert_eq!(found.character, u32::try_from(prefix.len() + 10).unwrap_or(0));
+    // `far` lies beyond the 16 KiB window from start_col so fallback returns `start_col` without full scan.
+    let miss = resolve_symbol_lsp_pos(&buf, PositionEncoding::Utf8, "javascript", "far", 1, start_col, 1);
+    assert_eq!(miss.line, 0);
+    assert_eq!(miss.character, start_col - 1);
+  }
+
+  #[test]
+  fn normalize_scopes_rejects_reserved_device_names() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("scope-dev")?;
+    let ws = tmp.0.join("repo");
+    fs::create_dir_all(ws.join("src"))?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+    for dev in ["CON", "src/nul.rs", "src/com1", "aux.txt"] {
+      let res = normalize_scopes(&canon_ws, &[PathBuf::from(dev)]);
+      assert!(res.is_some_and(|s| s.is_empty()), "expected reject for {dev}");
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn outgoing_calls_error_short_circuits_incoming_calls() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("short-ch")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"sc\"\nversion = \"0.1.0\"\n")?;
+    let file_a = ws_raw.join("src/a.rs");
+    fs::write(&file_a, "pub fn alpha() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let canon_a = strip_windows_verbatim_prefix(&fs::canonicalize(&file_a)?);
+    let uri_a = path_to_file_uri(&canon_a)?;
+    let called_incoming = Arc::new(AtomicBool::new(false));
+    let inc_flag = Arc::clone(&called_incoming);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+      if tool != kvor_core::ToolId::RustAnalyzer {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+      }
+      let (c2s_tx, c2s_rx) = mpsc::channel();
+      let (s2c_tx, s2c_rx) = mpsc::channel();
+      let ua = uri_a.clone();
+      let inc_c = Arc::clone(&inc_flag);
+      thread::spawn(move || -> Result<(), FrameError> {
+        let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+        let mut sw = BufWriter::new(ChW(s2c_tx));
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+          let Some(method) = msg.get("method").and_then(JsonValue::as_str) else { continue };
+          let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+          match method {
+            "initialize" => {
+              let caps = obj([
+                ("positionEncoding", "utf-8".into()),
+                ("documentSymbolProvider", true.into()),
+                ("callHierarchyProvider", true.into()),
+                ("referencesProvider", true.into()),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+            }
+            "textDocument/documentSymbol" => {
+              let syms = JsonValue::Array(vec![obj([
+                ("name", "alpha".into()),
+                ("kind", 12u32.into()),
+                ("range", range_json(0, 0, 0, 17)),
+                ("selectionRange", range_json(0, 7, 0, 12)),
+              ])]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+            }
+            "textDocument/prepareCallHierarchy" => {
+              let item = obj([
+                ("name", "alpha".into()),
+                ("kind", 12u32.into()),
+                ("uri", ua.as_str().into()),
+                ("range", range_json(0, 0, 0, 17)),
+                ("selectionRange", range_json(0, 7, 0, 12)),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![item])), &mut wb)?;
+            }
+            "callHierarchy/outgoingCalls" => {
+              let err = obj([
+                ("jsonrpc", "2.0".into()),
+                ("id", id),
+                ("error", obj([("code", (-32603i64).into()), ("message", "boom".into())])),
+              ]);
+              write_content_length_frame(&mut sw, &err, &mut wb)?;
+            }
+            "callHierarchy/incomingCalls" => {
+              inc_c.store(true, Ordering::SeqCst);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+            }
+            "shutdown" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+              break;
+            }
+            _ => {}
+          }
+        }
+        Ok(())
+      });
+      let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+      let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+      LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx))
+        .map_err(KvorError::Lsp)
+    });
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+    let mut graph = CodeGraph::new();
+    let rep = harvest_workspace(&session, &canon_ws, &mut graph, &HarvestOptions::default())?;
+    assert!(!called_incoming.load(Ordering::SeqCst), "incomingCalls must be skipped after outgoingCalls error");
+    assert_eq!(rep.dirty_files_remaining, 1);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn try_with_compact_retry_compacts_tombstones_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut g = CodeGraph::new();
+    let fa = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    assert!(g.invalidate_file(fa));
+    assert!(g.has_tombstones());
+    let mut attempts = 0usize;
+    let out = try_with_compact_retry(&mut g, |gr| {
+      attempts += 1;
+      if attempts == 1 {
+        Err(GraphError::LimitExceeded("MAX_NODES"))
+      } else {
+        assert!(!gr.has_tombstones());
+        Ok(42usize)
+      }
+    })?;
+    assert_eq!(out, 42);
+    assert_eq!(attempts, 2);
+
+    // Without tombstones, LimitExceeded is returned immediately without retry.
+    let mut no_retry_attempts = 0usize;
+    let err = try_with_compact_retry(&mut g, |_| {
+      no_retry_attempts += 1;
+      Err::<(), _>(GraphError::LimitExceeded("MAX_NODES"))
+    });
+    assert!(matches!(err, Err(GraphError::LimitExceeded("MAX_NODES"))));
+    assert_eq!(no_retry_attempts, 1);
+    Ok(())
+  }
+
+  #[test]
+  fn force_overwrites_existing_snapshot_when_all_files_deleted() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("force-purge")?;
+    let ws_raw = tmp.0.join("repo");
+    let kvor_dir = tmp.0.join("kvor");
+    fs::create_dir_all(&ws_raw)?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+    let snap_path = crate::storage::snapshot_path(&kvor_dir, &ws_id);
+
+    let mut old_graph = CodeGraph::new();
+    old_graph.add_file("src/deleted.rs", [1; 32], "rust", true)?;
+    save_snapshot(&snap_path, &ws_id, &mut old_graph, 1)?;
+    assert_eq!(crate::storage::load_snapshot(&snap_path, Some(&ws_id))?.graph.file_count(), 1);
+
+    let spawner: Arc<CustomSpawner> = Arc::new(|tool, _, ext| {
+      Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() })
+    });
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    // force: true purges stale snapshot even when discovered_files == 0.
+    let mut fresh = CodeGraph::new();
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut fresh,
+      &HarvestOptions {
+        force: true,
+        snapshot_path: Some(snap_path.clone()),
+        ..HarvestOptions::default()
+      },
+    )?;
+    assert_eq!(rep.discovered_files, 0);
+    assert_eq!(rep.checkpoints_written, 1);
+    assert_eq!(crate::storage::load_snapshot(&snap_path, Some(&ws_id))?.graph.file_count(), 0);
     session.shutdown();
     Ok(())
   }

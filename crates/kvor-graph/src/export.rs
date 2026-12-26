@@ -4,7 +4,7 @@ use crate::model::CodeGraph;
 use crate::query::{ego, file_coupling, hotspots, impact};
 use kvor_core::strip_control_and_bidi;
 use kvor_json::{JsonValue, obj, to_json_string};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::{self, Write as _};
 
 pub const DEFAULT_MAX_EXPORT_NODES: usize = 150;
@@ -143,9 +143,10 @@ pub fn escape_mermaid_label(raw: &str) -> String {
       '}' => out.push_str("#125;"),
       '|' => out.push_str("#124;"),
       '#' => out.push_str("#35;"),
+      '%' => out.push_str("#37;"),
       ';' => out.push_str("#59;"),
       '`' => out.push_str("#96;"),
-      '\r' | '\n' => out.push(' '),
+      '\r' | '\n' | '\u{2028}' | '\u{2029}' => out.push(' '),
       _ => out.push(ch),
     }
   }
@@ -172,7 +173,7 @@ pub fn escape_dot_label(raw: &str) -> String {
       '|' => out.push_str("\\|"),
       '#' => out.push_str("&#35;"),
       ';' => out.push_str("&#59;"),
-      '\r' | '\n' => out.push(' '),
+      '\r' | '\n' | '\u{2028}' | '\u{2029}' => out.push(' '),
       _ => out.push(ch),
     }
   }
@@ -225,16 +226,15 @@ fn build_coupling_render(graph: &CodeGraph, max_nodes: usize) -> (Vec<RenderNode
 }
 
 fn build_hotspots_render(graph: &CodeGraph, max_nodes: usize) -> (Vec<RenderNode>, Vec<RenderEdge>, bool) {
+  let max_edges = crate::query::edge_cap_for_nodes(max_nodes);
   let all = hotspots(graph, max_nodes.saturating_add(1));
-  let truncated = all.len() > max_nodes;
+  let mut truncated = all.len() > max_nodes;
   let kept: Vec<_> = all.into_iter().take(max_nodes).collect();
   let mut id_by_node: BTreeMap<crate::model::NodeId, usize> = BTreeMap::new();
-  let mut kept_set: BTreeSet<crate::model::NodeId> = BTreeSet::new();
   let mut nodes = Vec::with_capacity(kept.len());
   for h in &kept {
     let id = nodes.len();
     id_by_node.insert(h.node.id, id);
-    kept_set.insert(h.node.id);
     nodes.push(RenderNode {
       id,
       label: format!("{} ({})", h.node.name, h.node.file),
@@ -243,24 +243,51 @@ fn build_hotspots_render(graph: &CodeGraph, max_nodes: usize) -> (Vec<RenderNode
     });
   }
   let mut edges = Vec::new();
-  for &nid in &kept_set {
-    let Some(&from_id) = id_by_node.get(&nid) else { continue };
-    for (_, e) in graph.out_edges_of(nid) {
+  let mut edge_truncated = false;
+  for (from_id, h) in kept.iter().enumerate() {
+    let remaining = max_edges.saturating_sub(edges.len());
+    if remaining == 0 {
+      if graph
+        .out_edges_of(h.node.id)
+        .any(|(_, e)| e.kind != crate::model::EdgeKind::Defines && id_by_node.contains_key(&e.to))
+      {
+        edge_truncated = true;
+        break;
+      }
+      continue;
+    }
+    let mut node_heap: BinaryHeap<(usize, &'static str, u32)> = BinaryHeap::new();
+    for (_, e) in graph.out_edges_of(h.node.id) {
       if e.kind == crate::model::EdgeKind::Defines {
         continue;
       }
       if let Some(&to_id) = id_by_node.get(&e.to) {
-        edges.push(RenderEdge {
-          from: from_id,
-          to: to_id,
-          label: format!("{} ({})", e.kind.as_str(), e.kind.site_count()),
-          kind: e.kind.as_str().to_owned(),
-          weight: u64::from(e.kind.site_count()),
-        });
+        let cand = (to_id, e.kind.as_str(), e.kind.site_count());
+        if node_heap.len() < remaining {
+          node_heap.push(cand);
+        } else {
+          edge_truncated = true;
+          if node_heap.peek().is_some_and(|top| cand < *top) {
+            let _ = node_heap.pop();
+            node_heap.push(cand);
+          }
+        }
       }
     }
+    for (to_id, kind, site_count) in node_heap.into_sorted_vec() {
+      edges.push(RenderEdge {
+        from: from_id,
+        to: to_id,
+        label: format!("{kind} ({site_count})"),
+        kind: kind.to_owned(),
+        weight: u64::from(site_count),
+      });
+    }
+    if edge_truncated {
+      break;
+    }
   }
-  edges.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)).then_with(|| a.kind.cmp(&b.kind)));
+  truncated |= edge_truncated;
   (nodes, edges, truncated)
 }
 
@@ -540,6 +567,57 @@ mod tests {
     assert_eq!(out1, out2);
     let parsed = kvor_json::parse_json(&out1)?;
     assert_eq!(parsed.get("node_count").and_then(JsonValue::as_u64), Some(150));
+    assert_eq!(parsed.get("truncated").and_then(JsonValue::as_bool), Some(true));
+    Ok(())
+  }
+
+  #[test]
+  fn escapes_percent_and_unicode_line_separators() {
+    let m = escape_mermaid_label("a%b\u{2028}c\u{2029}d");
+    assert_eq!(m, "a#37;b c d");
+    let d = escape_dot_label("a\u{2028}b\u{2029}c");
+    assert_eq!(d, "a b c");
+  }
+
+  #[test]
+  fn hotspots_export_enforces_deterministic_edge_cap() -> Result<(), Box<dyn std::error::Error>> {
+    let mut g = CodeGraph::new();
+    let f = g.add_file("src/dense.rs", [1; 32], "rust", true)?;
+    let mut syms = Vec::new();
+    for i in 0..20u32 {
+      syms.push(g.add_symbol(
+        f,
+        &SymbolInput {
+          kind: NodeKind::Function,
+          name: format!("fn_{i:02}"),
+          container: None,
+          start_line: i + 1,
+          start_col: 1,
+          end_line: i + 1,
+          end_col: 10,
+          lang: "rust".to_owned(),
+        },
+      )?);
+    }
+    // 20 * 19 = 380 directed Calls edges > max_nodes(20) * 16 = 320.
+    for (i, &from) in syms.iter().enumerate() {
+      for (j, &to) in syms.iter().enumerate() {
+        if i != j {
+          g.add_edge(from, to, EdgeKind::Calls { site_count: 1 }, f)?;
+        }
+      }
+    }
+    let opts = ExportOptions {
+      format: ExportFormat::Json,
+      mode: ExportMode::Hotspots,
+      max_nodes: 20,
+      ..ExportOptions::default()
+    };
+    let out1 = export_graph(&g, &opts)?;
+    let out2 = export_graph(&g, &opts)?;
+    assert_eq!(out1, out2);
+    let parsed = kvor_json::parse_json(&out1)?;
+    assert_eq!(parsed.get("edge_count").and_then(JsonValue::as_u64), Some(320));
     assert_eq!(parsed.get("truncated").and_then(JsonValue::as_bool), Some(true));
     Ok(())
   }

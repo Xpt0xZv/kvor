@@ -2137,6 +2137,7 @@ fn run_graph_build(args: GraphBuildArgs) -> ExitCode {
     scope: args.scope,
     max_edge_symbols: args.max_edge_symbols,
     full: args.full,
+    force: args.force,
     wait_ready_ms: Some(args.wait_ready_secs.saturating_mul(1000)),
     snapshot_path: Some(snap_path.clone()),
     emit_progress: args.full && !args.json,
@@ -2151,10 +2152,25 @@ fn run_graph_build(args: GraphBuildArgs) -> ExitCode {
   }
 }
 
+fn is_windows_drive_relative(path: &Path) -> bool {
+  let mut comps = path.components();
+  if matches!(comps.next(), Some(std::path::Component::Prefix(_)))
+    && !matches!(comps.next(), Some(std::path::Component::RootDir))
+  {
+    return true;
+  }
+  let raw = path.as_os_str().to_string_lossy();
+  let b = raw.as_bytes();
+  b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
 fn write_export_file_atomic(target: &Path, bytes: &[u8], protected: &[PathBuf]) -> Result<(), String> {
   let raw_str = target.as_os_str().to_string_lossy();
   if raw_str.is_empty() || raw_str.contains('\0') || raw_str.ends_with(['/', '\\']) {
     return Err("invalid --out path".into());
+  }
+  if is_windows_drive_relative(target) {
+    return Err("Windows drive-relative paths rejected for --out".into());
   }
   if has_reserved_device_name(target) {
     return Err("reserved device name or ADS rejected for --out".into());
@@ -2182,6 +2198,9 @@ fn write_export_file_atomic(target: &Path, bytes: &[u8], protected: &[PathBuf]) 
   let canon_parent = kvor_core::strip_windows_verbatim_prefix(
     &fs::canonicalize(parent).map_err(|e| format!("--out parent canonicalize failed: {}", e.kind()))?,
   );
+  if kvor_core::is_unc_or_leading_double_slash(&canon_parent) {
+    return Err("UNC or leading double-slash paths rejected for --out".into());
+  }
   let canon_parent_meta = fs::symlink_metadata(&canon_parent)
     .map_err(|e| format!("--out canonical parent error: {}", e.kind()))?;
   if canon_parent_meta.file_type().is_symlink() || !canon_parent_meta.is_dir() {
@@ -3490,6 +3509,13 @@ mod tests {
     assert!(write_export_file_atomic(&ws.join(".env"), b"x", &[]).is_err());
     assert!(write_export_file_atomic(&ws.join("."), b"x", &[]).is_err());
     assert!(write_export_file_atomic(&ws.join(".."), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("C:out.mmd"), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("d:sub/out.mmd"), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("C:"), b"x", &[]).is_err());
+    assert!(!is_windows_drive_relative(Path::new(r"C:\tmp\out.mmd")));
+    assert!(!is_windows_drive_relative(Path::new("C:/tmp/out.mmd")));
+    assert!(!is_windows_drive_relative(Path::new("out.mmd")));
+    assert!(is_windows_drive_relative(Path::new("C:out.mmd")));
     Ok(())
   }
 

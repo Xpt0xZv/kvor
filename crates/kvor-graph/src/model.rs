@@ -1,6 +1,6 @@
 //! Pure-`std` arena graph model, function-local variable filter, `site_file` invalidation, and compaction.
 
-use kvor_core::{has_control_or_bidi, is_secret_or_vcs_path};
+use kvor_core::{has_control_or_bidi, has_reserved_device_name, is_secret_or_vcs_path};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -194,7 +194,8 @@ pub fn is_valid_rel_path(raw: &str) -> bool {
       return false;
     }
   }
-  !is_secret_or_vcs_path(Path::new(raw))
+  let p = Path::new(raw);
+  !is_secret_or_vcs_path(p) && !has_reserved_device_name(p)
 }
 
 /// Drops any `NodeKind::Variable` whose container matches a `Function` in the same file
@@ -243,7 +244,7 @@ pub struct CodeGraph {
   pub(crate) out_edges: Vec<Vec<EdgeId>>,
   pub(crate) in_edges: Vec<Vec<EdgeId>>,
   pub(crate) edges_by_site_file: HashMap<NodeId, Vec<EdgeId>>,
-  pub(crate) edge_dedup: HashMap<EdgeDedupKey, EdgeId>,
+  pub(crate) edge_dedup: Option<HashMap<EdgeDedupKey, EdgeId>>,
   pub(crate) file_by_path: BTreeMap<String, NodeId>,
   pub(crate) files: BTreeMap<NodeId, FileMeta>,
   pub(crate) symbols_by_name: HashMap<StrId, Vec<NodeId>>,
@@ -285,6 +286,118 @@ impl CodeGraph {
     self.tombstone_nodes > 0 || self.tombstone_edges > 0
   }
 
+  /// Drops the write-only edge deduplication map to reduce RSS for read-only snapshots.
+  /// It is lazily rebuilt on the next `add_edge`, `invalidate_file`, or `compact` mutation.
+  pub fn shrink_for_read_only(&mut self) {
+    self.edge_dedup = None;
+  }
+
+  /// Returns `true` when the edge deduplication map is currently materialized.
+  #[must_use]
+  pub const fn has_edge_dedup(&self) -> bool {
+    self.edge_dedup.is_some()
+  }
+
+  /// Estimates resident heap bytes owned by this graph for cache budgeting.
+  #[must_use]
+  pub fn estimated_heap_bytes(&self) -> usize {
+    let vec_vec_bytes = |outer: &[Vec<EdgeId>]| -> usize {
+      let inner: usize = outer.iter().fold(0usize, |acc, v| {
+        acc.saturating_add(v.capacity().saturating_mul(size_of::<EdgeId>()))
+      });
+      outer.len().saturating_mul(size_of::<Vec<EdgeId>>()).saturating_add(inner)
+    };
+    let map_vec_bytes = |m: &HashMap<NodeId, Vec<NodeId>>| -> usize {
+      let inner: usize = m.values().fold(0usize, |acc, v| {
+        acc.saturating_add(v.capacity().saturating_mul(size_of::<NodeId>()))
+      });
+      m.capacity()
+        .saturating_mul(size_of::<NodeId>().saturating_add(size_of::<Vec<NodeId>>()).saturating_add(8))
+        .saturating_add(inner)
+    };
+
+    let str_vec_data: usize = self.strings.iter().fold(0usize, |acc, s| acc.saturating_add(s.capacity()));
+    let str_intern_keys: usize = self.str_intern.keys().fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+    let file_path_keys: usize = self.file_by_path.keys().fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+
+    let mut total = self.strings.capacity().saturating_mul(size_of::<String>()).saturating_add(str_vec_data);
+    total = total.saturating_add(
+      self
+        .str_intern
+        .capacity()
+        .saturating_mul(size_of::<String>().saturating_add(size_of::<StrId>()).saturating_add(8))
+        .saturating_add(str_intern_keys),
+    );
+    total = total.saturating_add(self.nodes.capacity().saturating_mul(size_of::<Node>()));
+    total = total.saturating_add(self.node_alive.capacity().saturating_mul(size_of::<bool>()));
+    total = total.saturating_add(self.edges.capacity().saturating_mul(size_of::<Edge>()));
+    total = total.saturating_add(self.edge_alive.capacity().saturating_mul(size_of::<bool>()));
+    total = total.saturating_add(vec_vec_bytes(&self.out_edges));
+    total = total.saturating_add(vec_vec_bytes(&self.in_edges));
+    let site_inner: usize = self.edges_by_site_file.values().fold(0usize, |acc, v| {
+      acc.saturating_add(v.capacity().saturating_mul(size_of::<EdgeId>()))
+    });
+    total = total.saturating_add(
+      self
+        .edges_by_site_file
+        .capacity()
+        .saturating_mul(size_of::<NodeId>().saturating_add(size_of::<Vec<EdgeId>>()).saturating_add(8))
+        .saturating_add(site_inner),
+    );
+    if let Some(ref dedup) = self.edge_dedup {
+      total = total.saturating_add(
+        dedup
+          .capacity()
+          .saturating_mul(size_of::<EdgeDedupKey>().saturating_add(size_of::<EdgeId>()).saturating_add(8)),
+      );
+    }
+    total = total.saturating_add(
+      self
+        .file_by_path
+        .len()
+        .saturating_mul(size_of::<String>().saturating_add(size_of::<NodeId>()).saturating_add(16))
+        .saturating_add(file_path_keys),
+    );
+    total = total.saturating_add(
+      self
+        .files
+        .len()
+        .saturating_mul(size_of::<NodeId>().saturating_add(size_of::<FileMeta>()).saturating_add(16)),
+    );
+    let sym_name_inner: usize = self.symbols_by_name.values().fold(0usize, |acc, v| {
+      acc.saturating_add(v.capacity().saturating_mul(size_of::<NodeId>()))
+    });
+    total = total.saturating_add(
+      self
+        .symbols_by_name
+        .capacity()
+        .saturating_mul(size_of::<StrId>().saturating_add(size_of::<Vec<NodeId>>()).saturating_add(8))
+        .saturating_add(sym_name_inner),
+    );
+    total = total.saturating_add(map_vec_bytes(&self.symbols_by_file));
+    total
+  }
+
+  fn ensure_edge_dedup(&mut self) {
+    if self.edge_dedup.is_some() {
+      return;
+    }
+    let mut map = HashMap::with_capacity(self.live_edge_count);
+    for (idx, edge) in self.edges.iter().enumerate() {
+      if !self.edge_alive[idx] {
+        continue;
+      }
+      let Ok(id_u32) = u32::try_from(idx) else {
+        break;
+      };
+      map.insert(
+        (edge.from, edge.to, edge.kind.discriminant(), edge.site_file),
+        EdgeId(id_u32),
+      );
+    }
+    self.edge_dedup = Some(map);
+  }
+
   #[must_use]
   pub fn str_of(&self, id: StrId) -> &str {
     self.strings.get(id.0 as usize).map_or("", String::as_str)
@@ -315,9 +428,9 @@ impl CodeGraph {
   #[must_use]
   pub fn file_rel_path(&self, file_id: NodeId) -> &str {
     self
-      .files
-      .get(&file_id)
-      .map_or("", |meta| self.str_of(meta.rel_path))
+      .node(file_id)
+      .filter(|n| n.kind == NodeKind::File)
+      .map_or("", |n| self.str_of(n.name))
   }
 
   pub fn files_iter(&self) -> impl Iterator<Item = &FileMeta> {
@@ -546,8 +659,9 @@ impl CodeGraph {
     if kind.site_count() == 0 {
       return Err(GraphError::Invariant("edge site_count must be >= 1"));
     }
+    self.ensure_edge_dedup();
     let key = (from, to, kind.discriminant(), site_file);
-    if let Some(&existing_id) = self.edge_dedup.get(&key) {
+    if let Some(&existing_id) = self.edge_dedup.as_ref().and_then(|m| m.get(&key)) {
       if let Some(edge) = self.edges.get_mut(existing_id.0 as usize) {
         edge.kind = match (edge.kind, kind) {
           (EdgeKind::Calls { site_count: old }, EdgeKind::Calls { site_count: obs }) => {
@@ -571,7 +685,9 @@ impl CodeGraph {
     self.out_edges[from.0 as usize].push(eid);
     self.in_edges[to.0 as usize].push(eid);
     self.edges_by_site_file.entry(site_file).or_default().push(eid);
-    self.edge_dedup.insert(key, eid);
+    if let Some(dedup) = self.edge_dedup.as_mut() {
+      dedup.insert(key, eid);
+    }
     self.live_edge_count += 1;
     Ok(eid)
   }
@@ -584,6 +700,7 @@ impl CodeGraph {
     let Some(meta) = self.files.remove(&file_id) else {
       return false;
     };
+    self.ensure_edge_dedup();
     let rel_path = self.str_of(meta.rel_path).to_owned();
     self.file_by_path.remove(&rel_path);
 
@@ -617,7 +734,9 @@ impl CodeGraph {
       self.tombstone_edges += 1;
       let edge = &self.edges[idx];
       let key = (edge.from, edge.to, edge.kind.discriminant(), edge.site_file);
-      self.edge_dedup.remove(&key);
+      if let Some(dedup) = self.edge_dedup.as_mut() {
+        dedup.remove(&key);
+      }
       if edge.site_file != file_id
         && let Some(other_meta) = self.files.get_mut(&edge.site_file)
       {
@@ -922,6 +1041,8 @@ impl CodeGraph {
         return Err(GraphError::DuplicateEntry("edge dedup key"));
       }
     }
+    // Drop validation-only edge_dedup before allocating index tables to cut peak load RSS.
+    drop(edge_dedup);
 
     let mut graph = Self {
       strings,
@@ -935,7 +1056,7 @@ impl CodeGraph {
       out_edges: Vec::new(),
       in_edges: Vec::new(),
       edges_by_site_file: HashMap::new(),
-      edge_dedup,
+      edge_dedup: None,
       file_by_path,
       files,
       symbols_by_name: HashMap::new(),
@@ -952,9 +1073,11 @@ impl CodeGraph {
     self.out_edges = vec![Vec::new(); n];
     self.in_edges = vec![Vec::new(); n];
     self.edges_by_site_file.clear();
-    if rebuild_edge_dedup {
-      self.edge_dedup.clear();
-    }
+    let mut dedup_opt = if rebuild_edge_dedup {
+      Some(HashMap::with_capacity(self.live_edge_count))
+    } else {
+      None
+    };
     self.symbols_by_name.clear();
     self.symbols_by_file.clear();
 
@@ -979,11 +1102,12 @@ impl CodeGraph {
       self.out_edges[edge.from.0 as usize].push(eid);
       self.in_edges[edge.to.0 as usize].push(eid);
       self.edges_by_site_file.entry(edge.site_file).or_default().push(eid);
-      if rebuild_edge_dedup {
-        self
-          .edge_dedup
-          .insert((edge.from, edge.to, edge.kind.discriminant(), edge.site_file), eid);
+      if let Some(ref mut dedup) = dedup_opt {
+        dedup.insert((edge.from, edge.to, edge.kind.discriminant(), edge.site_file), eid);
       }
+    }
+    if rebuild_edge_dedup {
+      self.edge_dedup = dedup_opt;
     }
   }
 }
@@ -1083,8 +1207,54 @@ mod tests {
       "src/foo\0.rs",
       "src/foo\u{202E}.rs",
       "src/lib.rs/",
+      "CON.rs",
+      "src/nul.txt",
+      "src/com1.rs",
+      "src/lpt9.rs",
+      "src/file.rs.",
+      "src/file.rs ",
     ] {
       assert!(!is_valid_rel_path(bad), "expected reject for {bad:?}");
     }
+  }
+
+  #[test]
+  fn lazy_edge_dedup_drops_on_read_only_and_rebuilds_on_mutation() -> Result<(), GraphError> {
+    let mut g = CodeGraph::new();
+    let fa = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    let fb = g.add_file("src/b.rs", [2; 32], "rust", true)?;
+    let sa = g.add_symbol(fa, &sym(NodeKind::Function, "a", None, 1, 1, 2, 1))?;
+    let sb = g.add_symbol(fb, &sym(NodeKind::Function, "b", None, 1, 1, 2, 1))?;
+    g.add_edge(sa, sb, EdgeKind::Calls { site_count: 2 }, fa)?;
+    assert!(g.has_edge_dedup());
+    let with_dedup = g.estimated_heap_bytes();
+
+    // shrink_for_read_only drops edge_dedup and lowers estimated heap bytes.
+    g.shrink_for_read_only();
+    assert!(!g.has_edge_dedup());
+    assert!(g.estimated_heap_bytes() < with_dedup);
+
+    // 1. add_edge lazily rebuilds and merges duplicate edges instead of duplicating.
+    g.add_edge(sa, sb, EdgeKind::Calls { site_count: 5 }, fa)?;
+    assert!(g.has_edge_dedup());
+    assert_eq!(g.edge_count(), 3); // 2 Defines + 1 merged Calls
+    let merged = g
+      .out_edges_of(sa)
+      .find(|(_, e)| e.to == sb)
+      .map(|(_, e)| e.kind.site_count());
+    assert_eq!(merged, Some(5));
+
+    // 2. compact lazily rebuilds.
+    g.shrink_for_read_only();
+    assert!(!g.has_edge_dedup());
+    g.compact();
+    assert!(g.has_edge_dedup());
+
+    // 3. invalidate_file lazily rebuilds.
+    g.shrink_for_read_only();
+    assert!(!g.has_edge_dedup());
+    assert!(g.invalidate_file(fa));
+    assert!(g.has_edge_dedup());
+    Ok(())
   }
 }

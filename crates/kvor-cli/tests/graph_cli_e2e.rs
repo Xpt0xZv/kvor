@@ -711,3 +711,102 @@ fn graph_cli_wait_ready_secs_boundaries_and_live_handoff() -> TestResult {
   assert!(!early_log.exists(), "Tier 2 queried prepareCallHierarchy before $/progress end");
   Ok(())
 }
+
+#[test]
+fn graph_cli_force_purge_when_all_files_deleted_and_out_path_guards() -> TestResult {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let tmp = Tmp::new("adv14-purge")?;
+  let bin_dir = tmp.0.join("bins");
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  compile_mock_ra(&bin_dir)?;
+
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"purge\"\nversion = \"0.1.0\"\n")?;
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let kvor_home = tmp.kvor_home();
+  let home = tmp.home();
+  let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+  let snap_path = snapshot_path(&kvor_home, &ws_id);
+
+  // 1. Build initial snapshot with 2 files.
+  let init = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--full", "--json"])
+    .output()?;
+  assert_eq!(init.status.code(), Some(0));
+  assert_eq!(kvor_graph::load_snapshot(&snap_path, Some(&ws_id))?.graph.file_count(), 2);
+
+  // 2. Reject Windows drive-relative, device, ADS, and verbatim UNC `--out` targets.
+  for bad_out in [
+    "C:out.json",
+    "d:sub/out.json",
+    "C:",
+    r"\\?\C:out.json",
+    r"\\.\pipe\kvor_qa_test",
+    "CON.json",
+    "nul.json",
+    "out.json:stream",
+  ] {
+    let denied = Command::new(bin)
+      .env("KVOR_HOME", &kvor_home)
+      .env("HOME", &home)
+      .env("USERPROFILE", &home)
+      .env("PATH", "")
+      .args(["graph", "export", "--workspace"])
+      .arg(&ws_raw)
+      .args(["--format", "json", "--mode", "hotspots", "--out", bad_out])
+      .output()?;
+    assert_eq!(
+      denied.status.code(),
+      Some(2),
+      "expected --out refusal for {bad_out:?}, got {:?} stderr={}",
+      denied.status.code(),
+      String::from_utf8_lossy(&denied.stderr)
+    );
+  }
+
+  // 3. Delete all source files and run `--force`; snapshot must be purged to 0 files.
+  fs::remove_file(&fa)?;
+  fs::remove_file(&fb)?;
+  let purged = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--force", "--json"])
+    .output()?;
+  assert_eq!(purged.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&purged.stderr));
+  let pj = parse_json_bytes(&purged.stdout)?;
+  assert_eq!(pj.get("total_files").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(kvor_graph::load_snapshot(&snap_path, Some(&ws_id))?.graph.file_count(), 0);
+
+  let exp = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "json", "--mode", "hotspots"])
+    .output()?;
+  assert_eq!(exp.status.code(), Some(0));
+  let ej = parse_json_bytes(&exp.stdout)?;
+  assert_eq!(ej.get("node_count").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(ej.get("edge_count").and_then(JsonValue::as_u64), Some(0));
+  Ok(())
+}
