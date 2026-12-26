@@ -5,6 +5,7 @@ members = [
     "crates/kvor-lsp",
     "crates/kvor-registry",
     "crates/kvor-core",
+    "crates/kvor-graph",
     "crates/kvor-mcp",
     "crates/kvor-cli",
 ]

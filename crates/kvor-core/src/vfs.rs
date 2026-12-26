@@ -25,8 +25,8 @@ use crate::trust::{TrustPolicy, TrustRoot, default_kvor_dir, has_control_or_bidi
 use kvor_lsp::{
   BatchDoc, ByteSpan, COLD_START_GRACE, CircuitBreaker, DocVersion, LspDocumentSymbol, LspError,
   LspIncomingCall, LspLocation, LspOutgoingCall, LspPosition, LspRange, LspServerHandle,
-  LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic, SymbolAnchor,
-  TextBuffer, norm_uri, symbol_kind_name,
+  LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic,
+  ServerCapabilities, SymbolAnchor, TextBuffer, norm_uri, symbol_kind_name,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -311,6 +311,44 @@ pub struct InspectSymbolReport {
   pub inactive_stacks: Vec<&'static str>,
   pub active_stacks: Vec<&'static str>,
   pub server_status: Vec<ServerStatus>,
+}
+
+pub struct SemanticFileHandle {
+  session: Arc<SessionShared>,
+  uri: String,
+  pub vp: ValidatedWorkspacePath,
+  pub spec: RouteSpec,
+  pub tool: ToolId,
+  pub handle: Arc<LspServerHandle>,
+  pub caps: ServerCapabilities,
+  pub doc_version: DocVersion,
+  pub buffer: TextBuffer,
+  pub skipped_untrusted: Vec<&'static str>,
+  pub server_status: Vec<ServerStatus>,
+}
+
+impl Drop for SemanticFileHandle {
+  fn drop(&mut self) {
+    let ev = {
+      let mut ov = lk(&self.session.overlay);
+      ov.unpin(&self.uri, None);
+      ov.evict(self.session.overlay_cap)
+    };
+    self.session.close_evicted(ev);
+  }
+}
+
+pub enum SemanticHandleOutcome {
+  Ready(SemanticFileHandle),
+  UntrustedSkipped {
+    skipped_untrusted: Vec<&'static str>,
+    server_status: Vec<ServerStatus>,
+  },
+  StackInactive {
+    inactive_stacks: Vec<&'static str>,
+    active_stacks: Vec<&'static str>,
+    server_status: Vec<ServerStatus>,
+  },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub(crate) struct FileStamp(pub Option<SystemTime>, pub u64);
@@ -1220,6 +1258,7 @@ impl WorkspaceSession {
   #[must_use] pub fn max_lsp_procs(&self) -> usize { self.inner.max_lsp_procs.load(Ordering::Relaxed) }
   #[must_use] pub fn active_server_count(&self) -> usize { self.inner.active_server_count() }
   #[must_use] pub fn allowed_roots(&self) -> Arc<AllowedRoots> { self.inner.allowed_roots() }
+  #[must_use] pub fn protected_state_dirs(&self) -> Arc<[PathBuf]> { lk(&self.inner.protected_state_dirs).clone() }
 
   /// Atomically replaces `AllowedRoots` from validated host-provided MCP `roots/list` URIs.
   ///
@@ -1476,6 +1515,108 @@ impl WorkspaceSession {
       }
     }
     Ok(resolved.unwrap_or(active))
+  }
+
+  /// Resolves the canonical call workspace without mutating `active_workspace()`.
+  ///
+  /// # Errors
+  /// Returns [`KvorError::Path`] if `explicit_ws` or any target violates confinement invariants.
+  pub fn resolve_workspace_for_call(&self, explicit_ws: Option<&Path>, targets: &[&Path]) -> Result<PathBuf, KvorError> {
+    self.resolve_call_workspace(explicit_ws, targets)
+  }
+
+  /// Acquires an initialized semantic LSP handle with `file` opened and pinned in the VFS overlay.
+  ///
+  /// Reuses the session's LSP pool, `ToolFilter`, `TrustPolicy`, and confinement checks.
+  /// The overlay pin is released deterministically when [`SemanticFileHandle`] is dropped.
+  ///
+  /// # Errors
+  /// Returns [`KvorError`] on confinement failure, unsupported extension, missing tool, or total LSP failure.
+  pub fn acquire_semantic_handle(
+    &self,
+    ws: &Path,
+    file: &Path,
+    opts: CallOptions<'_>,
+  ) -> Result<SemanticHandleOutcome, KvorError> {
+    self.notify_activity();
+    let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
+    let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
+    let vp = self.res_file(ws, file)?;
+    let Some((spec, ext)) = route_path(vp.canonical()) else {
+      return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf()));
+    };
+    let profile = self.inner.workspace_profile(ws);
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes(ws, vp.canonical(), spec.tools, &ext, &profile, &mut statuses)? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        return Ok(SemanticHandleOutcome::UntrustedSkipped {
+          skipped_untrusted,
+          server_status: collect_server_status(statuses),
+        });
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        return Ok(SemanticHandleOutcome::StackInactive {
+          inactive_stacks,
+          active_stacks,
+          server_status: collect_server_status(statuses),
+        });
+      }
+    };
+    let (ver, buf, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, ws)?;
+    let mut pin = OverlayPinGuard { sess: self, uris: vec![vp.file_uri().to_owned()] };
+    let cands = reorder_routes(&routes, spec.semantic);
+    let mut last_err = None;
+    let mut fallback: Option<(ToolId, Arc<LspServerHandle>, ServerCapabilities)> = None;
+    for (tool, subroot) in &cands {
+      let single = [(*tool, subroot.clone())];
+      let Ok(h) = self.inner.acquire_lsp(ws, subroot, *tool, &ext, &single, updated.then_some(vp.file_uri())).map_err(|e| last_err = Some(e)) else {
+        record_server_status(&mut statuses, *tool, ServerState::Degraded);
+        continue;
+      };
+      let Ok(caps) = sync_or_open(&h, vp.file_uri(), spec.lang, ver, buf.as_str(), updated).map_err(|e| last_err = Some(e.into())) else {
+        record_server_status(&mut statuses, *tool, ServerState::Degraded);
+        continue;
+      };
+      wait.wait_for(*tool, &h);
+      let st = if h.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+      record_server_status(&mut statuses, *tool, st);
+      if caps.document_symbol_provider || caps.call_hierarchy_provider || caps.references_provider {
+        pin.uris.clear();
+        return Ok(SemanticHandleOutcome::Ready(SemanticFileHandle {
+          session: Arc::clone(&self.inner),
+          uri: vp.file_uri().to_owned(),
+          vp,
+          spec,
+          tool: *tool,
+          handle: h,
+          caps,
+          doc_version: ver,
+          buffer: buf,
+          skipped_untrusted,
+          server_status: collect_server_status(statuses),
+        }));
+      }
+      if fallback.is_none() {
+        fallback = Some((*tool, h, caps));
+      }
+    }
+    if let Some((tool, handle, caps)) = fallback {
+      pin.uris.clear();
+      return Ok(SemanticHandleOutcome::Ready(SemanticFileHandle {
+        session: Arc::clone(&self.inner),
+        uri: vp.file_uri().to_owned(),
+        vp,
+        spec,
+        tool,
+        handle,
+        caps,
+        doc_version: ver,
+        buffer: buf,
+        skipped_untrusted,
+        server_status: collect_server_status(statuses),
+      }));
+    }
+    Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.semantic[0].bin_name(), extension: ext }))
   }
 
   pub(crate) fn ensure_overlay_pinned(&self, vp: &ValidatedWorkspacePath, lang: &'static str, routes: &[RouteKey], preloaded: Option<(FileStamp, TextBuffer)>, ws: &Path) -> Result<(DocVersion, TextBuffer, bool), KvorError> {

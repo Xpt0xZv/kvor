@@ -1,0 +1,398 @@
+#![forbid(unsafe_code)]
+
+use kvor_core::{WorkspaceId, strip_windows_verbatim_prefix};
+use kvor_graph::snapshot_path;
+use kvor_json::{JsonValue, parse_json_bytes};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+  fn new(tag: &str) -> io::Result<Self> {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+      .join(format!("qa-graph-cli-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(path.join("home"))?;
+    fs::create_dir_all(path.join("kvor"))?;
+    Ok(Self(path))
+  }
+
+  fn home(&self) -> PathBuf {
+    self.0.join("home")
+  }
+
+  fn kvor_home(&self) -> PathBuf {
+    self.0.join("kvor")
+  }
+}
+
+impl Drop for Tmp {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+const MOCK_RA_SRC: &str = r#"
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+fn rd(r: &mut impl BufRead) -> Option<String> {
+  let mut n = 0usize;
+  loop {
+    let mut l = String::new();
+    if r.read_line(&mut l).ok()? == 0 { return None; }
+    if l.trim().is_empty() { break; }
+    if let Some(v) = l.trim().strip_prefix("Content-Length:") { n = v.trim().parse().ok()?; }
+  }
+  let mut b = vec![0u8; n];
+  r.read_exact(&mut b).ok()?;
+  String::from_utf8(b).ok()
+}
+
+fn wr(w: &mut impl Write, s: &str) {
+  let _ = write!(w, "Content-Length: {}\r\n\r\n{s}", s.len());
+  let _ = w.flush();
+}
+
+fn extract_id(req: &str) -> u64 {
+  req.find("\"id\":")
+    .and_then(|p| req[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
+    .unwrap_or(1)
+}
+
+fn extract_str<'a>(json: &'a str, key: &str) -> &'a str {
+  let needle = format!("\"{key}\":\"");
+  let Some(pos) = json.find(&needle) else { return ""; };
+  let rest = &json[pos + needle.len()..];
+  rest.split('"').next().unwrap_or("")
+}
+
+fn main() {
+  if std::env::args().skip(1).next().as_deref() == Some("--version") {
+    println!("rust-analyzer 0.0.1-mock");
+    return;
+  }
+  let log_file = std::env::var_os("KVOR_QA_GRAPH_LOG").map(PathBuf::from);
+  let uri_a = std::env::var("KVOR_QA_URI_A").unwrap_or_default();
+  let uri_b = std::env::var("KVOR_QA_URI_B").unwrap_or_default();
+  let mut si = BufReader::new(io::stdin());
+  let mut so = io::stdout();
+  let mut did_log_init = false;
+
+  while let Some(req) = rd(&mut si) {
+    let method = extract_str(&req, "method");
+    let id = extract_id(&req);
+    if !did_log_init && method == "initialize" {
+      did_log_init = true;
+      if let Some(ref p) = log_file {
+        if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+          let _ = writeln!(f, "SPAWNED");
+        }
+      }
+      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"positionEncoding\":\"utf-8\",\"documentSymbolProvider\":true,\"callHierarchyProvider\":true,\"referencesProvider\":true}}}}}}"));
+    } else if method == "textDocument/documentSymbol" {
+      let doc = extract_str(&req, "uri");
+      let name = if doc.ends_with("/a.rs") { "caller" } else { "target" };
+      let end_line = if doc.ends_with("/a.rs") { 2 } else { 0 };
+      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
+    } else if method == "textDocument/prepareCallHierarchy" {
+      let doc = extract_str(&req, "uri");
+      let (name, uri) = if doc.ends_with("/a.rs") { ("caller", uri_a.as_str()) } else { ("target", uri_b.as_str()) };
+      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
+    } else if method == "callHierarchy/outgoingCalls" {
+      let name = extract_str(&req, "name");
+      if name == "caller" {
+        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"to\":{{\"name\":\"target\",\"kind\":12,\"uri\":\"{uri_b}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":18}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
+      } else {
+        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
+      }
+    } else if method == "callHierarchy/incomingCalls" {
+      let name = extract_str(&req, "name");
+      if name == "target" {
+        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"from\":{{\"name\":\"caller\",\"kind\":12,\"uri\":\"{uri_a}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
+      } else {
+        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
+      }
+    } else if method == "shutdown" {
+      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+      break;
+    }
+  }
+}
+"#;
+
+fn compile_mock_ra(bin_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+  fs::create_dir_all(bin_dir)?;
+  let src = bin_dir.join("mock_ra.rs");
+  let exe = bin_dir.join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" });
+  fs::write(&src, MOCK_RA_SRC)?;
+  let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+  let out = Command::new(rustc).arg(&src).arg("-o").arg(&exe).output()?;
+  if !out.status.success() {
+    return Err(format!("rustc failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+  }
+  Ok(exe)
+}
+
+#[test]
+fn graph_cli_arg_validation_and_missing_snapshot_errors() -> TestResult {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let tmp = Tmp::new("args")?;
+  let ws = tmp.0.join("ws");
+  fs::create_dir_all(&ws)?;
+  let missing_ws = tmp.0.join("does-not-exist");
+
+  let cases: Vec<Vec<String>> = vec![
+    vec!["graph".into()],
+    vec!["graph".into(), "bogus".into()],
+    vec!["graph".into(), "build".into(), "--unknown-flag".into()],
+    vec!["graph".into(), "build".into(), "--max-edge-symbols".into(), "0".into()],
+    vec!["graph".into(), "build".into(), "--max-edge-symbols".into(), "50001".into()],
+    vec!["graph".into(), "build".into(), "--max-edge-symbols=abc".into()],
+    vec!["graph".into(), "build".into(), "--scope".into(), String::new()],
+    vec!["graph".into(), "build".into(), "--scope=".into()],
+    vec!["graph".into(), "build".into(), "--workspace".into(), missing_ws.to_string_lossy().into_owned()],
+    vec!["graph".into(), "export".into(), "--mode".into(), "ego".into()],
+    vec!["graph".into(), "export".into(), "--mode".into(), "impact".into(), "--symbol".into(), "   ".into()],
+    vec!["graph".into(), "export".into(), "--hops".into(), "0".into()],
+    vec!["graph".into(), "export".into(), "--hops".into(), "4".into()],
+    vec!["graph".into(), "export".into(), "--hops=-1".into()],
+    vec!["graph".into(), "export".into(), "--max-nodes".into(), "0".into()],
+    vec!["graph".into(), "export".into(), "--max-nodes".into(), "2001".into()],
+    vec!["graph".into(), "export".into(), "--format".into(), "xml".into()],
+    vec!["graph".into(), "export".into(), "--mode".into(), "nope".into()],
+    vec!["graph".into(), "export".into(), "--out".into(), String::new()],
+    // Valid args, but snapshot does not exist yet -> exit 2
+    vec!["graph".into(), "export".into(), "--workspace".into(), ws.to_string_lossy().into_owned()],
+  ];
+
+  for args in cases {
+    let out = Command::new(bin)
+      .env("KVOR_HOME", tmp.kvor_home())
+      .env("HOME", tmp.home())
+      .env("USERPROFILE", tmp.home())
+      .env("PATH", "")
+      .args(&args)
+      .output()?;
+    assert_eq!(
+      out.status.code(),
+      Some(2),
+      "expected exit 2 for {args:?}, got {:?} stdout={} stderr={}",
+      out.status.code(),
+      String::from_utf8_lossy(&out.stdout),
+      String::from_utf8_lossy(&out.stderr)
+    );
+  }
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn graph_cli_live_mock_build_export_untrusted_cap_full_and_corrupt_snapshot() -> TestResult {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let tmp = Tmp::new("e2e")?;
+  let bin_dir = tmp.0.join("bins");
+  let log_file = tmp.0.join("logs/ra.log");
+  let ws_raw = tmp.0.join("repo");
+  let out_dir = tmp.0.join("exports");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  fs::create_dir_all(&out_dir)?;
+  compile_mock_ra(&bin_dir)?;
+
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"e2e\"\nversion = \"0.1.0\"\n")?;
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+  fs::write(ws_raw.join(".env"), "TOKEN=secret\n")?;
+
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let kvor_home = tmp.kvor_home();
+  let home = tmp.home();
+  let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+  let snap_path = snapshot_path(&kvor_home, &ws_id);
+
+  // 1. Untrusted build exits 3, reports skipped_untrusted + hint, and never spawns rust-analyzer.
+  let untrusted = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_GRAPH_LOG", &log_file)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .arg("--json")
+    .output()?;
+  assert_eq!(
+    untrusted.status.code(),
+    Some(3),
+    "stdout={} stderr={}",
+    String::from_utf8_lossy(&untrusted.stdout),
+    String::from_utf8_lossy(&untrusted.stderr)
+  );
+  let ut_j = parse_json_bytes(&untrusted.stdout)?;
+  assert_eq!(ut_j.get("skipped_untrusted"), Some(&JsonValue::Array(vec!["rust-analyzer".into()])));
+  assert!(ut_j.get("hint").and_then(JsonValue::as_str).is_some_and(|h| !h.is_empty()));
+  assert!(!log_file.exists(), "untrusted build spawned rust-analyzer");
+
+  // 2. Trusted bounded build (--max-edge-symbols 1) caps hydration.
+  let capped = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_GRAPH_LOG", &log_file)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--max-edge-symbols", "1", "--json"])
+    .output()?;
+  assert_eq!(capped.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&capped.stderr));
+  let cap_j = parse_json_bytes(&capped.stdout)?;
+  assert_eq!(cap_j.get("status").and_then(JsonValue::as_str), Some("ok"));
+  assert_eq!(cap_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(cap_j.get("hydrated_symbols").and_then(JsonValue::as_u64), Some(1));
+  assert_eq!(cap_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(1));
+  assert_eq!(cap_j.get("capped").and_then(JsonValue::as_bool), Some(true));
+  assert!(snap_path.exists());
+
+  // 3. Trusted --full --json finishes hydration with clean JSON stdout (no progress pollution).
+  let full = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_GRAPH_LOG", &log_file)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--full", "--json"])
+    .output()?;
+  assert_eq!(full.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&full.stderr));
+  let full_j = parse_json_bytes(&full.stdout)?;
+  assert_eq!(full_j.get("unchanged_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(full_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(1));
+  assert_eq!(full_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(full_j.get("capped").and_then(JsonValue::as_bool), Some(false));
+
+  // 4. Zero-LSP exports (PATH="") across mermaid, dot, json, and --out atomic file write.
+  let mmd = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "mermaid", "--mode", "coupling"])
+    .output()?;
+  assert_eq!(mmd.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&mmd.stderr));
+  let mmd_s = String::from_utf8(mmd.stdout)?;
+  assert!(mmd_s.starts_with("flowchart LR\n"));
+  assert!(mmd_s.contains("src/a.rs") && mmd_s.contains("src/b.rs"));
+
+  let dot = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "dot", "--mode", "hotspots"])
+    .output()?;
+  assert_eq!(dot.status.code(), Some(0));
+  let dot_s = String::from_utf8(dot.stdout)?;
+  assert!(dot_s.starts_with("digraph kvor_graph {"));
+  assert!(dot_s.contains("caller") && dot_s.contains("target"));
+
+  let ego_json = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "json", "--mode", "ego", "--symbol", "caller", "--hops", "2"])
+    .output()?;
+  assert_eq!(ego_json.status.code(), Some(0));
+  let ej = parse_json_bytes(&ego_json.stdout)?;
+  assert_eq!(ej.get("mode").and_then(JsonValue::as_str), Some("ego"));
+  assert_eq!(ej.get("node_count").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(ej.get("edge_count").and_then(JsonValue::as_u64), Some(1));
+
+  let out_file = out_dir.join("impact.json");
+  let imp_out = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "json", "--mode", "impact", "--symbol", "target", "--hops", "1", "--out"])
+    .arg(&out_file)
+    .output()?;
+  assert_eq!(imp_out.status.code(), Some(0));
+  assert_eq!(imp_out.stdout, [] as [u8; 0]);
+  let imp_j = parse_json_bytes(&fs::read(&out_file)?)?;
+  assert_eq!(imp_j.get("mode").and_then(JsonValue::as_str), Some("impact"));
+  assert_eq!(imp_j.get("node_count").and_then(JsonValue::as_u64), Some(2));
+
+  // --out refuses secret (.env) and protected KVOR_HOME paths.
+  for bad_out in [ws_raw.join(".env"), kvor_home.join("evil.json")] {
+    let denied = Command::new(bin)
+      .env("KVOR_HOME", &kvor_home)
+      .env("HOME", &home)
+      .env("USERPROFILE", &home)
+      .env("PATH", "")
+      .args(["graph", "export", "--workspace"])
+      .arg(&ws_raw)
+      .args(["--format", "json", "--mode", "coupling", "--out"])
+      .arg(&bad_out)
+      .output()?;
+    assert_eq!(denied.status.code(), Some(2), "expected --out refusal for {}", bad_out.display());
+  }
+
+  // 5. Corrupt snapshot fails closed on both build and export (exit 2).
+  let mut bytes = fs::read(&snap_path)?;
+  bytes[12] ^= 0xFF;
+  fs::write(&snap_path, bytes)?;
+  let bad_build = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--json"])
+    .output()?;
+  assert_eq!(bad_build.status.code(), Some(2));
+  let bb_j = parse_json_bytes(&bad_build.stdout)?;
+  assert_eq!(bb_j.get("code").and_then(JsonValue::as_str), Some("snapshot_error"));
+
+  let bad_export = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .output()?;
+  assert_eq!(bad_export.status.code(), Some(2));
+  Ok(())
+}

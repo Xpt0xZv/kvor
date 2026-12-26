@@ -1,0 +1,32 @@
+#![forbid(unsafe_code)]
+//! Pure-`std` incremental code graph, `KVGR` v1 binary snapshot cache, analytical queries, and exporters.
+
+pub mod export;
+pub mod harvest;
+pub mod model;
+pub mod query;
+pub mod storage;
+
+pub use export::{
+  DEFAULT_MAX_EXPORT_NODES, ExportError, ExportFormat, ExportMode, ExportOptions,
+  MAX_EXPORT_NODES, escape_dot_label, escape_mermaid_label, export_graph,
+};
+pub use harvest::{
+  DEFAULT_CHECKPOINT_FILES, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_EDGE_SYMBOLS, HarvestOptions,
+  HarvestReport, MAX_MAX_EDGE_SYMBOLS, harvest_workspace,
+};
+pub use model::{
+  CodeGraph, Edge, EdgeId, EdgeKind, FileMeta, GraphError, MAX_EDGES, MAX_FILES, MAX_NODES,
+  MAX_STRINGS, MAX_STRING_BYTES, Node, NodeId, NodeKind, StrId, SymbolInput,
+  filter_function_local_variables, is_valid_rel_path,
+};
+pub use query::{
+  EdgeSummary, EgoResult, FileCouplingEntry, HotspotEntry, ImpactEntry, ImpactResult, NodeSummary,
+  StalenessReport, ego, file_coupling, hotspots, impact, staleness_check,
+};
+pub use storage::{
+  EDGE_RECORD_BYTES, FILE_RECORD_BYTES, GRAPHS_DIR_NAME, HEADER_BYTES, LoadedSnapshot,
+  MAX_SNAPSHOT_BYTES, NODE_RECORD_BYTES, SNAPSHOT_FLAGS, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+  SnapshotError, TRAILER_BYTES, decode_snapshot, load_snapshot, now_unix_secs, save_snapshot,
+  snapshot_path,
+};
