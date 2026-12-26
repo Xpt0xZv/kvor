@@ -14,7 +14,7 @@ use kvor_graph::{
   impact, is_valid_rel_path, load_snapshot, save_snapshot, snapshot_path, staleness_check,
 };
 use kvor_json::framing::{FrameError, read_content_length_frame, write_content_length_frame};
-use kvor_json::{JsonValue, obj, parse_json, rpc_response_ok};
+use kvor_json::{JsonValue, obj, parse_json, rpc_notification, rpc_response_ok};
 use kvor_lsp::{LspServerHandle, LspSpawnConfig, norm_uri};
 use kvor_registry::sha256::{Sha256, sha256_bytes};
 use std::collections::HashMap;
@@ -1326,5 +1326,422 @@ fn queries_and_exporter_handle_empty_cycles_self_loops_missing_and_truncation() 
   assert_eq!(sr.stale_files, vec!["src/mod.rs"]);
   assert_eq!(sr.added_files, vec!["src/add.rs"]);
   assert_eq!(sr.deleted_files, vec!["src/del.rs"]);
+  Ok(())
+}
+
+// ============================================================================
+// 5. Harvester LSP position resolution & mid-flight indexing guard
+// ============================================================================
+
+#[derive(Clone)]
+struct DocSymSpec {
+  name: &'static str,
+  kind: u32,
+  range: (u32, u32, u32, u32),
+  sel_range: (u32, u32, u32, u32),
+}
+
+type PosLog = Arc<Mutex<Vec<(String, u32, u32)>>>;
+type ProgressTxSlot = Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>;
+
+struct CaptureMockCfg {
+  encoding: &'static str,
+  syms_by_uri: Vec<(String, Vec<DocSymSpec>)>,
+  captured_pos: PosLog,
+  mid_flight_indexing: bool,
+  progress_tx_slot: ProgressTxSlot,
+  caller_uri: String,
+  target_uri: String,
+}
+
+fn msg_uri(msg: &JsonValue) -> &str {
+  msg
+    .get("params")
+    .and_then(|p| p.get("textDocument"))
+    .and_then(|t| t.get("uri"))
+    .and_then(JsonValue::as_str)
+    .unwrap_or("")
+}
+
+fn msg_pos(msg: &JsonValue) -> (u32, u32) {
+  let pos = msg.get("params").and_then(|p| p.get("position"));
+  let line = pos
+    .and_then(|p| p.get("line"))
+    .and_then(JsonValue::as_u64)
+    .and_then(|v| u32::try_from(v).ok())
+    .unwrap_or(u32::MAX);
+  let ch = pos
+    .and_then(|p| p.get("character"))
+    .and_then(JsonValue::as_u64)
+    .and_then(|v| u32::try_from(v).ok())
+    .unwrap_or(u32::MAX);
+  (line, ch)
+}
+
+fn sym_json(s: &DocSymSpec, uri: Option<&str>) -> JsonValue {
+  let mut fields = vec![
+    ("name", s.name.into()),
+    ("kind", s.kind.into()),
+    ("range", range_json(s.range.0, s.range.1, s.range.2, s.range.3)),
+    ("selectionRange", range_json(s.sel_range.0, s.sel_range.1, s.sel_range.2, s.sel_range.3)),
+  ];
+  if let Some(u) = uri {
+    fields.push(("uri", u.into()));
+  }
+  obj(fields)
+}
+
+fn handle_capture_mock_req(
+  msg: &JsonValue,
+  cfg: &CaptureMockCfg,
+  sent_begin: &AtomicBool,
+  sw: &mut BufWriter<ChW>,
+  wb: &mut Vec<u8>,
+) -> Result<bool, FrameError> {
+  let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+    return Ok(true);
+  };
+  let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+  match method {
+    "initialize" => {
+      let caps = obj([
+        ("positionEncoding", cfg.encoding.into()),
+        ("documentSymbolProvider", true.into()),
+        ("callHierarchyProvider", true.into()),
+        ("referencesProvider", true.into()),
+      ]);
+      write_content_length_frame(sw, &rpc_response_ok(id, obj([("capabilities", caps)])), wb)?;
+    }
+    "textDocument/documentSymbol" => {
+      let nu = norm_uri(msg_uri(msg));
+      let specs = cfg.syms_by_uri.iter().find(|(u, _)| norm_uri(u) == nu).map_or(&[][..], |(_, v)| v.as_slice());
+      let arr: Vec<JsonValue> = specs.iter().map(|s| sym_json(s, None)).collect();
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(arr)), wb)?;
+    }
+    "textDocument/prepareCallHierarchy" => {
+      if cfg.mid_flight_indexing && !sent_begin.swap(true, Ordering::SeqCst) {
+        let notif = rpc_notification(
+          "$/progress",
+          obj([("token", "idx-mid".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))]),
+        );
+        write_content_length_frame(sw, &notif, wb)?;
+        write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), wb)?;
+        return Ok(true);
+      }
+      let doc_uri = msg_uri(msg);
+      let (line, ch) = msg_pos(msg);
+      cfg.captured_pos.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("callHierarchy:{doc_uri}"), line, ch));
+      let nu = norm_uri(doc_uri);
+      let spec = cfg.syms_by_uri.iter().find(|(u, _)| norm_uri(u) == nu).and_then(|(_, v)| v.iter().find(|s| s.kind == 12));
+      let items = spec.map_or_else(Vec::new, |s| vec![sym_json(s, Some(doc_uri))]);
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(items)), wb)?;
+    }
+    "callHierarchy/incomingCalls" => {
+      let name = msg.get("params").and_then(|p| p.get("item")).and_then(|i| i.get("name")).and_then(JsonValue::as_str).unwrap_or("");
+      let calls = if name == "target" && !cfg.caller_uri.is_empty() {
+        let from = DocSymSpec { name: "caller", kind: 12, range: (0, 0, 2, 1), sel_range: (0, 7, 0, 13) };
+        vec![obj([("from", sym_json(&from, Some(&cfg.caller_uri))), ("fromRanges", JsonValue::Array(vec![range_json(1, 2, 1, 8)]))])]
+      } else {
+        Vec::new()
+      };
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(calls)), wb)?;
+    }
+    "callHierarchy/outgoingCalls" => {
+      let name = msg.get("params").and_then(|p| p.get("item")).and_then(|i| i.get("name")).and_then(JsonValue::as_str).unwrap_or("");
+      let calls = if name == "caller" && !cfg.target_uri.is_empty() {
+        let to = DocSymSpec { name: "target", kind: 12, range: (0, 0, 0, 18), sel_range: (0, 7, 0, 13) };
+        vec![obj([("to", sym_json(&to, Some(&cfg.target_uri))), ("fromRanges", JsonValue::Array(vec![range_json(1, 2, 1, 8)]))])]
+      } else {
+        Vec::new()
+      };
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(calls)), wb)?;
+    }
+    "textDocument/references" => {
+      let (line, ch) = msg_pos(msg);
+      cfg.captured_pos.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("references:{}", msg_uri(msg)), line, ch));
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), wb)?;
+    }
+    "shutdown" => {
+      write_content_length_frame(sw, &rpc_response_ok(id, JsonValue::Null), wb)?;
+      return Ok(false);
+    }
+    _ => {}
+  }
+  Ok(true)
+}
+
+fn make_pos_capture_spawner(cfg: Arc<CaptureMockCfg>) -> Arc<CustomSpawner> {
+  Arc::new(move |tool, subroot, ext| {
+    if tool != kvor_core::ToolId::RustAnalyzer {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let (c2s_tx, c2s_rx) = mpsc::channel();
+    let (s2c_tx, s2c_rx) = mpsc::channel();
+    if let Some(slot) = &cfg.progress_tx_slot {
+      *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s2c_tx.clone());
+    }
+    let cfg_c = Arc::clone(&cfg);
+    thread::spawn(move || -> Result<(), FrameError> {
+      let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(s2c_tx));
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let sent_begin = AtomicBool::new(false);
+      while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+        if !handle_capture_mock_req(&msg, &cfg_c, &sent_begin, &mut sw, &mut wb)? {
+          break;
+        }
+      }
+      Ok(())
+    });
+    let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+    let lsp_cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+    LspServerHandle::from_io(lsp_cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx)).map_err(KvorError::Lsp)
+  })
+}
+
+#[test]
+fn harvester_resolve_symbol_lsp_pos_handles_docs_blocks_attrs_and_lifetimes() -> TestResult {
+  let tmp = TmpDir::new("lsp-pos-ok")?;
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"pos\"\nversion = \"0.1.0\"\n")?;
+
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  // Multi-line /// doc comments, block comments (with and without `*`), multi-line #[allow(...)],
+  // Rust lifetimes `'a`, and non-BMP `🦀` emoji on the declaration line to exercise UTF-16 offsets.
+  let src_a = "\
+/// Summary of `compute_foo`.
+/// Line 2 mentioning compute_foo.
+/*
+ * Block comment mentioning compute_foo.
+ */
+/* Block comment without leading star mentioning compute_foo */
+#[allow(
+  clippy::too_many_arguments,
+  compute_foo
+)]
+/* 🦀 */ pub fn compute_foo<'a>(x: &'a str) -> &'a str {
+  x
+}
+";
+  let src_b = "\
+/// Doc for Holder
+/* Block doc for Holder */
+#[derive(
+  Debug,
+  Clone,
+  PartialEq
+)]
+pub struct Holder<'a> {
+  pub s: &'a str,
+}
+";
+  fs::write(&fa, src_a)?;
+  fs::write(&fb, src_b)?;
+
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let captured = Arc::new(Mutex::new(Vec::new()));
+  let spawner = make_pos_capture_spawner(Arc::new(CaptureMockCfg {
+    encoding: "utf-16",
+    syms_by_uri: vec![
+      (
+        uri_a.clone(),
+        vec![DocSymSpec {
+          name: "compute_foo",
+          kind: 12,
+          range: (0, 0, 12, 1),
+          sel_range: (10, 16, 10, 27),
+        }],
+      ),
+      (
+        uri_b.clone(),
+        vec![DocSymSpec {
+          name: "Holder",
+          kind: 23,
+          range: (0, 0, 9, 1),
+          sel_range: (7, 11, 7, 17),
+        }],
+      ),
+    ],
+    captured_pos: Arc::clone(&captured),
+    mid_flight_indexing: false,
+    progress_tx_slot: None,
+    caller_uri: String::new(),
+    target_uri: String::new(),
+  }));
+  let session = WorkspaceSession::with_spawner(
+    AllowedRoots::new([&canon_ws])?,
+    &canon_ws,
+    spawner,
+    64 * 1024 * 1024,
+  )?
+  .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+  let mut graph = CodeGraph::new();
+  let rep = harvest_workspace(&session, &canon_ws, &mut graph, &HarvestOptions::default())?;
+  assert_eq!(rep.hydrated_files, 2);
+  let log = captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  assert!(
+    log.iter().any(|(k, l, c)| k == &format!("callHierarchy:{uri_a}") && *l == 10 && *c == 16),
+    "expected compute_foo at UTF-16 (10, 16), got {log:?}"
+  );
+  assert!(
+    log.iter().any(|(k, l, c)| k == &format!("references:{uri_b}") && *l == 7 && *c == 11),
+    "expected Holder at UTF-16 (7, 11), got {log:?}"
+  );
+  session.shutdown();
+  Ok(())
+}
+
+#[test]
+fn harvester_resolve_symbol_lsp_pos_nested_block_comment_and_multiline_attr_string() -> TestResult {
+  let tmp = TmpDir::new("lsp-pos-adv")?;
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"adv\"\nversion = \"0.1.0\"\n")?;
+
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  let src_a = "\
+/* outer
+  /* inner */
+  still inside comment mentioning nested_target
+*/
+pub fn nested_target<'a>(x: &'a str) -> &'a str {
+  x
+}
+";
+  let src_b = "\
+#[doc = \"line 1
+attr_str_target
+line 3\"]
+pub fn attr_str_target<'a>(x: &'a str) -> &'a str {
+  x
+}
+";
+  fs::write(&fa, src_a)?;
+  fs::write(&fb, src_b)?;
+
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let captured = Arc::new(Mutex::new(Vec::new()));
+  let spawner = make_pos_capture_spawner(Arc::new(CaptureMockCfg {
+    encoding: "utf-8",
+    syms_by_uri: vec![
+      (
+        uri_a.clone(),
+        vec![DocSymSpec {
+          name: "nested_target",
+          kind: 12,
+          range: (0, 0, 6, 1),
+          sel_range: (4, 7, 4, 20),
+        }],
+      ),
+      (
+        uri_b.clone(),
+        vec![DocSymSpec {
+          name: "attr_str_target",
+          kind: 12,
+          range: (0, 0, 5, 1),
+          sel_range: (3, 7, 3, 22),
+        }],
+      ),
+    ],
+    captured_pos: Arc::clone(&captured),
+    mid_flight_indexing: false,
+    progress_tx_slot: None,
+    caller_uri: String::new(),
+    target_uri: String::new(),
+  }));
+  let session = WorkspaceSession::with_spawner(
+    AllowedRoots::new([&canon_ws])?,
+    &canon_ws,
+    spawner,
+    64 * 1024 * 1024,
+  )?
+  .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+  let mut graph = CodeGraph::new();
+  let _ = harvest_workspace(&session, &canon_ws, &mut graph, &HarvestOptions::default())?;
+  let log = captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  session.shutdown();
+
+  assert!(
+    log.iter().any(|(k, l, c)| k == &format!("callHierarchy:{uri_a}") && *l == 4 && *c == 7),
+    "nested block comment fooled resolve_symbol_lsp_pos; expected (4, 7), got {log:?}"
+  );
+  assert!(
+    log.iter().any(|(k, l, c)| k == &format!("callHierarchy:{uri_b}") && *l == 3 && *c == 7),
+    "multi-line string inside #[doc = \"...\"] fooled resolve_symbol_lsp_pos; expected (3, 7), got {log:?}"
+  );
+  Ok(())
+}
+
+#[test]
+fn harvester_indexing_guard_across_mid_flight_progress_and_snapshot_reload() -> TestResult {
+  let tmp = TmpDir::new("mid-idx")?;
+  let ws_raw = tmp.0.join("repo");
+  let kvor_dir = tmp.0.join("kvor");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"idx\"\nversion = \"0.1.0\"\n")?;
+  let (fa, fb) = (ws_raw.join("src/a.rs"), ws_raw.join("src/b.rs"));
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let tx_slot = Arc::new(Mutex::new(None));
+  let spawner = make_pos_capture_spawner(Arc::new(CaptureMockCfg {
+    encoding: "utf-8",
+    syms_by_uri: vec![
+      (uri_a.clone(), vec![DocSymSpec { name: "caller", kind: 12, range: (0, 0, 2, 1), sel_range: (0, 7, 0, 13) }]),
+      (uri_b.clone(), vec![DocSymSpec { name: "target", kind: 12, range: (0, 0, 0, 18), sel_range: (0, 7, 0, 13) }]),
+    ],
+    captured_pos: Arc::new(Mutex::new(Vec::new())),
+    mid_flight_indexing: true,
+    progress_tx_slot: Some(Arc::clone(&tx_slot)),
+    caller_uri: uri_a,
+    target_uri: uri_b,
+  }));
+  let session = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_ws])?, &canon_ws, spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+  let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+  let snap_path = snapshot_path(&kvor_dir, &ws_id);
+  let mut graph = CodeGraph::new();
+  let rep1 = harvest_workspace(
+    &session,
+    &canon_ws,
+    &mut graph,
+    &HarvestOptions { wait_ready_ms: Some(100), snapshot_path: Some(snap_path.clone()), ..HarvestOptions::default() },
+  )?;
+  assert_eq!((rep1.added_files, rep1.hydrated_files, rep1.dirty_files_remaining), (2, 0, 2));
+  assert!(graph.files_iter().all(|m| !m.edges_hydrated));
+
+  // Finish indexing, reload persisted snapshot from disk, and re-run harvest: must recover edges.
+  let tx = tx_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().ok_or("missing mock sender")?;
+  let (mut end_frame, mut scratch) = (Vec::new(), Vec::new());
+  let notif = rpc_notification("$/progress", obj([("token", "idx-mid".into()), ("value", obj([("kind", "end".into())]))]));
+  write_content_length_frame(&mut end_frame, &notif, &mut scratch)?;
+  tx.send(end_frame)?;
+  drop(tx);
+
+  let mut reloaded = load_snapshot(&snap_path, Some(&ws_id))?.graph;
+  assert!(reloaded.files_iter().all(|m| !m.edges_hydrated));
+  let rep2 = harvest_workspace(
+    &session,
+    &canon_ws,
+    &mut reloaded,
+    &HarvestOptions { wait_ready_ms: Some(1_000), snapshot_path: Some(snap_path), ..HarvestOptions::default() },
+  )?;
+  assert_eq!((rep2.unchanged_files, rep2.hydrated_files, rep2.dirty_files_remaining), (2, 2, 0));
+  assert!(reloaded.files_iter().all(|m| m.edges_hydrated));
+  assert!(reloaded.live_edges().filter(|(_, e)| e.kind != EdgeKind::Defines).count() >= 1);
+  session.shutdown();
   Ok(())
 }

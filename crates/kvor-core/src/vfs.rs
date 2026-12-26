@@ -47,6 +47,7 @@ pub const MIN_MAX_LSP_PROCS: usize = 1;
 pub const MAX_MAX_LSP_PROCS: usize = 32;
 pub const MAX_DIAG_PATHS: usize = 64;
 pub const MAX_WAIT_READY_MS: u64 = 5_000;
+const MAX_SEMANTIC_WAIT_READY_MS: u64 = 30_000;
 pub const DEFAULT_COLD_WAIT_READY_MS: u64 = 1_500;
 pub const MAX_MULTI_EDIT_FILES: usize = 8;
 pub const DEFAULT_OUTLINE_SYMBOLS: usize = 100;
@@ -86,8 +87,12 @@ pub(crate) struct SharedWaitDeadline {
 
 impl SharedWaitDeadline {
   pub(crate) fn new(wait_ready_ms: Option<u64>) -> Self {
+    Self::new_with_cap(wait_ready_ms, MAX_WAIT_READY_MS)
+  }
+
+  pub(crate) fn new_with_cap(wait_ready_ms: Option<u64>, max_ms: u64) -> Self {
     Self {
-      explicit_ms: wait_ready_ms.map(|ms| ms.min(MAX_WAIT_READY_MS)),
+      explicit_ms: wait_ready_ms.map(|ms| ms.min(max_ms)),
       deadline: Mutex::new(None),
     }
   }
@@ -1539,7 +1544,7 @@ impl WorkspaceSession {
     opts: CallOptions<'_>,
   ) -> Result<SemanticHandleOutcome, KvorError> {
     self.notify_activity();
-    let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
+    let wait = SharedWaitDeadline::new_with_cap(opts.wait_ready_ms, MAX_SEMANTIC_WAIT_READY_MS);
     let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
     let vp = self.res_file(ws, file)?;
     let Some((spec, ext)) = route_path(vp.canonical()) else {

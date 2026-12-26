@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_INIT_CONFIG_BYTES: u64 = 1024 * 1024;
 static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph build [--workspace <dir>] [--scope <path>...] [--max-edge-symbols <1..=50000>] [--full] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph export [--workspace <dir>] [--format <mermaid|dot|json>] [--mode <coupling|hotspots|ego|impact>] [--symbol <name>] [--hops <1..=3>] [--max-nodes <1..=2000>] [--out <file>]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph build [--workspace <dir>] [--scope <path>...] [--max-edge-symbols <1..=50000>] [--full] [--force] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph export [--workspace <dir>] [--format <mermaid|dot|json>] [--mode <coupling|hotspots|ego|impact>] [--symbol <name>] [--hops <1..=3>] [--max-nodes <1..=2000>] [--out <file>]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
@@ -160,6 +160,7 @@ enum Cmd {
     scope: Vec<PathBuf>,
     max_edge_symbols: usize,
     full: bool,
+    force: bool,
     max_procs: Option<usize>,
     memory_budget_mb: Option<u64>,
     json: bool,
@@ -258,6 +259,7 @@ fn main() -> ExitCode {
       scope,
       max_edge_symbols,
       full,
+      force,
       max_procs,
       memory_budget_mb,
       json,
@@ -269,6 +271,7 @@ fn main() -> ExitCode {
       scope,
       max_edge_symbols,
       full,
+      force,
       max_procs,
       memory_budget_mb,
       json,
@@ -1803,8 +1806,8 @@ fn parse_graph(args: &[OsString]) -> Result<Cmd, String> {
 }
 
 fn parse_graph_build(args: &[OsString]) -> Result<Cmd, String> {
-  let (mut ws, mut scope, mut max_edge_symbols, mut full, mut json) =
-    (None, Vec::new(), DEFAULT_MAX_EDGE_SYMBOLS, false, false);
+  let (mut ws, mut scope, mut max_edge_symbols, mut full, mut force, mut json) =
+    (None, Vec::new(), DEFAULT_MAX_EDGE_SYMBOLS, false, false, false);
   let (mut max_procs, mut memory_budget_mb, mut trust_workspace, mut trust_roots, mut filter_acc, mut i) =
     (None, None, false, Vec::new(), FilterAcc::default(), 0);
   while i < args.len() {
@@ -1815,6 +1818,7 @@ fn parse_graph_build(args: &[OsString]) -> Result<Cmd, String> {
     match s {
       "-h" | "--help" => return Ok(Cmd::Help),
       "--full" => { full = true; i += 1; }
+      "--force" => { force = true; i += 1; }
       "--json" => { json = true; i += 1; }
       "--trust-workspace" => { trust_workspace = true; i += 1; }
       "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; }
@@ -1861,6 +1865,7 @@ fn parse_graph_build(args: &[OsString]) -> Result<Cmd, String> {
     scope,
     max_edge_symbols,
     full,
+    force,
     max_procs,
     memory_budget_mb,
     json,
@@ -1955,11 +1960,15 @@ fn parse_graph_export(args: &[OsString]) -> Result<Cmd, String> {
   Ok(Cmd::GraphExport { workspace: ws, format, mode, symbol, hops, max_nodes, out })
 }
 
+const GRAPH_BUILD_WAIT_READY_MS: u64 = 30_000;
+
+#[allow(clippy::struct_excessive_bools)]
 struct GraphBuildArgs {
   workspace: Option<PathBuf>,
   scope: Vec<PathBuf>,
   max_edge_symbols: usize,
   full: bool,
+  force: bool,
   max_procs: Option<usize>,
   memory_budget_mb: Option<u64>,
   json: bool,
@@ -2029,6 +2038,12 @@ fn emit_graph_build_report(
     if rep.capped {
       eprintln!("note: stopped at symbol/graph cap; re-run with `--full` or higher `--max-edge-symbols` to finish");
     }
+    for err in rep.errors.iter().take(5) {
+      eprintln!("warning: {}", clean_term(err));
+    }
+    if rep.errors.len() > 5 {
+      eprintln!("warning: ... and {} more", rep.errors.len() - 5);
+    }
   }
   if rep.discovered_files > 0
     && rep.added_files == 0
@@ -2060,10 +2075,14 @@ fn run_graph_build(args: GraphBuildArgs) -> ExitCode {
   };
   let ws_id = WorkspaceId::from_canonical_dir(&ws);
   let snap_path = snapshot_path(&resolved_state.kvor_dir, &ws_id);
-  let mut graph = match load_snapshot(&snap_path, Some(&ws_id)) {
-    Ok(loaded) => loaded.graph,
-    Err(SnapshotError::NotFound) => CodeGraph::new(),
-    Err(err) => return emit_graph_error("snapshot_error", &err.to_string(), args.json),
+  let mut graph = if args.force {
+    CodeGraph::new()
+  } else {
+    match load_snapshot(&snap_path, Some(&ws_id)) {
+      Ok(loaded) => loaded.graph,
+      Err(SnapshotError::NotFound) => CodeGraph::new(),
+      Err(err) => return emit_graph_error("snapshot_error", &err.to_string(), args.json),
+    }
   };
   let allowed = match AllowedRoots::new([&ws]) {
     Ok(a) => a,
@@ -2098,7 +2117,7 @@ fn run_graph_build(args: GraphBuildArgs) -> ExitCode {
     scope: args.scope,
     max_edge_symbols: args.max_edge_symbols,
     full: args.full,
-    wait_ready_ms: None,
+    wait_ready_ms: Some(GRAPH_BUILD_WAIT_READY_MS),
     snapshot_path: Some(snap_path.clone()),
     emit_progress: args.full && !args.json,
     ..HarvestOptions::default()
@@ -3386,7 +3405,13 @@ mod tests {
     ]))?;
     assert!(matches!(
       build,
-      Cmd::GraphBuild { max_edge_symbols: 500, full: true, json: true, trust_workspace: true, .. }
+      Cmd::GraphBuild { max_edge_symbols: 500, full: true, force: false, json: true, trust_workspace: true, .. }
+    ));
+
+    let forced = parse_cli(&args(&["graph", "build", "--force"]))?;
+    assert!(matches!(
+      forced,
+      Cmd::GraphBuild { force: true, full: false, json: false, .. }
     ));
 
     let export = parse_cli(&args(&[

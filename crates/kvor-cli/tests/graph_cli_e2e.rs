@@ -396,3 +396,155 @@ fn graph_cli_live_mock_build_export_untrusted_cap_full_and_corrupt_snapshot() ->
   assert_eq!(bad_export.status.code(), Some(2));
   Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn graph_cli_force_rebuild_recovers_corrupt_snapshot_and_preserves_untrusted() -> TestResult {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let tmp = Tmp::new("force")?;
+  let bin_dir = tmp.0.join("bins");
+  let log_file = tmp.0.join("logs/ra.log");
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  compile_mock_ra(&bin_dir)?;
+
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"force\"\nversion = \"0.1.0\"\n")?;
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let kvor_home = tmp.kvor_home();
+  let home = tmp.home();
+  let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+  let snap_path = snapshot_path(&kvor_home, &ws_id);
+
+  // 0. `--help` advertises `--force`.
+  let help = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .arg("--help")
+    .output()?;
+  assert_eq!(help.status.code(), Some(0));
+  assert!(String::from_utf8_lossy(&help.stdout).contains("[--force]"));
+
+  // 1. Initial full build populates snapshot.
+  let init_build = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_GRAPH_LOG", &log_file)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--full", "--json"])
+    .output()?;
+  assert_eq!(init_build.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&init_build.stderr));
+  let init_j = parse_json_bytes(&init_build.stdout)?;
+  assert_eq!(init_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(init_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(2));
+
+  // 2. Incremental no-op build skips unchanged files.
+  let noop_build = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--json"])
+    .output()?;
+  assert_eq!(noop_build.status.code(), Some(0));
+  let noop_j = parse_json_bytes(&noop_build.stdout)?;
+  assert_eq!(noop_j.get("unchanged_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(noop_j.get("added_files").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(noop_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(0));
+
+  // 3. `--force` before `--workspace` discards cached snapshot and re-hydrates all files.
+  let forced_build = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--force", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--json"])
+    .output()?;
+  assert_eq!(forced_build.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&forced_build.stderr));
+  let forced_j = parse_json_bytes(&forced_build.stdout)?;
+  assert_eq!(forced_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(forced_j.get("unchanged_files").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(forced_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(forced_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(0));
+
+  // 4. Untrusted `--force` exits 3, never spawns LSP, and preserves existing valid snapshot.
+  let _ = fs::remove_file(&log_file);
+  let untrusted_forced = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_GRAPH_LOG", &log_file)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--force", "--json"])
+    .output()?;
+  assert_eq!(untrusted_forced.status.code(), Some(3));
+  assert!(!log_file.exists(), "untrusted --force spawned rust-analyzer");
+  let preserved_export = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "json", "--mode", "ego", "--symbol", "caller", "--hops", "2"])
+    .output()?;
+  assert_eq!(preserved_export.status.code(), Some(0));
+  let pe_j = parse_json_bytes(&preserved_export.stdout)?;
+  assert_eq!(pe_j.get("edge_count").and_then(JsonValue::as_u64), Some(1));
+
+  // 5. Corrupt snapshot on disk: `--force` bypasses load_snapshot and rebuilds cleanly.
+  let mut bytes = fs::read(&snap_path)?;
+  bytes[12] ^= 0xFF;
+  fs::write(&snap_path, bytes)?;
+  let recover = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--force", "--json"])
+    .output()?;
+  assert_eq!(recover.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&recover.stderr));
+  let rec_j = parse_json_bytes(&recover.stdout)?;
+  assert_eq!(rec_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(rec_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(2));
+  let after_recover = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .args(["graph", "export", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--format", "json", "--mode", "ego", "--symbol", "caller", "--hops", "2"])
+    .output()?;
+  assert_eq!(after_recover.status.code(), Some(0));
+  Ok(())
+}

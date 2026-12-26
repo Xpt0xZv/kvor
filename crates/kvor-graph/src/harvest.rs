@@ -7,9 +7,10 @@ use crate::model::{
 use crate::storage::{SnapshotError, now_unix_secs, save_snapshot, save_snapshot_reporting_compaction};
 use kvor_core::{
   AllowedRoots, CallOptions, IgnoreStack, KvorError, MAX_FILE_BYTES, MAX_WALK_DEPTH,
-  SemanticHandleOutcome, ValidatedWorkspacePath, WorkspaceId, WorkspaceSession,
-  file_uri_to_path_with_roots, is_pruned_dir_name, is_secret_or_vcs_path, route_path,
-  state::is_inside_protected_state_dir, strip_control_and_bidi, strip_windows_verbatim_prefix,
+  SemanticHandleOutcome, ServerState, ToolId, ValidatedWorkspacePath, WorkspaceId,
+  WorkspaceSession, file_uri_to_path_with_roots, is_pruned_dir_name, is_secret_or_vcs_path,
+  route_path, state::is_inside_protected_state_dir, strip_control_and_bidi,
+  strip_windows_verbatim_prefix,
 };
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{
@@ -344,14 +345,170 @@ fn lsp_pos_from_1b_utf8(
   buf.byte_offset_to_lsp(bo, enc)
 }
 
+fn is_ident_char(c: char) -> bool {
+  c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn first_ident_hit(line: &str, name: &str) -> Option<usize> {
+  if name.is_empty() {
+    return None;
+  }
+  let cl = name.chars().next().is_some_and(is_ident_char);
+  let cr = name.chars().next_back().is_some_and(is_ident_char);
+  let mut from = 0usize;
+  while let Some(rel) = line[from..].find(name) {
+    let start = from + rel;
+    let end = start + name.len();
+    let left_ok = !cl || line[..start].chars().next_back().is_none_or(|c| !is_ident_char(c));
+    let right_ok = !cr || line[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+    if left_ok && right_ok {
+      return Some(start);
+    }
+    from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+  }
+  None
+}
+
+fn advance_attr_brackets(s: &str, mut depth: usize, mut in_str: bool) -> (usize, bool, &str) {
+  let mut escaped = false;
+  for (idx, ch) in s.char_indices() {
+    if in_str {
+      if escaped {
+        escaped = false;
+      } else if ch == '\\' {
+        escaped = true;
+      } else if ch == '"' {
+        in_str = false;
+      }
+      continue;
+    }
+    match ch {
+      '"' => in_str = true,
+      '[' => depth = depth.saturating_add(1),
+      ']' => {
+        depth = depth.saturating_sub(1);
+        if depth == 0 {
+          return (0, false, &s[idx + 1..]);
+        }
+      }
+      _ => {}
+    }
+  }
+  (depth, in_str, "")
+}
+
+fn advance_block_comment(s: &str, mut depth: usize, nested: bool) -> (usize, &str) {
+  let bytes = s.as_bytes();
+  let mut i = 0usize;
+  while i + 1 < bytes.len() {
+    if nested && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+      depth = depth.saturating_add(1);
+      i += 2;
+    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+      depth = depth.saturating_sub(1);
+      i += 2;
+      if depth == 0 {
+        return (0, &s[i..]);
+      }
+    } else {
+      i += 1;
+    }
+  }
+  (depth, "")
+}
+
 fn resolve_symbol_lsp_pos(
   buf: &TextBuffer,
   enc: PositionEncoding,
+  lang: &str,
   name: &str,
   start_line: u32,
   start_col: u32,
   end_line: u32,
 ) -> LspPosition {
+  if !name.is_empty() && start_line >= 1 {
+    let is_python = lang == "python";
+    let nested_block_comments = lang == "rust";
+    let scan_end = end_line.min(start_line.saturating_add(64));
+    let text = buf.as_str();
+    let mut block_comment_depth = 0usize;
+    let mut attr_bracket_depth = 0usize;
+    let mut in_attr_string = false;
+
+    for line_1b in start_line..=scan_end {
+      let line_0b = line_1b.saturating_sub(1) as usize;
+      let Some((ls, le)) = buf.line_bounds(line_0b) else {
+        break;
+      };
+      let raw_line = &text[ls..le];
+      let mut rest = raw_line;
+
+      loop {
+        if attr_bracket_depth > 0 {
+          let (next_depth, next_in_str, after) =
+            advance_attr_brackets(rest, attr_bracket_depth, in_attr_string);
+          attr_bracket_depth = next_depth;
+          in_attr_string = next_in_str;
+          if attr_bracket_depth > 0 {
+            rest = "";
+            break;
+          }
+          rest = after;
+          continue;
+        }
+        if block_comment_depth > 0 {
+          let (next_depth, after) =
+            advance_block_comment(rest, block_comment_depth, nested_block_comments);
+          block_comment_depth = next_depth;
+          if block_comment_depth > 0 {
+            rest = "";
+            break;
+          }
+          rest = after;
+          continue;
+        }
+        rest = rest.trim_start();
+        if rest.is_empty()
+          || rest.starts_with("//")
+          || rest.starts_with('@')
+          || (is_python && rest.starts_with('#'))
+        {
+          rest = "";
+          break;
+        }
+        if rest.starts_with("/*") {
+          let (next_depth, after) = advance_block_comment(&rest[2..], 1, nested_block_comments);
+          block_comment_depth = next_depth;
+          rest = after;
+          continue;
+        }
+        if rest.starts_with('*') {
+          rest = "";
+          break;
+        }
+        if rest.starts_with("#[") || rest.starts_with("#![") {
+          let (next_depth, next_in_str, after) = advance_attr_brackets(&rest[1..], 0, false);
+          attr_bracket_depth = next_depth;
+          in_attr_string = next_in_str;
+          rest = after;
+          continue;
+        }
+        if rest.starts_with("#!") {
+          rest = "";
+          break;
+        }
+        break;
+      }
+
+      if rest.is_empty() {
+        continue;
+      }
+      if let Some(rel) = first_ident_hit(rest, name) {
+        let rest_start = ls + (raw_line.len() - rest.len());
+        return buf.byte_offset_to_lsp(rest_start + rel, enc);
+      }
+    }
+  }
   if !name.is_empty()
     && let Some(line_1b) = OneBasedLine::new(start_line)
     && let Ok(anc) = (SymbolAnchor {
@@ -453,6 +610,27 @@ fn remaining_call_opts(ws: &Path, base_wait: Option<u64>, deadline: Option<Insta
   CallOptions { workspace: Some(ws), wait_ready_ms }
 }
 
+fn call_opts_for_path<'a>(
+  ws: &'a Path,
+  path: &Path,
+  opts: &HarvestOptions,
+  indexing_tools: &HashSet<ToolId>,
+) -> CallOptions<'a> {
+  let already_indexing = !indexing_tools.is_empty()
+    && route_path(path).is_some_and(|(spec, _)| spec.semantic.iter().any(|t| indexing_tools.contains(t)));
+  let base_wait = if already_indexing { Some(0) } else { opts.wait_ready_ms };
+  remaining_call_opts(ws, base_wait, opts.deadline)
+}
+
+fn tool_not_ready(sem: &kvor_core::SemanticFileHandle) -> bool {
+  let bin = sem.tool.bin_name();
+  sem
+    .server_status
+    .iter()
+    .any(|s| s.tool == bin && s.state != ServerState::Ready)
+    || sem.handle.has_active_progress()
+}
+
 /// Runs two-tier incremental harvesting against `session` and updates `graph` in place.
 ///
 /// # Errors
@@ -494,6 +672,7 @@ pub fn harvest_workspace(
 
   let mut hash_buf = vec![0u8; HASH_BUF_BYTES];
   let mut dirty_handled: HashSet<String> = HashSet::new();
+  let mut indexing_tools: HashSet<ToolId> = HashSet::new();
   let mut tier1_attempted = 0usize;
   let mut stop_tier2 = false;
   for df in &discovered {
@@ -525,7 +704,7 @@ pub fn harvest_workspace(
       dirty_handled.insert(df.rel_slash.clone());
     }
     tier1_attempted += 1;
-    let call_opts = remaining_call_opts(ws, opts.wait_ready_ms, opts.deadline);
+    let call_opts = call_opts_for_path(ws, &df.path, opts, &indexing_tools);
 
     match session.acquire_semantic_handle(ws, &df.path, call_opts) {
       Ok(SemanticHandleOutcome::UntrustedSkipped { skipped_untrusted, .. }) => {
@@ -537,6 +716,11 @@ pub fn harvest_workspace(
         report.skipped_inactive_files += 1;
       }
       Ok(SemanticHandleOutcome::Ready(sem)) => {
+        if tool_not_ready(&sem) {
+          indexing_tools.insert(sem.tool);
+        } else {
+          indexing_tools.remove(&sem.tool);
+        }
         report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
         match sem.handle.document_symbols(sem.vp.file_uri()) {
           Ok(None) => {
@@ -610,6 +794,7 @@ pub fn harvest_workspace(
   let dirty_total = dirty_paths.len();
 
   let mut uri_resolver = UriResolver::new(&allowed, ws, &protected);
+  let mut tier2_indexing_tools: HashSet<ToolId> = HashSet::new();
   let mut since_checkpoint_files = 0usize;
   let mut last_checkpoint_at = Instant::now();
   let mut printed_progress = false;
@@ -657,11 +842,23 @@ pub fn harvest_workspace(
       since_checkpoint_files += 1;
     } else {
       let abs_path = ws.join(rel_path);
-      let call_opts = remaining_call_opts(ws, opts.wait_ready_ms, opts.deadline);
+      if !tier2_indexing_tools.is_empty()
+        && route_path(&abs_path)
+          .is_some_and(|(spec, _)| spec.semantic.iter().any(|t| tier2_indexing_tools.contains(t)))
+      {
+        continue;
+      }
+      let call_opts = call_opts_for_path(ws, &abs_path, opts, &indexing_tools);
       let file_complete = match session.acquire_semantic_handle(ws, &abs_path, call_opts) {
         Ok(SemanticHandleOutcome::Ready(sem)) => {
+          if tool_not_ready(&sem) {
+            indexing_tools.insert(sem.tool);
+            tier2_indexing_tools.insert(sem.tool);
+          } else {
+            indexing_tools.remove(&sem.tool);
+          }
           report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
-          hydrate_file_symbols(
+          let ok = hydrate_file_symbols(
             &sem,
             file_id,
             &symbols,
@@ -671,7 +868,12 @@ pub fn harvest_workspace(
             max_edge_symbols,
             &mut report,
             &mut stop_tier2,
-          )
+          );
+          if !ok && tool_not_ready(&sem) {
+            indexing_tools.insert(sem.tool);
+            tier2_indexing_tools.insert(sem.tool);
+          }
+          ok
         }
         Ok(SemanticHandleOutcome::UntrustedSkipped { skipped_untrusted, .. }) => {
           report.skipped_untrusted.extend(skipped_untrusted);
@@ -871,6 +1073,14 @@ fn hydrate_file_symbols(
 ) -> bool {
   let uri = sem.vp.file_uri();
   let enc = sem.caps.position_encoding;
+  if tool_not_ready(sem) {
+    report.push_error(&format!(
+      "{}: {} is still indexing (not ready); edges not cached",
+      sem.vp.rel_slash(),
+      sem.tool.bin_name()
+    ));
+    return false;
+  }
   let mut file_complete = true;
 
   for (sym_id, kind, name, start_line, start_col, end_line) in symbols {
@@ -881,7 +1091,15 @@ fn hydrate_file_symbols(
       *stop_tier2 = true;
       return false;
     }
-    let pos = resolve_symbol_lsp_pos(&sem.buffer, enc, name, *start_line, *start_col, *end_line);
+    let pos = resolve_symbol_lsp_pos(
+      &sem.buffer,
+      enc,
+      sem.spec.lang,
+      name,
+      *start_line,
+      *start_col,
+      *end_line,
+    );
     let mut used_call_hierarchy = false;
 
     if *kind == NodeKind::Function && sem.caps.call_hierarchy_provider {
@@ -939,6 +1157,15 @@ fn hydrate_file_symbols(
     }
 
     report.hydrated_symbols += 1;
+  }
+
+  if file_complete && tool_not_ready(sem) {
+    report.push_error(&format!(
+      "{}: {} is still indexing (not ready); edges not cached",
+      sem.vp.rel_slash(),
+      sem.tool.bin_name()
+    ));
+    return false;
   }
 
   file_complete
@@ -1395,6 +1622,420 @@ mod tests {
     assert_eq!(rep.hydrated_files, 2);
     assert_eq!(rep.dirty_files_remaining, 1);
     assert!(rep.capped);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn resolve_symbol_lsp_pos_skips_doc_comments_and_attributes() {
+    let rust_src = "\
+/// Line 1 doc comment about compute_score.
+/// Line 2 doc comment.
+/// Line 3 doc comment.
+/// Line 4 doc comment.
+/// Line 5 doc comment.
+/// Line 6 doc comment.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_score(x: i32) -> i32 {
+  x
+}
+";
+    let buf = TextBuffer::new(rust_src);
+    let pos_u8 = resolve_symbol_lsp_pos(&buf, PositionEncoding::Utf8, "rust", "compute_score", 1, 1, 11);
+    assert_eq!(pos_u8, LspPosition { line: 8, character: 7 });
+    let pos_u16 = resolve_symbol_lsp_pos(&buf, PositionEncoding::Utf16, "rust", "compute_score", 1, 1, 11);
+    assert_eq!(pos_u16, LspPosition { line: 8, character: 7 });
+
+    // Inline attribute on same line as declaration, plus block doc comment mentioning name.
+    let rust_inline = "\
+/** Block doc mentioning inline_fn.
+ * Continuation line.
+ */
+#[allow(inline_fn)]
+#[inline] pub fn inline_fn() {}
+";
+    let inline_buf = TextBuffer::new(rust_inline);
+    let inline_pos = resolve_symbol_lsp_pos(&inline_buf, PositionEncoding::Utf8, "rust", "inline_fn", 1, 1, 5);
+    assert_eq!(inline_pos, LspPosition { line: 4, character: 17 });
+
+    // Multi-line attribute whose inner token matches the symbol name.
+    let rust_multiline_attr = "\
+#[cfg_attr(
+  feature = \"x\",
+  allow(attr_fn)
+)]
+pub fn attr_fn() {}
+";
+    let attr_buf = TextBuffer::new(rust_multiline_attr);
+    let attr_pos = resolve_symbol_lsp_pos(&attr_buf, PositionEncoding::Utf8, "rust", "attr_fn", 1, 1, 5);
+    assert_eq!(attr_pos, LspPosition { line: 4, character: 7 });
+
+    // Nested Rust block comment and multi-line attribute string containing `]` and symbol name.
+    let nested_src = "/* a /* b */ sym */ pub fn sym() {}\n";
+    let nested_buf = TextBuffer::new(nested_src);
+    assert_eq!(
+      resolve_symbol_lsp_pos(&nested_buf, PositionEncoding::Utf8, "rust", "sym", 1, 1, 1),
+      LspPosition { line: 0, character: 27 }
+    );
+    let attr_str_src = "#[doc = \"a\n] attr_str\nb\"]\npub fn attr_str() {}\n";
+    let attr_str_buf = TextBuffer::new(attr_str_src);
+    assert_eq!(
+      resolve_symbol_lsp_pos(&attr_str_buf, PositionEncoding::Utf8, "rust", "attr_str", 1, 1, 4),
+      LspPosition { line: 3, character: 7 }
+    );
+
+    // Python comment + decorator skipped; JS/TS private field `#secret` preserved.
+    let py_src = "# helper py_fn\n@dec(\"py_fn\")\ndef py_fn():\n  pass\n";
+    let py_buf = TextBuffer::new(py_src);
+    assert_eq!(
+      resolve_symbol_lsp_pos(&py_buf, PositionEncoding::Utf8, "python", "py_fn", 1, 1, 4),
+      LspPosition { line: 2, character: 4 }
+    );
+    let ts_src = "class C {\n  #secret = 1;\n}\n";
+    let ts_buf = TextBuffer::new(ts_src);
+    assert_eq!(
+      resolve_symbol_lsp_pos(&ts_buf, PositionEncoding::Utf8, "typescript", "#secret", 2, 1, 2),
+      LspPosition { line: 1, character: 2 }
+    );
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn indexing_server_does_not_cache_edges_hydrated_and_recovers_when_ready() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_json::rpc_notification;
+
+    let tmp = TmpWs::new("indexing")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"idx\"\nversion = \"0.1.0\"\n")?;
+    let file_a = ws_raw.join("src/a.rs");
+    let file_b = ws_raw.join("src/b.rs");
+    fs::write(&file_a, "pub fn caller() {\n  target();\n}\n")?;
+    fs::write(&file_b, "pub fn target() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_a)?))?;
+    let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_b)?))?;
+
+    let s2c_injector: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let s2c_injector_c = Arc::clone(&s2c_injector);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+      if tool != ToolId::RustAnalyzer {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+      }
+      let (c2s_tx, c2s_rx) = mpsc::channel();
+      let (s2c_tx, s2c_rx) = mpsc::channel();
+      *s2c_injector_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s2c_tx.clone());
+      let ua = uri_a.clone();
+      let ub = uri_b.clone();
+      thread::spawn(move || -> Result<(), FrameError> {
+        let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+        let mut sw = BufWriter::new(ChW(s2c_tx));
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+          let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            continue;
+          };
+          let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+          match method {
+            "initialize" => {
+              let caps = obj([
+                ("positionEncoding", "utf-8".into()),
+                ("documentSymbolProvider", true.into()),
+                ("callHierarchyProvider", true.into()),
+                ("referencesProvider", true.into()),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+            }
+            "textDocument/documentSymbol" => {
+              write_content_length_frame(
+                &mut sw,
+                &rpc_notification(
+                  "$/progress",
+                  obj([
+                    ("token", "idx-1".into()),
+                    ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())])),
+                  ]),
+                ),
+                &mut wb,
+              )?;
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let syms = if norm_uri(doc_uri) == norm_uri(&ua) {
+                JsonValue::Array(vec![obj([
+                  ("name", "caller".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 2, 1)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              } else {
+                JsonValue::Array(vec![obj([
+                  ("name", "target".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 0, 18)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+            }
+            "textDocument/prepareCallHierarchy" => {
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let is_b = norm_uri(doc_uri) == norm_uri(&ub);
+              let item = obj([
+                ("name", if is_b { "target" } else { "caller" }.into()),
+                ("kind", 12u32.into()),
+                ("uri", if is_b { ub.as_str() } else { ua.as_str() }.into()),
+                ("range", range_json(0, 0, 0, 15)),
+                ("selectionRange", range_json(0, 7, 0, 13)),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![item])), &mut wb)?;
+            }
+            "callHierarchy/incomingCalls" => {
+              let name = msg
+                .get("params")
+                .and_then(|p| p.get("item"))
+                .and_then(|i| i.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let calls = if name == "target" {
+                vec![obj([
+                  (
+                    "from",
+                    obj([
+                      ("name", "caller".into()),
+                      ("kind", 12u32.into()),
+                      ("uri", ua.as_str().into()),
+                      ("range", range_json(0, 0, 2, 1)),
+                      ("selectionRange", range_json(0, 7, 0, 13)),
+                    ]),
+                  ),
+                  ("fromRanges", JsonValue::Array(vec![range_json(1, 2, 1, 8)])),
+                ])]
+              } else {
+                Vec::new()
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(calls)), &mut wb)?;
+            }
+            "callHierarchy/outgoingCalls" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+            }
+            "shutdown" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+              break;
+            }
+            _ => {}
+          }
+        }
+        Ok(())
+      });
+      let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+      let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+      LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx))
+        .map_err(KvorError::Lsp)
+    });
+
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let mut graph = CodeGraph::new();
+    let opts = HarvestOptions {
+      wait_ready_ms: Some(100),
+      ..HarvestOptions::default()
+    };
+    let rep1 = harvest_workspace(&session, &canon_ws, &mut graph, &opts)?;
+    assert_eq!(rep1.added_files, 2);
+    assert_eq!(rep1.hydrated_files, 0);
+    assert_eq!(rep1.dirty_files_remaining, 2);
+    assert!(rep1.errors.iter().any(|e| e.contains("indexing")));
+    assert!(graph.files_iter().all(|m| !m.edges_hydrated));
+
+    // Finish background indexing and re-run: dirty files should hydrate cleanly.
+    let tx = s2c_injector
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .take()
+      .ok_or("missing mock sender")?;
+    let mut end_frame = Vec::new();
+    let mut scratch = Vec::new();
+    write_content_length_frame(
+      &mut end_frame,
+      &rpc_notification(
+        "$/progress",
+        obj([("token", "idx-1".into()), ("value", obj([("kind", "end".into())]))]),
+      ),
+      &mut scratch,
+    )?;
+    tx.send(end_frame)?;
+    drop(tx);
+
+    let rep2 = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        wait_ready_ms: Some(1_000),
+        ..HarvestOptions::default()
+      },
+    )?;
+    assert_eq!(rep2.hydrated_files, 2);
+    assert_eq!(rep2.dirty_files_remaining, 0);
+    assert!(graph.files_iter().all(|m| m.edges_hydrated));
+    let call_edges = graph.live_edges().filter(|(_, e)| e.kind != EdgeKind::Defines).count();
+    assert_eq!(call_edges, 1);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn multi_tool_route_skips_rewait_and_tier2_while_primary_indexing() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_json::rpc_notification;
+
+    let tmp = TmpWs::new("multi-idx")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("pyproject.toml"), "[project]\nname = \"midx\"\nversion = \"0.1.0\"\n")?;
+    for stem in ["a", "b", "c"] {
+      fs::write(ws_raw.join(format!("src/{stem}.py")), format!("def fn_{stem}():\n  pass\n"))?;
+    }
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+
+    // Deterministic check on both multi-tool routes: Python ([Ty, Ruff]) and TS ([TsLs, Biome]).
+    let opts = HarvestOptions {
+      wait_ready_ms: Some(30_000),
+      ..HarvestOptions::default()
+    };
+    let mut py_indexing = HashSet::new();
+    py_indexing.insert(ToolId::Ty);
+    assert_eq!(
+      call_opts_for_path(&canon_ws, Path::new("src/a.py"), &opts, &py_indexing).wait_ready_ms,
+      Some(0)
+    );
+    let mut ts_indexing = HashSet::new();
+    ts_indexing.insert(ToolId::TypeScriptLanguageServer);
+    assert_eq!(
+      call_opts_for_path(&canon_ws, Path::new("src/a.ts"), &opts, &ts_indexing).wait_ready_ms,
+      Some(0)
+    );
+
+    let ref_calls = Arc::new(AtomicU64::new(0));
+    let ref_calls_c = Arc::clone(&ref_calls);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+      if tool != ToolId::Ty {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+      }
+      let (c2s_tx, c2s_rx) = mpsc::channel();
+      let (s2c_tx, s2c_rx) = mpsc::channel();
+      let refs = Arc::clone(&ref_calls_c);
+      thread::spawn(move || -> Result<(), FrameError> {
+        let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+        let mut sw = BufWriter::new(ChW(s2c_tx));
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        let mut sent_begin = false;
+        while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+          let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            continue;
+          };
+          let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+          match method {
+            "initialize" => {
+              let caps = obj([
+                ("positionEncoding", "utf-8".into()),
+                ("documentSymbolProvider", true.into()),
+                ("callHierarchyProvider", false.into()),
+                ("referencesProvider", true.into()),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+              if !sent_begin {
+                sent_begin = true;
+                write_content_length_frame(
+                  &mut sw,
+                  &rpc_notification(
+                    "$/progress",
+                    obj([
+                      ("token", "ty-idx-1".into()),
+                      ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())])),
+                    ]),
+                  ),
+                  &mut wb,
+                )?;
+              }
+            }
+            "textDocument/documentSymbol" => {
+              let syms = JsonValue::Array(vec![obj([
+                ("name", "fn_x".into()),
+                ("kind", 12u32.into()),
+                ("range", range_json(0, 0, 1, 6)),
+                ("selectionRange", range_json(0, 4, 0, 8)),
+              ])]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+            }
+            "textDocument/references" => {
+              refs.fetch_add(1, Ordering::Relaxed);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+            }
+            "shutdown" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+              break;
+            }
+            _ => {}
+          }
+        }
+        Ok(())
+      });
+      let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+      let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+      LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx))
+        .map_err(KvorError::Lsp)
+    });
+
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let mut graph = CodeGraph::new();
+    let started = Instant::now();
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        wait_ready_ms: Some(1_000),
+        ..HarvestOptions::default()
+      },
+    )?;
+    let elapsed = started.elapsed();
+
+    // Only the initial file may wait up to 1s; b.py/c.py must not re-wait or re-enter Tier 2.
+    assert!(
+      elapsed < Duration::from_millis(1_800),
+      "expected at most one wait while ty is indexing, took {elapsed:?}"
+    );
+    assert_eq!(rep.added_files, 3);
+    assert_eq!(rep.hydrated_files, 0);
+    assert_eq!(rep.dirty_files_remaining, 3);
+    assert_eq!(rep.errors.len(), 1, "expected only first dirty file to enter Tier 2: {:?}", rep.errors);
+    assert!(rep.errors[0].contains("indexing"));
+    assert_eq!(ref_calls.load(Ordering::Relaxed), 0);
+    assert!(graph.files_iter().all(|m| !m.edges_hydrated));
     session.shutdown();
     Ok(())
   }
