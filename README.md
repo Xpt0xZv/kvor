@@ -8,7 +8,7 @@ It combines three pure-`std` subsystems:
 
 - **Multi-LSP Multiplexer (`kvor-core` + `kvor-lsp`)**: Supervises 11 child language servers per `(ToolId, SubprojectRoot)`, fanning out polyglot files concurrently (`.py` to `ruff` + `ty`; `.js`/`.ts` to `biome` + `typescript-language-server`) with stat-on-access freshness, a `2s` `.gitignore`/`.kvorignore` scanner, and weighted LRU eviction.
 - **Verified Tool Registry (`kvor-registry`)**: Deterministic, offline-by-default installer targeting `$KVOR_HOME/bin` (default `~/.kvor/bin`, Unix XDG fallback) for 6 managed tools (`tvek`, `svol`, `ruff`, `ty`, `biome`, `taplo`) with compiled-in `github.com` release pins, in-tree FIPS 180-4 SHA-256 verification, `tar -tvf` Zip-Slip auditing, and bounded `gzip -dc` decompression.
-- **`stdio` MCP Server (`kvor-mcp`)**: Token-budgeted JSON-RPC 2.0 MCP server (`stdin`/`stdout`, logs strictly to `stderr`) exposing a focused 7-tool surface (`set_workspace`, `get_diagnostics`, `apply_safe_fixes`, `inspect_symbol`, `find_symbol`, `validate_edit`, `file_outline`) with stateless `workspace?`, multi-file speculative validation, and `--read-only` enforcement.
+- **`stdio` MCP Server (`kvor-mcp`)**: Token-budgeted JSON-RPC 2.0 MCP server (`stdin`/`stdout`, logs strictly to `stderr`) exposing a focused 8-tool surface (`set_workspace`, `get_diagnostics`, `apply_safe_fixes`, `inspect_symbol`, `find_symbol`, `validate_edit`, `file_outline`, `explore_graph`) with stateless `workspace?`, multi-file speculative validation, and `--read-only` enforcement.
 
 ---
 
@@ -47,12 +47,12 @@ It combines three pure-`std` subsystems:
 - **Linux / macOS (`scripts/install.sh`):**
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.sh | sh
-  # Optional overrides: KVOR_VERSION=v0.1.1 KVOR_INSTALL_DIR=/usr/local/bin
+  # Optional overrides: KVOR_VERSION=v0.2.0 KVOR_INSTALL_DIR=/usr/local/bin
   ```
 - **Windows PowerShell (`scripts/install.ps1`):**
   ```powershell
   irm https://raw.githubusercontent.com/Xpt0xZv/kvor/main/scripts/install.ps1 | iex
-  # Or download first and pass: -Version v0.1.1 -InstallDir C:\kvor\bin -AddToPath
+  # Or download first and pass: -Version v0.2.0 -InstallDir C:\kvor\bin -AddToPath
   ```
 - **Cargo Binstall:**
   ```sh
@@ -113,6 +113,15 @@ kvor check . --workspace /path/to/repo --max-lsp-procs 8 --json
 ```
 
 Exit codes: `0` clean, `1` errors reported, `2` CLI/runtime/missing-tool error, `3` all checked files skipped because their server requires workspace trust.
+
+```sh
+# Build an incremental local code-graph snapshot and export views (mermaid | dot | json)
+kvor graph build --workspace /path/to/repo
+kvor graph export --format mermaid --mode coupling
+kvor graph export --mode ego --symbol <name> --hops 2
+```
+
+`kvor graph build` accepts `[--scope <path>...] [--full] [--force] [--max-edge-symbols <1..=50000>] [--wait-ready-secs <1..=600>] [--json]`; `kvor graph export` accepts `[--format <mermaid|dot|json>] [--mode <coupling|hotspots|ego|impact>] [--symbol <name>] [--hops <1..=3>] [--max-nodes <1..=2000>] [--out <file>]`.
 
 ### 4. Run as an MCP Server (`stdio`)
 
@@ -180,7 +189,7 @@ kvor trust --remove /path/to/repo
 
 ---
 
-## MCP 7-Tool Surface
+## MCP 8-Tool Surface
 
 All LSP tools accept stateless `workspace?` (within `--allowed-root`), `wait_ready_ms?` (`0..=5000`), and emit `server_status` (`ready`, `indexing`, `untrusted_skipped`, `degraded`).
 
@@ -193,6 +202,7 @@ All LSP tools accept stateless `workspace?` (within `--allowed-root`), `wait_rea
 | **`find_symbol`** | `query`, `workspace?`, `kind?`, `max_results?`, `wait_ready_ms?` | Search workspace symbols (`1..=50`, default `20`; `query` `1..=128` bytes) across LSPs supporting `workspace/symbol` (`rust-analyzer`, `gopls`, `ty`, `typescript-language-server`, `svelteserver`, `astro-ls`). |
 | **`validate_edit`** | `file` + `edits?`/`full_content?` or `changes[]`, `workspace?`, `write_if_clean?`, `cross_file?`, `wait_ready_ms?` | Speculatively validate single-file patches or multi-file `changes[]` (`1..=8` files, `<= 128` total hunks; `full_content <= 120` lines), compute net-new diagnostics, and either commit atomically (`write_if_clean: true` when clean and ready) or roll back. |
 | **`file_outline`** | `file`, `workspace?`, `max_symbols?`, `wait_ready_ms?` | List a flat 1-based symbol outline (`1..=200`, default `100`) via LSP `documentSymbol` without reading the whole file. |
+| **`explore_graph`** | `mode`, `symbol?`, `hops?`, `limit?`, `refresh?`, `workspace?`, `wait_ready_ms?` | Query cached code-graph views (`ego`, `impact`, `hotspots`, `file_coupling`; `hops` `1..=3`, `limit` `1..=50`), optionally refreshing stale snapshots (`refresh: true`, blocked under `--read-only`). |
 
 ---
 

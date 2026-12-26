@@ -1,7 +1,7 @@
 {
   "name": "kvor",
   "displayName": "kvor Multi-LSP MCP",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Zero-dependency, pure-std Rust multi-LSP multiplexer and stdio MCP server with dynamic MCP roots/list support, token-budgeted navigation, diagnostics, and atomic speculative edit validation.",
   "suggestedPrompts": [
     "Inspect symbols and callers with kvor before modifying shared code",
