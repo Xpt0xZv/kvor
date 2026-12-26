@@ -211,6 +211,15 @@ pub fn filter_function_local_variables(symbols: &[SymbolInput]) -> Vec<SymbolInp
       fn_ranges.push(((sym.start_line, sym.start_col), (sym.end_line, sym.end_col)));
     }
   }
+  fn_ranges.sort_unstable_by_key(|&(start, _)| start);
+  let mut prefix_max_end: Vec<(u32, u32)> = Vec::with_capacity(fn_ranges.len());
+  let mut running_max = (0u32, 0u32);
+  for &(_, end) in &fn_ranges {
+    if end > running_max {
+      running_max = end;
+    }
+    prefix_max_end.push(running_max);
+  }
   let mut kept = Vec::with_capacity(symbols.len());
   for sym in symbols {
     if sym.kind == NodeKind::Variable {
@@ -219,9 +228,10 @@ pub fn filter_function_local_variables(symbols: &[SymbolInput]) -> Vec<SymbolInp
       }
       let start = (sym.start_line, sym.start_col);
       let end = (sym.end_line, sym.end_col);
-      let strictly_enclosed = fn_ranges.iter().any(|&(fs, fe)| {
-        fs <= start && end <= fe && (fs < start || end < fe)
-      });
+      let j = fn_ranges.partition_point(|&(fs, _)| fs < start);
+      let k = fn_ranges[j..].partition_point(|&(fs, _)| fs == start) + j;
+      let strictly_enclosed = (j > 0 && prefix_max_end[j - 1] >= end)
+        || (k > j && prefix_max_end[k - 1] > end);
       if strictly_enclosed {
         continue;
       }
@@ -232,6 +242,52 @@ pub fn filter_function_local_variables(symbols: &[SymbolInput]) -> Vec<SymbolInp
 }
 
 type EdgeDedupKey = (NodeId, NodeId, u8, NodeId);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FileSymbolIndex {
+  /// Live symbol IDs in this file sorted by `(start_line, start_col, id)`.
+  by_start: Vec<NodeId>,
+  /// Implicit midpoint-split augmented interval-tree `max_end` parallel to `by_start`.
+  /// At `mid = lo + (hi - lo) / 2`, stores max `(end_line, end_col)` over `by_start[lo..hi]`.
+  subtree_max_end: Vec<(u32, u32)>,
+  /// Live symbol IDs in this file sorted by `(name, start_line, id)`.
+  by_name: Vec<NodeId>,
+}
+
+#[inline]
+fn enclosing_rank(node: &Node, nid: NodeId) -> (u32, u32, u8, NodeId) {
+  let span_lines = node.end_line.saturating_sub(node.start_line);
+  let span_cols = if span_lines == 0 {
+    node.end_col.saturating_sub(node.start_col)
+  } else {
+    u32::MAX
+  };
+  let kind_rank = u8::from(node.kind != NodeKind::Function);
+  (span_lines, span_cols, kind_rank, nid)
+}
+
+fn build_subtree_max_end(
+  nodes: &[Node],
+  by_start: &[NodeId],
+  out: &mut [(u32, u32)],
+  lo: usize,
+  hi: usize,
+) -> (u32, u32) {
+  if lo >= hi {
+    return (0, 0);
+  }
+  let mid = lo + (hi - lo) / 2;
+  let n = &nodes[by_start[mid].0 as usize];
+  let mut max_end = (n.end_line, n.end_col);
+  if lo < mid {
+    max_end = max_end.max(build_subtree_max_end(nodes, by_start, out, lo, mid));
+  }
+  if mid + 1 < hi {
+    max_end = max_end.max(build_subtree_max_end(nodes, by_start, out, mid + 1, hi));
+  }
+  out[mid] = max_end;
+  max_end
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CodeGraph {
@@ -249,6 +305,7 @@ pub struct CodeGraph {
   pub(crate) files: BTreeMap<NodeId, FileMeta>,
   pub(crate) symbols_by_name: HashMap<StrId, Vec<NodeId>>,
   pub(crate) symbols_by_file: HashMap<NodeId, Vec<NodeId>>,
+  pub(crate) file_sym_indexes: HashMap<NodeId, FileSymbolIndex>,
   live_node_count: usize,
   live_edge_count: usize,
   tombstone_nodes: usize,
@@ -286,10 +343,11 @@ impl CodeGraph {
     self.tombstone_nodes > 0 || self.tombstone_edges > 0
   }
 
-  /// Drops the write-only edge deduplication map to reduce RSS for read-only snapshots.
-  /// It is lazily rebuilt on the next `add_edge`, `invalidate_file`, or `compact` mutation.
+  /// Drops write-only and lazy lookup caches to reduce RSS for read-only snapshots.
+  /// They are lazily rebuilt on demand by mutations or `ensure_file_symbol_index`.
   pub fn shrink_for_read_only(&mut self) {
     self.edge_dedup = None;
+    drop(std::mem::take(&mut self.file_sym_indexes));
   }
 
   /// Returns `true` when the edge deduplication map is currently materialized.
@@ -375,6 +433,19 @@ impl CodeGraph {
         .saturating_add(sym_name_inner),
     );
     total = total.saturating_add(map_vec_bytes(&self.symbols_by_file));
+    let sym_idx_inner: usize = self.file_sym_indexes.values().fold(0usize, |acc, idx| {
+      acc
+        .saturating_add(idx.by_start.capacity().saturating_mul(size_of::<NodeId>()))
+        .saturating_add(idx.subtree_max_end.capacity().saturating_mul(size_of::<(u32, u32)>()))
+        .saturating_add(idx.by_name.capacity().saturating_mul(size_of::<NodeId>()))
+    });
+    total = total.saturating_add(
+      self
+        .file_sym_indexes
+        .capacity()
+        .saturating_mul(size_of::<NodeId>().saturating_add(size_of::<FileSymbolIndex>()).saturating_add(8))
+        .saturating_add(sym_idx_inner),
+    );
     total
   }
 
@@ -630,6 +701,7 @@ impl CodeGraph {
     self.live_node_count += 1;
     self.symbols_by_name.entry(name_id).or_default().push(sym_id);
     self.symbols_by_file.entry(file_id).or_default().push(sym_id);
+    self.file_sym_indexes.remove(&file_id);
     self.add_edge(file_id, sym_id, EdgeKind::Defines, file_id)?;
     Ok(sym_id)
   }
@@ -704,6 +776,7 @@ impl CodeGraph {
     let rel_path = self.str_of(meta.rel_path).to_owned();
     self.file_by_path.remove(&rel_path);
 
+    self.file_sym_indexes.remove(&file_id);
     let mut file_nodes = self.symbols_by_file.remove(&file_id).unwrap_or_default();
     file_nodes.push(file_id);
 
@@ -757,10 +830,47 @@ impl CodeGraph {
     true
   }
 
+  /// Builds the per-file sorted interval and name lookup index for `file_id` if not already cached.
+  pub fn ensure_file_symbol_index(&mut self, file_id: NodeId) {
+    if self.file_sym_indexes.contains_key(&file_id) {
+      return;
+    }
+    let Some(raw) = self.symbols_by_file.get(&file_id) else {
+      return;
+    };
+    let mut by_start: Vec<NodeId> = raw
+      .iter()
+      .copied()
+      .filter(|&nid| self.node(nid).is_some())
+      .collect();
+    if by_start.is_empty() {
+      return;
+    }
+    let nodes = &self.nodes;
+    by_start.sort_unstable_by_key(|&nid| {
+      let n = &nodes[nid.0 as usize];
+      (n.start_line, n.start_col, nid)
+    });
+    let mut subtree_max_end = vec![(0u32, 0u32); by_start.len()];
+    let _ = build_subtree_max_end(nodes, &by_start, &mut subtree_max_end, 0, by_start.len());
+    let mut by_name = by_start.clone();
+    by_name.sort_unstable_by_key(|&nid| {
+      let n = &nodes[nid.0 as usize];
+      (n.name, n.start_line, nid)
+    });
+    self.file_sym_indexes.insert(
+      file_id,
+      FileSymbolIndex { by_start, subtree_max_end, by_name },
+    );
+  }
+
   /// Finds the smallest live symbol in `file_id` enclosing 1-based `(line, col)`.
   #[must_use]
   pub fn enclosing_symbol(&self, file_id: NodeId, line: u32, col: u32) -> Option<NodeId> {
     let pos = (line, col);
+    if let Some(idx) = self.file_sym_indexes.get(&file_id) {
+      return self.query_enclosing_indexed(idx, pos);
+    }
     let mut best: Option<(u32, u32, u8, NodeId)> = None;
     for nid in self.symbols_in_file(file_id) {
       let Some(node) = self.node(nid) else {
@@ -769,14 +879,7 @@ impl CodeGraph {
       let start = (node.start_line, node.start_col);
       let end = (node.end_line, node.end_col);
       if start <= pos && pos <= end {
-        let span_lines = node.end_line.saturating_sub(node.start_line);
-        let span_cols = if span_lines == 0 {
-          node.end_col.saturating_sub(node.start_col)
-        } else {
-          u32::MAX
-        };
-        let kind_rank = u8::from(node.kind != NodeKind::Function);
-        let cand = (span_lines, span_cols, kind_rank, nid);
+        let cand = enclosing_rank(node, nid);
         if best.is_none_or(|b| cand < b) {
           best = Some(cand);
         }
@@ -785,9 +888,55 @@ impl CodeGraph {
     best.map(|(_, _, _, nid)| nid)
   }
 
+  fn query_enclosing_indexed(&self, idx: &FileSymbolIndex, pos: (u32, u32)) -> Option<NodeId> {
+    if idx.by_start.is_empty() {
+      return None;
+    }
+    let mut best: Option<(u32, u32, u8, NodeId)> = None;
+    let mut stack = [(0usize, 0usize); 64];
+    stack[0] = (0, idx.by_start.len());
+    let mut sp = 1usize;
+    while sp > 0 {
+      sp -= 1;
+      let (lo, hi) = stack[sp];
+      if lo >= hi {
+        continue;
+      }
+      let mid = lo + (hi - lo) / 2;
+      if idx.subtree_max_end.get(mid).is_none_or(|&m| m < pos) {
+        continue;
+      }
+      let nid = idx.by_start[mid];
+      if let Some(node) = self.node(nid) {
+        let start = (node.start_line, node.start_col);
+        let end = (node.end_line, node.end_col);
+        if start <= pos {
+          if pos <= end {
+            let cand = enclosing_rank(node, nid);
+            if best.is_none_or(|b| cand < b) {
+              best = Some(cand);
+            }
+          }
+          if mid + 1 < hi && sp < stack.len() {
+            stack[sp] = (mid + 1, hi);
+            sp += 1;
+          }
+        }
+      }
+      if lo < mid && sp < stack.len() {
+        stack[sp] = (lo, mid);
+        sp += 1;
+      }
+    }
+    best.map(|(_, _, _, nid)| nid)
+  }
+
   /// Finds the best matching symbol inside `file_id` by exact name, preferring closest `start_line`.
   #[must_use]
   pub fn find_symbol_in_file(&self, file_id: NodeId, name: &str, approx_line: u32) -> Option<NodeId> {
+    if let Some(idx) = self.file_sym_indexes.get(&file_id) {
+      return self.query_find_symbol_indexed(idx, name, approx_line);
+    }
     let mut best: Option<(u32, NodeId)> = None;
     for nid in self.symbols_in_file(file_id) {
       let Some(node) = self.node(nid) else {
@@ -804,9 +953,82 @@ impl CodeGraph {
     best.map(|(_, nid)| nid)
   }
 
+  fn query_find_symbol_indexed(
+    &self,
+    idx: &FileSymbolIndex,
+    name: &str,
+    approx_line: u32,
+  ) -> Option<NodeId> {
+    let &name_id = self.str_intern.get(name)?;
+    let by_name = &idx.by_name;
+    let first = by_name.partition_point(|&nid| {
+      self.nodes.get(nid.0 as usize).is_some_and(|n| n.name < name_id)
+    });
+    if first >= by_name.len()
+      || self.nodes.get(by_name[first].0 as usize).is_none_or(|n| n.name != name_id)
+    {
+      return None;
+    }
+    let end = first
+      + by_name[first..].partition_point(|&nid| {
+        self.nodes.get(nid.0 as usize).is_some_and(|n| n.name == name_id)
+      });
+    let bucket = &by_name[first..end];
+    let pos = bucket.partition_point(|&nid| {
+      self.nodes.get(nid.0 as usize).is_some_and(|n| n.start_line < approx_line)
+    });
+
+    let mut best: Option<(u32, NodeId)> = None;
+    let mut consider = |nid: NodeId| {
+      if let Some(node) = self.node(nid) {
+        let cand = (node.start_line.abs_diff(approx_line), nid);
+        if best.is_none_or(|b| cand < b) {
+          best = Some(cand);
+        }
+      }
+    };
+    if let Some(&nid) = bucket.get(pos)
+      && let Some(target_line) = self.nodes.get(nid.0 as usize).map(|n| n.start_line)
+    {
+      let mut i = pos;
+      while let Some(&cur) = bucket.get(i) {
+        if self.nodes.get(cur.0 as usize).is_none_or(|n| n.start_line != target_line) {
+          break;
+        }
+        consider(cur);
+        i += 1;
+      }
+    }
+    if pos > 0
+      && let Some(target_line) = self.nodes.get(bucket[pos - 1].0 as usize).map(|n| n.start_line)
+    {
+      let mut i = pos;
+      while i > 0 {
+        i -= 1;
+        let cur = bucket[i];
+        if self.nodes.get(cur.0 as usize).is_none_or(|n| n.start_line != target_line) {
+          break;
+        }
+        consider(cur);
+      }
+    }
+    best.map(|(_, nid)| nid)
+  }
+
   /// Compacts live strings, live nodes, and live edges densely into `0..len` in deterministic order
   /// and rebuilds all in-memory indexes.
   pub fn compact(&mut self) {
+    // Release old index maps before allocating compacted tables to cut peak RSS.
+    drop(std::mem::take(&mut self.out_edges));
+    drop(std::mem::take(&mut self.in_edges));
+    drop(std::mem::take(&mut self.edges_by_site_file));
+    self.edge_dedup = None;
+    drop(std::mem::take(&mut self.symbols_by_name));
+    drop(std::mem::take(&mut self.symbols_by_file));
+    drop(std::mem::take(&mut self.file_sym_indexes));
+    drop(std::mem::take(&mut self.str_intern));
+    drop(std::mem::take(&mut self.file_by_path));
+
     let mut node_remap: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
     let mut new_strings: Vec<String> = Vec::new();
     let mut new_str_intern: HashMap<String, StrId> = HashMap::new();
@@ -1018,7 +1240,7 @@ impl CodeGraph {
       return Err(GraphError::Invariant("file table count mismatch"));
     }
 
-    let mut edge_dedup: HashMap<EdgeDedupKey, EdgeId> = HashMap::with_capacity(edges.len());
+    let mut edge_dedup: HashSet<EdgeDedupKey> = HashSet::with_capacity(edges.len());
     for (idx, edge) in edges.iter().enumerate() {
       if (edge.from.0 as usize) >= node_count {
         return Err(GraphError::InvalidId("edge.from out of bounds"));
@@ -1035,9 +1257,9 @@ impl CodeGraph {
       if edge.kind.site_count() == 0 {
         return Err(GraphError::Invariant("edge.site_count must be >= 1"));
       }
-      let eid = EdgeId(u32::try_from(idx).map_err(|_| GraphError::LimitExceeded("MAX_EDGES"))?);
+      let _ = u32::try_from(idx).map_err(|_| GraphError::LimitExceeded("MAX_EDGES"))?;
       let key = (edge.from, edge.to, edge.kind.discriminant(), edge.site_file);
-      if edge_dedup.insert(key, eid).is_some() {
+      if !edge_dedup.insert(key) {
         return Err(GraphError::DuplicateEntry("edge dedup key"));
       }
     }
@@ -1061,6 +1283,7 @@ impl CodeGraph {
       files,
       symbols_by_name: HashMap::new(),
       symbols_by_file: HashMap::new(),
+      file_sym_indexes: HashMap::new(),
       tombstone_nodes: 0,
       tombstone_edges: 0,
     };
@@ -1069,17 +1292,21 @@ impl CodeGraph {
   }
 
   fn rebuild_indexes(&mut self, rebuild_edge_dedup: bool) {
+    self.edge_dedup = None;
+    drop(std::mem::take(&mut self.out_edges));
+    drop(std::mem::take(&mut self.in_edges));
+    drop(std::mem::take(&mut self.edges_by_site_file));
+    drop(std::mem::take(&mut self.symbols_by_name));
+    drop(std::mem::take(&mut self.symbols_by_file));
+    drop(std::mem::take(&mut self.file_sym_indexes));
     let n = self.nodes.len();
     self.out_edges = vec![Vec::new(); n];
     self.in_edges = vec![Vec::new(); n];
-    self.edges_by_site_file.clear();
     let mut dedup_opt = if rebuild_edge_dedup {
       Some(HashMap::with_capacity(self.live_edge_count))
     } else {
       None
     };
-    self.symbols_by_name.clear();
-    self.symbols_by_file.clear();
 
     for (idx, node) in self.nodes.iter().enumerate() {
       if !self.node_alive[idx] {
@@ -1255,6 +1482,101 @@ mod tests {
     assert!(!g.has_edge_dedup());
     assert!(g.invalidate_file(fa));
     assert!(g.has_edge_dedup());
+    Ok(())
+  }
+
+  #[test]
+  fn filter_function_local_variables_handles_ties_and_prefix_max() {
+    let inputs = vec![
+      // Outer function strictly encloses later same-end variable.
+      sym(NodeKind::Function, "outer", None, 5, 1, 20, 10),
+      // Inner function has identical start & end to `same_span_var`, but `outer` starts earlier!
+      sym(NodeKind::Function, "exact_fn", None, 10, 1, 10, 20),
+      sym(NodeKind::Variable, "enclosed_by_outer", None, 10, 1, 10, 20),
+      // Separate equal-start functions: one matches `v_eq` exactly, one extends further.
+      sym(NodeKind::Function, "tie_short", None, 30, 1, 30, 15),
+      sym(NodeKind::Function, "tie_long", None, 30, 1, 35, 1),
+      sym(NodeKind::Variable, "v_eq_strict_by_end", None, 30, 1, 30, 15),
+      // Exact same range as the only enclosing function -> NOT strictly enclosed -> kept!
+      sym(NodeKind::Function, "solo_fn", None, 50, 1, 50, 10),
+      sym(NodeKind::Variable, "solo_same_span", None, 50, 1, 50, 10),
+      // Sibling outside all ranges -> kept!
+      sym(NodeKind::Variable, "outside", None, 60, 1, 60, 5),
+      // Variable straddling end of earlier function -> kept!
+      sym(NodeKind::Variable, "straddling", None, 15, 1, 21, 1),
+    ];
+    let kept = filter_function_local_variables(&inputs);
+    let names: Vec<&str> = kept.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+      names,
+      vec!["outer", "exact_fn", "tie_short", "tie_long", "solo_fn", "solo_same_span", "outside", "straddling"]
+    );
+  }
+
+  #[test]
+  fn indexed_enclosing_and_find_match_linear_on_nested_and_overlapping_symbols() -> Result<(), GraphError> {
+    let mut g = CodeGraph::new();
+    let f = g.add_file("src/nested.rs", [9; 32], "rust", true)?;
+    let s_struct = g.add_symbol(f, &sym(NodeKind::Type, "Svc", None, 1, 1, 200, 1))?;
+    let s_impl = g.add_symbol(f, &sym(NodeKind::Type, "Svc", None, 10, 1, 190, 1))?;
+    let s_method = g.add_symbol(f, &sym(NodeKind::Function, "handle", Some("Svc"), 20, 3, 60, 3))?;
+    let s_nested = g.add_symbol(f, &sym(NodeKind::Function, "helper", Some("handle"), 30, 5, 40, 5))?;
+    // Identical range tie-break: Function must win over Type.
+    let _s_tie_type = g.add_symbol(f, &sym(NodeKind::Type, "Tie", None, 70, 1, 80, 1))?;
+    let s_tie_fn = g.add_symbol(f, &sym(NodeKind::Function, "tie", None, 70, 1, 80, 1))?;
+    // Same-line span_cols tie-break.
+    let s_line_outer = g.add_symbol(f, &sym(NodeKind::Function, "outer_line", None, 90, 1, 90, 40))?;
+    let s_line_inner = g.add_symbol(f, &sym(NodeKind::Function, "inner_line", None, 90, 5, 90, 20))?;
+    // Many disjoint sibling methods inside the outer `Svc` span.
+    for i in 0..100u32 {
+      let base = 100 + i;
+      g.add_symbol(f, &sym(NodeKind::Function, "dup", Some("Svc"), base, 3, base, 25))?;
+    }
+
+    let queries = [
+      (1, 1, Some(s_struct)),
+      (12, 1, Some(s_impl)),
+      (25, 4, Some(s_method)),
+      (35, 6, Some(s_nested)),
+      (75, 1, Some(s_tie_fn)),
+      (90, 2, Some(s_line_outer)),
+      (90, 10, Some(s_line_inner)),
+      (201, 1, None),
+    ];
+    for (line, col, expected) in queries {
+      assert_eq!(g.enclosing_symbol(f, line, col), expected, "linear ({line}, {col})");
+    }
+    let before_order: Vec<NodeId> = g.symbols_in_file(f).collect();
+    g.ensure_file_symbol_index(f);
+    assert!(g.file_sym_indexes.contains_key(&f));
+    assert_eq!(g.symbols_in_file(f).collect::<Vec<_>>(), before_order);
+    for (line, col, expected) in queries {
+      assert_eq!(g.enclosing_symbol(f, line, col), expected, "indexed ({line}, {col})");
+    }
+
+    // find_symbol_in_file closest start_line and tie-breaking by NodeId.
+    let first_dup = g.find_symbol_in_file(f, "dup", 150);
+    g.shrink_for_read_only();
+    assert!(!g.file_sym_indexes.contains_key(&f));
+    g.ensure_file_symbol_index(f);
+    assert_eq!(g.find_symbol_in_file(f, "dup", 150), first_dup);
+    assert_eq!(g.find_symbol_in_file(f, "Svc", 5), Some(s_struct));
+    assert_eq!(g.find_symbol_in_file(f, "Svc", 6), Some(s_impl));
+    assert_eq!(g.find_symbol_in_file(f, "missing", 1), None);
+
+    // Equal-distance tie breaks to smallest NodeId (s_struct at line 1 vs s_impl at line 10 for approx=5..6).
+    let tie_sym = g.add_symbol(f, &sym(NodeKind::Function, "pair", None, 10, 1, 10, 5))?;
+    assert!(!g.file_sym_indexes.contains_key(&f), "add_symbol must invalidate file index");
+    let _tie_sym2 = g.add_symbol(f, &sym(NodeKind::Function, "pair", None, 14, 1, 14, 5))?;
+    g.ensure_file_symbol_index(f);
+    assert_eq!(g.find_symbol_in_file(f, "pair", 12), Some(tie_sym));
+
+    // compact and invalidate_file drop the lazy index.
+    g.compact();
+    assert!(g.file_sym_indexes.is_empty());
+    g.ensure_file_symbol_index(NodeId(0));
+    assert!(g.invalidate_file(NodeId(0)));
+    assert!(g.file_sym_indexes.is_empty());
     Ok(())
   }
 }

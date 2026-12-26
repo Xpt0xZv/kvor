@@ -5,7 +5,7 @@ use crate::model::{
   MAX_STRING_BYTES, Node, NodeId, NodeKind, StrId,
 };
 use kvor_core::WorkspaceId;
-use kvor_registry::sha256::Sha256;
+use kvor_hash::Sha256;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -589,18 +589,58 @@ pub fn load_snapshot(
     return Err(SnapshotError::TooLarge);
   }
 
-  decode_snapshot(&raw, expected_ws_id)
+  let tables = decode_snapshot_tables(&raw, expected_ws_id)?;
+  // Release raw snapshot bytes (up to 64 MiB) before allocating graph index tables.
+  drop(raw);
+  let graph = CodeGraph::from_dense_tables(
+    tables.strings,
+    tables.file_entries,
+    tables.nodes,
+    tables.edges,
+  )?;
+  Ok(LoadedSnapshot {
+    built_at_unix_secs: tables.built_at_unix_secs,
+    workspace_hash: tables.workspace_hash,
+    graph,
+  })
+}
+
+struct DecodedSnapshotTables {
+  built_at_unix_secs: u64,
+  workspace_hash: [u8; 16],
+  strings: Vec<String>,
+  file_entries: Vec<FileMeta>,
+  nodes: Vec<Node>,
+  edges: Vec<Edge>,
 }
 
 /// Decodes and strictly validates an in-memory `KVGR` v1 snapshot buffer.
 ///
 /// # Errors
 /// Returns [`SnapshotError`] on checksum mismatch, cap violations, malformed records, or trailing bytes.
-#[allow(clippy::too_many_lines)]
 pub fn decode_snapshot(
   raw: &[u8],
   expected_ws_id: Option<&WorkspaceId>,
 ) -> Result<LoadedSnapshot, SnapshotError> {
+  let tables = decode_snapshot_tables(raw, expected_ws_id)?;
+  let graph = CodeGraph::from_dense_tables(
+    tables.strings,
+    tables.file_entries,
+    tables.nodes,
+    tables.edges,
+  )?;
+  Ok(LoadedSnapshot {
+    built_at_unix_secs: tables.built_at_unix_secs,
+    workspace_hash: tables.workspace_hash,
+    graph,
+  })
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_snapshot_tables(
+  raw: &[u8],
+  expected_ws_id: Option<&WorkspaceId>,
+) -> Result<DecodedSnapshotTables, SnapshotError> {
   if raw.len() > MAX_SNAPSHOT_BYTES {
     return Err(SnapshotError::TooLarge);
   }
@@ -747,11 +787,13 @@ pub fn decode_snapshot(
     return Err(SnapshotError::TrailingBytes);
   }
 
-  let graph = CodeGraph::from_dense_tables(strings, file_entries, nodes, edges)?;
-  Ok(LoadedSnapshot {
+  Ok(DecodedSnapshotTables {
     built_at_unix_secs,
     workspace_hash,
-    graph,
+    strings,
+    file_entries,
+    nodes,
+    edges,
   })
 }
 

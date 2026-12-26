@@ -16,7 +16,7 @@ use kvor_graph::{
 use kvor_json::framing::{FrameError, read_content_length_frame, write_content_length_frame};
 use kvor_json::{JsonValue, obj, parse_json, rpc_notification, rpc_response_ok};
 use kvor_lsp::{LspServerHandle, LspSpawnConfig, norm_uri};
-use kvor_registry::sha256::{Sha256, sha256_bytes};
+use kvor_hash::{Sha256, sha256_bytes};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};

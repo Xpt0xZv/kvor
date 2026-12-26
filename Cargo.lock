@@ -26,10 +26,14 @@ name = "kvor-graph"
 version = "0.1.1"
 dependencies = [
  "kvor-core",
+ "kvor-hash",
  "kvor-json",
  "kvor-lsp",
- "kvor-registry",
 ]
+
+[[package]]
+name = "kvor-hash"
+version = "0.1.1"
 
 [[package]]
 name = "kvor-json"
@@ -56,5 +60,6 @@ dependencies = [
 name = "kvor-registry"
 version = "0.1.1"
 dependencies = [
+ "kvor-hash",
  "kvor-json",
 ]

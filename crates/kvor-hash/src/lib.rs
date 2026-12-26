@@ -187,7 +187,9 @@ pub fn ct_eq_hex(a: &str, b: &str) -> bool {
   std::hint::black_box(diff) == 0
 }
 
-pub(crate) fn is_sha256_hex(s: &str) -> bool {
+/// Returns `true` if `s` is exactly 64 lowercase ASCII hexadecimal characters.
+#[must_use]
+pub fn is_sha256_hex(s: &str) -> bool {
   s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

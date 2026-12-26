@@ -19,7 +19,7 @@ use kvor_lsp::{
   COLD_START_GRACE, LspDocumentSymbol, LspPosition, OneBasedLine, PositionEncoding, SymbolAnchor,
   TextBuffer, norm_uri,
 };
-use kvor_registry::sha256::Sha256;
+use kvor_hash::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -314,11 +314,12 @@ fn normalize_scopes(ws: &Path, scopes: &[PathBuf]) -> Option<Vec<String>> {
   }
   let mut out = Vec::with_capacity(scopes.len());
   for raw in scopes {
-    if has_reserved_device_name(raw) {
+    let stripped = strip_windows_verbatim_prefix(raw);
+    if has_reserved_device_name(raw) || is_unc_or_leading_double_slash(&stripped) {
       continue;
     }
     let abs = if raw.is_absolute() {
-      strip_windows_verbatim_prefix(raw)
+      stripped
     } else {
       ws.join(raw)
     };
@@ -1246,6 +1247,7 @@ fn record_call_hierarchy_edges(
     };
     let target_line = oc.selection_range.start.line.saturating_add(1);
     let target_col = oc.selection_range.start.character.saturating_add(1);
+    graph.ensure_file_symbol_index(target_file_id);
     let target_node = graph
       .find_symbol_in_file(target_file_id, &oc.name, target_line)
       .or_else(|| graph.enclosing_symbol(target_file_id, target_line, target_col))
@@ -1266,6 +1268,7 @@ fn record_call_hierarchy_edges(
     let caller_line = ic.selection_range.start.line.saturating_add(1);
     let site_line = caller_range.start.line.saturating_add(1);
     let site_col = caller_range.start.character.saturating_add(1);
+    graph.ensure_file_symbol_index(caller_file_id);
     let caller_node = graph
       .find_symbol_in_file(caller_file_id, &ic.name, caller_line)
       .or_else(|| graph.enclosing_symbol(caller_file_id, site_line, site_col))
@@ -1304,6 +1307,7 @@ fn record_reference_edges(
         loc.range.start.character.saturating_add(1),
       )
     };
+    graph.ensure_file_symbol_index(ref_file_id);
     let from_node = graph
       .enclosing_symbol(ref_file_id, ref_line, ref_col)
       .unwrap_or(ref_file_id);
@@ -1936,8 +1940,8 @@ mod tests {
 
     // Pre-populate two unhydrated files; add 1 new file on disk -> budget 2 handles n1 + 1 unhydrated (not 1 + 2).
     let mut graph = CodeGraph::new();
-    let fu1 = graph.add_file("src/u1.rs", kvor_registry::sha256::sha256_bytes(b_u1), "rust", false)?;
-    let fu2 = graph.add_file("src/u2.rs", kvor_registry::sha256::sha256_bytes(b_u2), "rust", false)?;
+    let fu1 = graph.add_file("src/u1.rs", kvor_hash::sha256_bytes(b_u1), "rust", false)?;
+    let fu2 = graph.add_file("src/u2.rs", kvor_hash::sha256_bytes(b_u2), "rust", false)?;
     let sym = |name: &str| SymbolInput {
       kind: NodeKind::Function,
       name: name.to_owned(),
@@ -2853,6 +2857,7 @@ pub fn attr_fn() {}
     assert!(res.truncated, "expected discovery to truncate at visited cap");
     assert!(normalize_scopes(&canon_ws, &[PathBuf::from(r"\\server\share\src")]).is_some_and(|s| s.is_empty()));
     assert!(normalize_scopes(&canon_ws, &[PathBuf::from("//server/share/src")]).is_some_and(|s| s.is_empty()));
+    assert!(normalize_scopes(&canon_ws, &[PathBuf::from(r"\\?\UNC\server\share\src")]).is_some_and(|s| s.is_empty()));
     Ok(())
   }
 

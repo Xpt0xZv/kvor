@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 kvor-json = { path = "../kvor-json" }
 kvor-lsp = { path = "../kvor-lsp" }
-kvor-registry = { path = "../kvor-registry" }
+kvor-hash = { path = "../kvor-hash" }
 kvor-core = { path = "../kvor-core" }
 
 [lints]

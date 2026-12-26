@@ -3,8 +3,8 @@
 
 pub mod installer;
 pub mod manifest;
-pub mod sha256;
 pub mod store;
+pub use kvor_hash as sha256;
 
 pub use installer::{
   BatchInstallReport, CaEnvRejection, Fetcher, InstallOutcome, InstallResult, LocalDirFetcher,

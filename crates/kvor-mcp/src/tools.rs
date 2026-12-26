@@ -1140,15 +1140,18 @@ fn refresh_cached_graph(
     let graph_bytes = graph_arc.estimated_heap_bytes();
     let hc_bytes = hash_cache_estimated_bytes(hash_cache);
     let max_bytes = max_graph_cache_bytes(s);
-    cache.0.lock().unwrap_or_else(PoisonError::into_inner).upsert_with_budget(
-      cache_key,
-      new_stamp,
-      Arc::clone(graph_arc),
-      graph_bytes,
-      Arc::clone(hash_cache),
-      hc_bytes,
-      max_bytes,
-    );
+    let mut gc = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.allowed_roots().contains(ws) {
+      gc.upsert_with_budget(
+        cache_key,
+        new_stamp,
+        Arc::clone(graph_arc),
+        graph_bytes,
+        Arc::clone(hash_cache),
+        hc_bytes,
+        max_bytes,
+      );
+    }
   }
   Ok((
     GraphRefreshMeta {
@@ -1189,15 +1192,18 @@ fn sync_cache_after_staleness(
     && s.allowed_roots().contains(ws)
   {
     let graph_bytes = graph_arc.estimated_heap_bytes();
-    cache.0.lock().unwrap_or_else(PoisonError::into_inner).upsert_with_budget(
-      cache_key,
-      stamp,
-      Arc::clone(graph_arc),
-      graph_bytes,
-      hash_cache,
-      hc_bytes,
-      max_bytes,
-    );
+    let mut gc = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.allowed_roots().contains(ws) {
+      gc.upsert_with_budget(
+        cache_key,
+        stamp,
+        Arc::clone(graph_arc),
+        graph_bytes,
+        hash_cache,
+        hc_bytes,
+        max_bytes,
+      );
+    }
   }
 }
 

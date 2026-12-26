@@ -761,7 +761,7 @@ pub fn staleness_check_cached_with_deadline(
 mod tests {
   use super::*;
   use crate::model::{GraphError, NodeKind, SymbolInput};
-  use kvor_registry::sha256::sha256_bytes;
+  use kvor_hash::sha256_bytes;
   use std::fs;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::time::{SystemTime, UNIX_EPOCH};
