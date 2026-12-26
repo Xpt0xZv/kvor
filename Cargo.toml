@@ -2,15 +2,17 @@
 resolver = "2"
 members = [
     "crates/kvor-json",
+    "crates/kvor-hash",
     "crates/kvor-lsp",
     "crates/kvor-registry",
     "crates/kvor-core",
+    "crates/kvor-graph",
     "crates/kvor-mcp",
     "crates/kvor-cli",
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"

@@ -511,7 +511,7 @@ fn packaging_and_release_parity_v011() -> TestResult {
 
   // 1. Cargo.toml & Cargo.lock
   let cargo_toml = read_lf(&root.join("Cargo.toml"))?;
-  assert_eq!(parse_workspace_field(&cargo_toml, "version").as_deref(), Some("0.1.1"));
+  assert_eq!(parse_workspace_field(&cargo_toml, "version").as_deref(), Some("0.2.0"));
   assert_eq!(parse_workspace_field(&cargo_toml, "rust-version").as_deref(), Some("1.88"));
   assert_eq!(parse_workspace_field(&cargo_toml, "edition").as_deref(), Some("2024"));
   let cargo_lock = read_lf(&root.join("Cargo.lock"))?;
@@ -522,7 +522,7 @@ fn packaging_and_release_parity_v011() -> TestResult {
   // 2. packaging/plugin/*
   let plugin = parse_json(&read_lf(&root.join("packaging/plugin/plugin.json"))?)?;
   assert_eq!(plugin.get("name").and_then(JsonValue::as_str), Some("kvor"));
-  assert_eq!(plugin.get("version").and_then(JsonValue::as_str), Some("0.1.1"));
+  assert_eq!(plugin.get("version").and_then(JsonValue::as_str), Some("0.2.0"));
   let plugin_mcp = parse_json(&read_lf(&root.join("packaging/plugin/mcp_config.json"))?)?;
   let pk = plugin_mcp.get("mcpServers").and_then(|s| s.get("kvor")).ok_or("plugin mcpServers.kvor")?;
   assert_eq!(pk.get("command").and_then(JsonValue::as_str), Some("kvor"));
@@ -540,11 +540,11 @@ fn packaging_and_release_parity_v011() -> TestResult {
   let instr = read_lf(&root.join("packaging/vscode-copilot/kvor.instructions.md"))?;
   assert!(instr.starts_with("---\napplyTo: \"**\"\n---"));
 
-  // 4. Homebrew & Scoop templates at 0.1.1
+  // 4. Homebrew & Scoop templates at 0.2.0
   let hb = read_lf(&root.join("packaging/homebrew/kvor.rb"))?;
-  assert!(hb.contains("version \"0.1.1\""));
+  assert!(hb.contains("version \"0.2.0\""));
   let scoop = parse_json(&read_lf(&root.join("packaging/scoop/kvor.json"))?)?;
-  assert_eq!(scoop.get("version").and_then(JsonValue::as_str), Some("0.1.1"));
+  assert_eq!(scoop.get("version").and_then(JsonValue::as_str), Some("0.2.0"));
 
   // 5. release.yml rendering, placeholder guard, attestation, pinned runners & SHA-pinned checkout
   let rel = read_lf(&root.join(".github/workflows/release.yml"))?;

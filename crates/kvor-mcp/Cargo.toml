@@ -10,6 +10,7 @@ publish = false
 kvor-json = { path = "../kvor-json" }
 kvor-lsp = { path = "../kvor-lsp" }
 kvor-core = { path = "../kvor-core" }
+kvor-graph = { path = "../kvor-graph" }
 
 [lints]
 workspace = true

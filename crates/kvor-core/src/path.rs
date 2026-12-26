@@ -594,6 +594,17 @@ fn unc_share(norm: &str) -> Option<(&str, &str)> {
 }
 
 #[must_use]
+pub fn is_unc_or_leading_double_slash(p: &Path) -> bool {
+  let raw = p.as_os_str().to_string_lossy();
+  let norm = to_backslashes(&raw);
+  let b = norm.as_bytes();
+  if b.len() >= 8 && &b[..4] == br"\\?\" && b[4..8].eq_ignore_ascii_case(b"UNC\\") {
+    return true;
+  }
+  norm.starts_with(r"\\")
+}
+
+#[must_use]
 pub fn has_reserved_device_name(p: &Path) -> bool {
   let raw = p.as_os_str().to_string_lossy();
   let norm = to_backslashes(&raw);

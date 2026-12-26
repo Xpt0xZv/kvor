@@ -121,6 +121,7 @@ fn schema_7_tools_budget_find_symbol_and_readonly_hiding() -> TestResult {
       "validate_edit",
       "file_outline",
       "find_symbol",
+      "explore_graph",
     ]
   );
 
@@ -136,6 +137,7 @@ fn schema_7_tools_budget_find_symbol_and_readonly_hiding() -> TestResult {
       "validate_edit",
       "file_outline",
       "find_symbol",
+      "explore_graph",
     ]
   );
 

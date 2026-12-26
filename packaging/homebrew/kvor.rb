@@ -3,7 +3,7 @@
 class Kvor < Formula
   desc "Zero-dependency multi-LSP multiplexer, verified tool registry, and stdio MCP server"
   homepage "https://github.com/Xpt0xZv/kvor"
-  version "0.1.1"
+  version "0.2.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

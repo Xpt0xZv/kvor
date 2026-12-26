@@ -25,9 +25,10 @@ use crate::trust::{TrustPolicy, TrustRoot, default_kvor_dir, has_control_or_bidi
 use kvor_lsp::{
   BatchDoc, ByteSpan, COLD_START_GRACE, CircuitBreaker, DocVersion, LspDocumentSymbol, LspError,
   LspIncomingCall, LspLocation, LspOutgoingCall, LspPosition, LspRange, LspServerHandle,
-  LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic, SymbolAnchor,
-  TextBuffer, norm_uri, symbol_kind_name,
+  LspTextEdit, LspWorkspaceSymbol, OneBasedLine, PositionEncoding, RawLspDiagnostic,
+  ServerCapabilities, SymbolAnchor, TextBuffer, norm_uri, symbol_kind_name,
 };
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -101,7 +102,7 @@ impl SharedWaitDeadline {
       None => 0,
     };
     if budget_ms == 0 {
-      return h.wait_ready(Duration::ZERO, Duration::ZERO);
+      return h.has_active_progress();
     }
     let cold_grace = if tool.has_background_indexing() && (first_wait || self.explicit_ms.is_some()) {
       COLD_START_GRACE
@@ -313,6 +314,44 @@ pub struct InspectSymbolReport {
   pub server_status: Vec<ServerStatus>,
 }
 
+pub struct SemanticFileHandle {
+  session: Arc<SessionShared>,
+  uri: String,
+  pub vp: ValidatedWorkspacePath,
+  pub spec: RouteSpec,
+  pub tool: ToolId,
+  pub handle: Arc<LspServerHandle>,
+  pub caps: ServerCapabilities,
+  pub doc_version: DocVersion,
+  pub buffer: TextBuffer,
+  pub skipped_untrusted: Vec<&'static str>,
+  pub server_status: Vec<ServerStatus>,
+}
+
+impl Drop for SemanticFileHandle {
+  fn drop(&mut self) {
+    let ev = {
+      let mut ov = lk(&self.session.overlay);
+      ov.unpin(&self.uri, None);
+      ov.evict(self.session.overlay_cap)
+    };
+    self.session.close_evicted(ev);
+  }
+}
+
+pub enum SemanticHandleOutcome {
+  Ready(SemanticFileHandle),
+  UntrustedSkipped {
+    skipped_untrusted: Vec<&'static str>,
+    server_status: Vec<ServerStatus>,
+  },
+  StackInactive {
+    inactive_stacks: Vec<&'static str>,
+    active_stacks: Vec<&'static str>,
+    server_status: Vec<ServerStatus>,
+  },
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub(crate) struct FileStamp(pub Option<SystemTime>, pub u64);
 pub(crate) fn stat_stamp(p: &Path) -> Result<FileStamp, KvorError> {
   let m = fs::metadata(p).map_err(|e| KvorError::Io(p.to_path_buf(), e))?;
@@ -395,8 +434,8 @@ struct MultiMaterializedItem {
   has_full_content: bool,
 }
 
-pub(crate) struct DocEntry { pub canonical_path: PathBuf, pub workspace_root: PathBuf, pub lang: &'static str, pub routes: Vec<RouteKey>, pub disk_truth: TextBuffer, pub stamp: FileStamp, pub version: DocVersion, pub pins: u32, pub last_used: u64 }
-#[derive(Default)] pub(crate) struct OverlayInner { pub(crate) docs: HashMap<String, DocEntry>, pub total_bytes: usize, pub unleased_bytes: usize, clock: u64 }
+pub(crate) struct DocEntry { pub uri_key: Arc<str>, pub canonical_path: PathBuf, pub workspace_root: PathBuf, pub lang: &'static str, pub routes: Vec<RouteKey>, pub disk_truth: TextBuffer, pub stamp: FileStamp, pub version: DocVersion, pub pins: u32, pub last_used: u64 }
+#[derive(Default)] pub(crate) struct OverlayInner { pub(crate) docs: HashMap<String, DocEntry>, lru_unpinned: BTreeSet<(u64, Arc<str>)>, pub total_bytes: usize, pub unleased_bytes: usize, clock: u64 }
 impl OverlayInner {
   pub(crate) fn contains(&self, uri: &str) -> bool { self.docs.contains_key(uri) }
   pub(crate) fn get_truth(&self, uri: &str) -> Option<TextBuffer> { self.docs.get(uri).map(|e| e.disk_truth.clone()) }
@@ -406,10 +445,14 @@ impl OverlayInner {
   pub(crate) fn next_ver(&self, uri: &str) -> DocVersion { self.docs.get(uri).map_or(DocVersion::INITIAL, |e| e.version.next()) }
   pub(crate) fn touch_hit(&mut self, uri: &str, stamp: FileStamp, routes: &[RouteKey]) -> Option<(DocVersion, TextBuffer)> {
     let e = self.docs.get_mut(uri).filter(|e| e.stamp == stamp)?;
+    let old_last = e.last_used;
     self.clock = self.clock.wrapping_add(1);
     e.last_used = self.clock;
     for r in routes { if !e.routes.contains(r) { e.routes.push(r.clone()); } }
-    if e.pins == 0 { self.unleased_bytes = self.unleased_bytes.saturating_sub(e.disk_truth.resident_bytes()); }
+    if e.pins == 0 {
+      self.lru_unpinned.remove(&(old_last, Arc::clone(&e.uri_key)));
+      self.unleased_bytes = self.unleased_bytes.saturating_sub(e.disk_truth.resident_bytes());
+    }
     e.pins = e.pins.saturating_add(1);
     Some((e.version, e.disk_truth.clone()))
   }
@@ -420,20 +463,30 @@ impl OverlayInner {
     let old_pins = if let Some(old) = self.docs.remove(&uri) {
       let osz = old.disk_truth.resident_bytes();
       self.total_bytes = self.total_bytes.saturating_sub(osz);
-      if old.pins == 0 { self.unleased_bytes = self.unleased_bytes.saturating_sub(osz); }
+      if old.pins == 0 {
+        self.lru_unpinned.remove(&(old.last_used, old.uri_key));
+        self.unleased_bytes = self.unleased_bytes.saturating_sub(osz);
+      }
       old.pins
     } else { 0 };
     let pins = if add_pin { old_pins.saturating_add(1) } else { old_pins };
+    let uri_key: Arc<str> = Arc::from(uri.as_str());
     self.total_bytes = self.total_bytes.saturating_add(new_sz);
-    if pins == 0 { self.unleased_bytes = self.unleased_bytes.saturating_add(new_sz); }
-    self.docs.insert(uri, DocEntry { canonical_path, workspace_root, lang, routes, disk_truth, stamp, version, pins, last_used: self.clock });
+    if pins == 0 {
+      self.lru_unpinned.insert((self.clock, Arc::clone(&uri_key)));
+      self.unleased_bytes = self.unleased_bytes.saturating_add(new_sz);
+    }
+    self.docs.insert(uri, DocEntry { uri_key, canonical_path, workspace_root, lang, routes, disk_truth, stamp, version, pins, last_used: self.clock });
   }
   pub(crate) fn unpin(&mut self, uri: &str, new_ver: Option<DocVersion>) {
     if let Some(e) = self.docs.get_mut(uri) {
       if let Some(v) = new_ver { e.version = v; }
       if e.pins > 0 {
         e.pins -= 1;
-        if e.pins == 0 { self.unleased_bytes = self.unleased_bytes.saturating_add(e.disk_truth.resident_bytes()); }
+        if e.pins == 0 {
+          self.lru_unpinned.insert((e.last_used, Arc::clone(&e.uri_key)));
+          self.unleased_bytes = self.unleased_bytes.saturating_add(e.disk_truth.resident_bytes());
+        }
       }
     }
   }
@@ -441,7 +494,10 @@ impl OverlayInner {
     let rm = self.docs.remove(uri)?;
     let sz = rm.disk_truth.resident_bytes();
     self.total_bytes = self.total_bytes.saturating_sub(sz);
-    if rm.pins == 0 { self.unleased_bytes = self.unleased_bytes.saturating_sub(sz); }
+    if rm.pins == 0 {
+      self.lru_unpinned.remove(&(rm.last_used, Arc::clone(&rm.uri_key)));
+      self.unleased_bytes = self.unleased_bytes.saturating_sub(sz);
+    }
     Some(rm)
   }
   pub(crate) fn remove_unpinned_with_prefix(&mut self, pfx: &str) -> Vec<EvictedDoc> {
@@ -459,12 +515,19 @@ impl OverlayInner {
   }
   pub(crate) fn evict(&mut self, cap: usize) -> Vec<EvictedDoc> {
     if self.unleased_bytes <= cap { return Vec::new(); }
-    let mut cands: Vec<(u64, String)> = self.docs.iter().filter(|(_, e)| e.pins == 0).map(|(u, e)| (e.last_used, u.clone())).collect();
-    cands.sort_unstable_by_key(|(lu, _)| *lu);
+    // 80% hysteresis avoids evicting on every subsequent unpin during bulk harvesting.
+    let target = cap.saturating_mul(4) / 5;
     let mut out = Vec::new();
-    for (_, k) in cands {
-      if self.unleased_bytes <= cap { break; }
-      if let Some(rm) = self.remove(&k) { out.push((rm.routes, k)); }
+    while self.unleased_bytes > target {
+      let Some((_, uri_key)) = self.lru_unpinned.pop_first() else { break };
+      if let Some(rm) = self.docs.remove(uri_key.as_ref()) {
+        let sz = rm.disk_truth.resident_bytes();
+        self.total_bytes = self.total_bytes.saturating_sub(sz);
+        if rm.pins == 0 {
+          self.unleased_bytes = self.unleased_bytes.saturating_sub(sz);
+        }
+        out.push((rm.routes, uri_key.to_string()));
+      }
     }
     out
   }
@@ -542,6 +605,32 @@ impl ProfileCacheState {
   }
 }
 
+#[derive(Default)]
+pub struct SemanticRouteCache {
+  tool_cache: HashMap<ToolId, bool>,
+  subroot_cache: HashMap<(PathBuf, ToolId), SubrootResolution>,
+}
+
+impl SemanticRouteCache {
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  #[must_use]
+  pub fn cached_subroot(&self, file_dir: &Path, tool: ToolId) -> Option<&Path> {
+    self.subroot_cache.get(&(file_dir.to_path_buf(), tool)).map(SubrootResolution::path)
+  }
+}
+
+/// Type-erased, session-scoped cache cleared on shutdown and root/workspace evictions.
+pub trait SessionCache: Send + Sync + 'static {
+  fn clear(&self);
+  fn evict_workspace(&self, ws: &Path);
+  fn evict_outside(&self, allowed: &AllowedRoots);
+  fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
 pub(crate) struct SessionShared {
   pub allowed: Mutex<Arc<AllowedRoots>>, pub active_ws: Mutex<PathBuf>, pub servers: Mutex<HashMap<RouteKey, PoolEntry>>,
   pub breakers: Mutex<HashMap<RouteKey, Arc<Mutex<CircuitBreaker>>>>, pub spawner: Option<Arc<CustomSpawner>>,
@@ -560,6 +649,7 @@ pub(crate) struct SessionShared {
   pub memory_budget_bytes: AtomicU64,
   pub drvfs_cache: Mutex<HashMap<PathBuf, bool>>,
   pub active_ws_drvfs: AtomicBool,
+  pub session_cache: Mutex<Option<Arc<dyn SessionCache>>>,
 }
 
 pub struct WorkspaceSession { pub(crate) inner: Arc<SessionShared>, scanner: WorkspaceScanner }
@@ -1130,6 +1220,7 @@ impl WorkspaceSession {
       memory_budget_bytes: AtomicU64::new(0),
       drvfs_cache: Mutex::new(drvfs_init),
       active_ws_drvfs: AtomicBool::new(ws_drvfs),
+      session_cache: Mutex::new(None),
     });
     let scanner = WorkspaceScanner::spawn(&inner, DEFAULT_SCAN_INTERVAL);
     Ok(Self { inner, scanner })
@@ -1139,6 +1230,24 @@ impl WorkspaceSession {
   pub fn with_memory_budget_bytes(self, budget_bytes: u64) -> Self {
     self.inner.memory_budget_bytes.store(budget_bytes, Ordering::Relaxed);
     self
+  }
+
+  #[must_use]
+  pub fn memory_budget_bytes(&self) -> u64 {
+    self.inner.memory_budget_bytes.load(Ordering::Relaxed)
+  }
+
+  pub fn session_cache<T: SessionCache>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+    let mut slot = lk(&self.inner.session_cache);
+    if let Some(existing) = slot.as_ref()
+      && let Ok(typed) = Arc::clone(existing).as_any().downcast::<T>()
+    {
+      return typed;
+    }
+    let created = Arc::new(init());
+    let erased: Arc<dyn SessionCache> = created.clone();
+    *slot = Some(erased);
+    created
   }
 
   pub fn notify_activity(&self) {
@@ -1220,6 +1329,7 @@ impl WorkspaceSession {
   #[must_use] pub fn max_lsp_procs(&self) -> usize { self.inner.max_lsp_procs.load(Ordering::Relaxed) }
   #[must_use] pub fn active_server_count(&self) -> usize { self.inner.active_server_count() }
   #[must_use] pub fn allowed_roots(&self) -> Arc<AllowedRoots> { self.inner.allowed_roots() }
+  #[must_use] pub fn protected_state_dirs(&self) -> Arc<[PathBuf]> { lk(&self.inner.protected_state_dirs).clone() }
 
   /// Atomically replaces `AllowedRoots` from validated host-provided MCP `roots/list` URIs.
   ///
@@ -1279,6 +1389,10 @@ impl WorkspaceSession {
     self.inner.close_evicted(evicted);
     drop(removed_servers);
     lk(&self.inner.profiles).clear_and_invalidate();
+    let cache = lk(&self.inner.session_cache).clone();
+    if let Some(c) = cache {
+      c.evict_outside(&new_allowed_arc);
+    }
     self.inner.reload_trust();
     self.notify_activity();
     count
@@ -1478,6 +1592,137 @@ impl WorkspaceSession {
     Ok(resolved.unwrap_or(active))
   }
 
+  /// Resolves the canonical call workspace without mutating `active_workspace()`.
+  ///
+  /// # Errors
+  /// Returns [`KvorError::Path`] if `explicit_ws` or any target violates confinement invariants.
+  pub fn resolve_workspace_for_call(&self, explicit_ws: Option<&Path>, targets: &[&Path]) -> Result<PathBuf, KvorError> {
+    let ws = self.resolve_call_workspace(explicit_ws, targets)?;
+    trace_ws(&ws);
+    Ok(ws)
+  }
+
+  /// Acquires an initialized semantic LSP handle with `file` opened and pinned in the VFS overlay.
+  ///
+  /// Reuses the session's LSP pool, `ToolFilter`, `TrustPolicy`, and confinement checks.
+  /// The overlay pin is released deterministically when [`SemanticFileHandle`] is dropped.
+  ///
+  /// # Errors
+  /// Returns [`KvorError`] on confinement failure, unsupported extension, missing tool, or total LSP failure.
+  pub fn acquire_semantic_handle(
+    &self,
+    ws: &Path,
+    file: &Path,
+    opts: CallOptions<'_>,
+  ) -> Result<SemanticHandleOutcome, KvorError> {
+    let mut route_cache = SemanticRouteCache::new();
+    self.acquire_semantic_handle_cached(ws, file, opts, &mut route_cache)
+  }
+
+  /// Same as [`Self::acquire_semantic_handle`], reusing `route_cache` for `$PATH` probes and subroot
+  /// resolution across a single harvest (trust checks still execute on every call).
+  ///
+  /// # Errors
+  /// Returns [`KvorError`] on confinement failure, unsupported extension, missing tool, or total LSP failure.
+  pub fn acquire_semantic_handle_cached(
+    &self,
+    ws: &Path,
+    file: &Path,
+    opts: CallOptions<'_>,
+    route_cache: &mut SemanticRouteCache,
+  ) -> Result<SemanticHandleOutcome, KvorError> {
+    self.notify_activity();
+    let wait = SharedWaitDeadline::new(opts.wait_ready_ms);
+    let mut statuses: BTreeMap<ToolId, ServerState> = BTreeMap::new();
+    let vp = self.res_file(ws, file)?;
+    let Some((spec, ext)) = route_path(vp.canonical()) else {
+      return Err(KvorError::UnsupportedFileType(vp.canonical().to_path_buf()));
+    };
+    let profile = self.inner.workspace_profile(ws);
+    let trust = self.inner.trust_policy();
+    let (routes, skipped_untrusted) = match self.resolve_single_file_routes_cached(
+      ws,
+      vp.canonical(),
+      spec.tools,
+      &ext,
+      &profile,
+      &trust,
+      &mut route_cache.tool_cache,
+      &mut route_cache.subroot_cache,
+      &mut statuses,
+    )? {
+      SingleFileRoutes::Runnable { routes, skipped_untrusted } => (routes, skipped_untrusted),
+      SingleFileRoutes::UntrustedSkipped { skipped_untrusted } => {
+        return Ok(SemanticHandleOutcome::UntrustedSkipped {
+          skipped_untrusted,
+          server_status: collect_server_status(statuses),
+        });
+      }
+      SingleFileRoutes::StackInactive { inactive_stacks, active_stacks } => {
+        return Ok(SemanticHandleOutcome::StackInactive {
+          inactive_stacks,
+          active_stacks,
+          server_status: collect_server_status(statuses),
+        });
+      }
+    };
+    let (ver, buf, updated) = self.ensure_overlay_pinned(&vp, spec.lang, &routes, None, ws)?;
+    let mut pin = OverlayPinGuard { sess: self, uris: vec![vp.file_uri().to_owned()] };
+    let cands = reorder_routes(&routes, spec.semantic);
+    let mut last_err = None;
+    let mut fallback: Option<(ToolId, Arc<LspServerHandle>, ServerCapabilities)> = None;
+    for (tool, subroot) in &cands {
+      let single = [(*tool, subroot.clone())];
+      let Ok(h) = self.inner.acquire_lsp(ws, subroot, *tool, &ext, &single, updated.then_some(vp.file_uri())).map_err(|e| last_err = Some(e)) else {
+        record_server_status(&mut statuses, *tool, ServerState::Degraded);
+        continue;
+      };
+      let Ok(caps) = sync_or_open(&h, vp.file_uri(), spec.lang, ver, buf.as_str(), updated).map_err(|e| last_err = Some(e.into())) else {
+        record_server_status(&mut statuses, *tool, ServerState::Degraded);
+        continue;
+      };
+      wait.wait_for(*tool, &h);
+      let st = if h.has_active_progress() { ServerState::Indexing } else { ServerState::Ready };
+      record_server_status(&mut statuses, *tool, st);
+      if caps.document_symbol_provider || caps.call_hierarchy_provider || caps.references_provider {
+        pin.uris.clear();
+        return Ok(SemanticHandleOutcome::Ready(SemanticFileHandle {
+          session: Arc::clone(&self.inner),
+          uri: vp.file_uri().to_owned(),
+          vp,
+          spec,
+          tool: *tool,
+          handle: h,
+          caps,
+          doc_version: ver,
+          buffer: buf,
+          skipped_untrusted,
+          server_status: collect_server_status(statuses),
+        }));
+      }
+      if fallback.is_none() {
+        fallback = Some((*tool, h, caps));
+      }
+    }
+    if let Some((tool, handle, caps)) = fallback {
+      pin.uris.clear();
+      return Ok(SemanticHandleOutcome::Ready(SemanticFileHandle {
+        session: Arc::clone(&self.inner),
+        uri: vp.file_uri().to_owned(),
+        vp,
+        spec,
+        tool,
+        handle,
+        caps,
+        doc_version: ver,
+        buffer: buf,
+        skipped_untrusted,
+        server_status: collect_server_status(statuses),
+      }));
+    }
+    Err(last_err.unwrap_or_else(|| KvorError::ToolNotInstalled { tool: spec.semantic[0].bin_name(), extension: ext }))
+  }
+
   pub(crate) fn ensure_overlay_pinned(&self, vp: &ValidatedWorkspacePath, lang: &'static str, routes: &[RouteKey], preloaded: Option<(FileStamp, TextBuffer)>, ws: &Path) -> Result<(DocVersion, TextBuffer, bool), KvorError> {
     let (uri, track) = (vp.file_uri(), preloaded.is_none());
     let stamp = match &preloaded { Some((st, _)) => *st, None => stat_stamp(vp.canonical())? };
@@ -1546,6 +1791,7 @@ impl WorkspaceSession {
         self.inner.close_evicted(ev);
       }
       drop(old);
+      if let Some(c) = lk(&self.inner.session_cache).clone() { c.evict_workspace(&prev); }
     }
     self.inner.reload_trust();
     let protected = lk(&self.inner.protected_state_dirs).clone();
@@ -4021,11 +4267,14 @@ impl WorkspaceSession {
       let mut cands: Vec<_> = ov.docs.iter().filter(|(u, e)| !covered.contains(&norm_uri(u)) && e.routes.contains(&rk)).map(|(u, e)| (e.last_used, u.clone())).collect();
       cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
       cands.truncate(MAX_WARM_CHUNK_FILES);
-      let OverlayInner { ref mut docs, ref mut unleased_bytes, .. } = *ov;
+      let OverlayInner { ref mut docs, ref mut lru_unpinned, ref mut unleased_bytes, .. } = *ov;
       let mut pinned = Vec::with_capacity(cands.len());
       for (_, uri) in cands {
         if let Some(e) = docs.get_mut(&uri) {
-          if e.pins == 0 { *unleased_bytes = unleased_bytes.saturating_sub(e.disk_truth.resident_bytes()); }
+          if e.pins == 0 {
+            lru_unpinned.remove(&(e.last_used, Arc::clone(&e.uri_key)));
+            *unleased_bytes = unleased_bytes.saturating_sub(e.disk_truth.resident_bytes());
+          }
           e.pins = e.pins.saturating_add(1);
           pinned.push((uri, e.canonical_path.clone(), e.lang, e.version, e.disk_truth.clone()));
         }
@@ -4068,6 +4317,10 @@ impl WorkspaceSession {
 
   pub fn shutdown(&self) {
     self.scanner.shutdown();
+    let cache = lk(&self.inner.session_cache).take();
+    if let Some(c) = cache {
+      c.clear();
+    }
     let v: Vec<_> = lk(&self.inner.servers).drain().map(|(_, e)| e).collect();
     drop(v);
     self.inner.telemetry.shutdown();

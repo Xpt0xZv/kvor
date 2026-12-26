@@ -153,7 +153,7 @@ fn cli_mcp_slice3_stdio_e2e_readonly_find_symbol_and_budget() -> TestResult {
   let list = parse_json_bytes(lines[1])?;
   let tools = list.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).ok_or("missing tools")?;
   let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(JsonValue::as_str)).collect();
-  assert!(!names.contains(&"apply_safe_fixes") && names.contains(&"find_symbol") && names.len() == 6);
+  assert!(!names.contains(&"apply_safe_fixes") && names.contains(&"find_symbol") && names.contains(&"explore_graph") && names.len() == 7);
 
   let fs_rep = parse_json_bytes(lines[2])?;
   let fs_txt = fs_rep.get("result").and_then(|r| r.get("content")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("fs text")?;

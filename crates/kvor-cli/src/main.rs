@@ -6,9 +6,16 @@ use kvor_core::{
   MIN_MAX_LSP_PROCS, PathError, StatsReport, StatsStore, ToolFilter, ToolHealth, ToolId, ToolScope,
   TrustPolicy, TrustRoot, TrustRootContext, WorkspaceId, WorkspaceProfile, WorkspaceSession,
   add_trusted_root, compute_default_max_lsp_procs, default_kvor_dir, default_max_lsp_procs,
-  is_safe_cli_rel_probe, load_store, logical_cores, parse_lang_csv, parse_tools_csv,
-  remove_trusted_root, resolve_tools_batch, run_check_with_options, run_doctor, run_doctor_for_profile,
-  scan_workspace_profile, untrusted_hint,
+  has_reserved_device_name, is_safe_cli_rel_probe, is_secret_or_vcs_path, load_store,
+  logical_cores, parse_lang_csv, parse_tools_csv, remove_trusted_root, resolve_tools_batch,
+  run_check_with_options, run_doctor, run_doctor_for_profile, scan_workspace_profile,
+  untrusted_hint,
+};
+use kvor_graph::{
+  CodeGraph, DEFAULT_GRAPH_WAIT_READY_MS, DEFAULT_MAX_EDGE_SYMBOLS, DEFAULT_MAX_EXPORT_NODES,
+  ExportFormat, ExportMode, ExportOptions, HarvestOptions, MAX_EXPORT_NODES,
+  MAX_GRAPH_WAIT_READY_MS, MAX_MAX_EDGE_SYMBOLS, SnapshotError, export_graph, harvest_workspace,
+  load_snapshot, snapshot_path,
 };
 use kvor_json::{JsonValue, obj, parse_json_bytes, to_json_string, write_json};
 use kvor_mcp::{McpConfig, run_stdio_server_with_config};
@@ -32,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_INIT_CONFIG_BYTES: u64 = 1024 * 1024;
 static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
+const USAGE: &str = "USAGE:\n    kvor init [--workspace <dir>] [--client <claude|antigravity|vscode|cursor>] [--write] [--no-install] [--no-trust] [--json]\n    kvor doctor [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--json]\n    kvor check <path...> [--workspace <dir>] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph build [--workspace <dir>] [--scope <path>...] [--max-edge-symbols <1..=50000>] [--wait-ready-secs <1..=600>] [--full] [--force] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--json]\n    kvor graph export [--workspace <dir>] [--format <mermaid|dot|json>] [--mode <coupling|hotspots|ego|impact>] [--symbol <name>] [--hops <1..=3>] [--max-nodes <1..=2000>] [--out <file>]\n    kvor mcp [--workspace <dir>] [--allowed-root <dir>...] [--tool-scope <auto|strict|all>] [--lang <csv>] [--tools <csv>] [--exclude-tools <csv>] [--max-lsp-procs <1..32>] [--memory-budget-mb <64..=1048576>] [--trust-workspace] [--trust-root <dir>...] [--read-only]\n    kvor install <tool | --all | --for-workspace [dir] | --lang <csv>> [--target <triple>] [--from-dir <dir>] [--force] [--dry-run] [--json]\n    kvor update [<tool>] [--json]\n    kvor list [--json]\n    kvor remove <tool> [--json]\n    kvor stats [--json] [--workspace <dir>] [--reset]\n    kvor trust <dir> | --list | --remove <dir>\n    kvor --version | --help";
 /// `kvor check` exit code when every file was skipped because its servers are trust-gated.
 const EXIT_ALL_SKIPPED_UNTRUSTED: u8 = 3;
 const MAX_RAW_TRUST_ROOT_ARGS: usize = 256;
@@ -149,6 +156,29 @@ enum Cmd {
     trust_roots: Vec<PathBuf>,
     filter: ToolFilter,
   },
+  GraphBuild {
+    workspace: Option<PathBuf>,
+    scope: Vec<PathBuf>,
+    max_edge_symbols: usize,
+    wait_ready_secs: u64,
+    full: bool,
+    force: bool,
+    max_procs: Option<usize>,
+    memory_budget_mb: Option<u64>,
+    json: bool,
+    trust_workspace: bool,
+    trust_roots: Vec<PathBuf>,
+    filter: ToolFilter,
+  },
+  GraphExport {
+    workspace: Option<PathBuf>,
+    format: ExportFormat,
+    mode: ExportMode,
+    symbol: Option<String>,
+    hops: u8,
+    max_nodes: usize,
+    out: Option<PathBuf>,
+  },
   Mcp {
     workspace: Option<PathBuf>,
     allowed_roots: Vec<PathBuf>,
@@ -225,6 +255,36 @@ fn main() -> ExitCode {
           ExitCode::from(2)
         }
       }
+    }
+    Cmd::GraphBuild {
+      workspace,
+      scope,
+      max_edge_symbols,
+      wait_ready_secs,
+      full,
+      force,
+      max_procs,
+      memory_budget_mb,
+      json,
+      trust_workspace,
+      trust_roots,
+      filter,
+    } => run_graph_build(GraphBuildArgs {
+      workspace,
+      scope,
+      max_edge_symbols,
+      wait_ready_secs,
+      full,
+      force,
+      max_procs,
+      memory_budget_mb,
+      json,
+      trust_workspace,
+      trust_roots,
+      filter,
+    }),
+    Cmd::GraphExport { workspace, format, mode, symbol, hops, max_nodes, out } => {
+      run_graph_export(workspace.as_deref(), format, mode, symbol.as_deref(), hops, max_nodes, out.as_deref())
     }
     Cmd::Mcp { workspace: ws_opt, allowed_roots: roots, max_procs, memory_budget_mb, trust_workspace, read_only, trust_roots, filter } => {
       run_mcp(ws_opt, &roots, max_procs, memory_budget_mb, trust_workspace, read_only, &trust_roots, filter)
@@ -1715,6 +1775,553 @@ fn parse_check(args: &[OsString]) -> Result<Cmd, String> {
   }
 }
 
+fn parse_max_edge_symbols(raw: &str) -> Result<usize, String> {
+  let val = raw.parse::<usize>().map_err(|_| format!("invalid --max-edge-symbols `{raw}`"))?;
+  (1..=MAX_MAX_EDGE_SYMBOLS)
+    .contains(&val)
+    .then_some(val)
+    .ok_or_else(|| format!("--max-edge-symbols `{val}` out of range (expected 1..={MAX_MAX_EDGE_SYMBOLS})"))
+}
+
+fn parse_wait_ready_secs(raw: &str) -> Result<u64, String> {
+  let val = raw.parse::<u64>().map_err(|_| format!("invalid --wait-ready-secs `{raw}`"))?;
+  (1..=MAX_GRAPH_BUILD_WAIT_READY_SECS)
+    .contains(&val)
+    .then_some(val)
+    .ok_or_else(|| format!("--wait-ready-secs `{val}` out of range (expected 1..={MAX_GRAPH_BUILD_WAIT_READY_SECS})"))
+}
+
+fn parse_graph_hops(raw: &str) -> Result<u8, String> {
+  let val = raw.parse::<u8>().map_err(|_| format!("invalid --hops `{raw}`"))?;
+  (1..=3)
+    .contains(&val)
+    .then_some(val)
+    .ok_or_else(|| format!("--hops `{val}` out of range (expected 1..=3)"))
+}
+
+fn parse_graph_max_nodes(raw: &str) -> Result<usize, String> {
+  let val = raw.parse::<usize>().map_err(|_| format!("invalid --max-nodes `{raw}`"))?;
+  (1..=MAX_EXPORT_NODES)
+    .contains(&val)
+    .then_some(val)
+    .ok_or_else(|| format!("--max-nodes `{val}` out of range (expected 1..={MAX_EXPORT_NODES})"))
+}
+
+fn parse_graph(args: &[OsString]) -> Result<Cmd, String> {
+  let sub = args.first().ok_or("`kvor graph` requires `build` or `export`")?.to_str().ok_or("invalid UTF-8")?;
+  match sub {
+    "-h" | "--help" => Ok(Cmd::Help),
+    "build" => parse_graph_build(&args[1..]),
+    "export" => parse_graph_export(&args[1..]),
+    x => Err(format!("unknown `kvor graph` subcommand `{x}` (expected: build, export)")),
+  }
+}
+
+fn parse_graph_build(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut ws, mut scope, mut max_edge_symbols, mut wait_ready_secs, mut full, mut force, mut json) =
+    (None, Vec::new(), DEFAULT_MAX_EDGE_SYMBOLS, DEFAULT_GRAPH_BUILD_WAIT_READY_SECS, false, false, false);
+  let (mut max_procs, mut memory_budget_mb, mut trust_workspace, mut trust_roots, mut filter_acc, mut i) =
+    (None, None, false, Vec::new(), FilterAcc::default(), 0);
+  while i < args.len() {
+    if filter_acc.try_consume(args, &mut i)? {
+      continue;
+    }
+    let s = args[i].to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--full" => { full = true; i += 1; }
+      "--force" => { force = true; i += 1; }
+      "--json" => { json = true; i += 1; }
+      "--trust-workspace" => { trust_workspace = true; i += 1; }
+      "--trust-root" => { push_trust_root(&mut trust_roots, args.get(i + 1).ok_or("missing --trust-root dir")?)?; i += 2; }
+      "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
+      "--scope" => {
+        let raw = args.get(i + 1).ok_or("missing --scope path")?;
+        if raw.is_empty() { return Err("empty --scope value".into()); }
+        scope.push(PathBuf::from(raw));
+        i += 2;
+      }
+      "--max-edge-symbols" => {
+        max_edge_symbols = parse_max_edge_symbols(args.get(i + 1).ok_or("missing --max-edge-symbols")?.to_str().ok_or("invalid UTF-8")?)?;
+        i += 2;
+      }
+      "--wait-ready-secs" => {
+        wait_ready_secs = parse_wait_ready_secs(args.get(i + 1).ok_or("missing --wait-ready-secs")?.to_str().ok_or("invalid UTF-8")?)?;
+        i += 2;
+      }
+      "--max-lsp-procs" => {
+        max_procs = Some(parse_max_lsp_procs(args.get(i + 1).ok_or("missing --max-lsp-procs")?.to_str().ok_or("invalid UTF-8")?)?);
+        i += 2;
+      }
+      "--memory-budget-mb" => {
+        memory_budget_mb = Some(parse_memory_budget_mb(args.get(i + 1).ok_or("missing --memory-budget-mb")?.to_str().ok_or("invalid UTF-8")?)?);
+        i += 2;
+      }
+      _ if s.starts_with("--trust-root=") => { push_trust_root(&mut trust_roots, std::ffi::OsStr::new(&s["--trust-root=".len()..]))?; i += 1; }
+      _ if s.starts_with("--workspace=") => {
+        let d = &s["--workspace=".len()..];
+        if d.is_empty() { return Err("empty --workspace=".into()); }
+        ws = Some(PathBuf::from(d));
+        i += 1;
+      }
+      _ if s.starts_with("--scope=") => {
+        let p = &s["--scope=".len()..];
+        if p.is_empty() { return Err("empty --scope=".into()); }
+        scope.push(PathBuf::from(p));
+        i += 1;
+      }
+      _ if s.starts_with("--max-edge-symbols=") => { max_edge_symbols = parse_max_edge_symbols(&s["--max-edge-symbols=".len()..])?; i += 1; }
+      _ if s.starts_with("--wait-ready-secs=") => { wait_ready_secs = parse_wait_ready_secs(&s["--wait-ready-secs=".len()..])?; i += 1; }
+      _ if s.starts_with("--max-lsp-procs=") => { max_procs = Some(parse_max_lsp_procs(&s["--max-lsp-procs=".len()..])?); i += 1; }
+      _ if s.starts_with("--memory-budget-mb=") => { memory_budget_mb = Some(parse_memory_budget_mb(&s["--memory-budget-mb=".len()..])?); i += 1; }
+      _ => return Err(format!("unknown argument `{s}`")),
+    }
+  }
+  Ok(Cmd::GraphBuild {
+    workspace: ws,
+    scope,
+    max_edge_symbols,
+    wait_ready_secs,
+    full,
+    force,
+    max_procs,
+    memory_budget_mb,
+    json,
+    trust_workspace,
+    trust_roots,
+    filter: filter_acc.finish()?,
+  })
+}
+
+fn parse_graph_export(args: &[OsString]) -> Result<Cmd, String> {
+  let (mut ws, mut format, mut mode, mut symbol, mut hops, mut max_nodes, mut out, mut i) = (
+    None,
+    ExportFormat::Mermaid,
+    ExportMode::Coupling,
+    None,
+    2u8,
+    DEFAULT_MAX_EXPORT_NODES,
+    None,
+    0,
+  );
+  while i < args.len() {
+    let s = args[i].to_str().ok_or("invalid UTF-8")?;
+    match s {
+      "-h" | "--help" => return Ok(Cmd::Help),
+      "--workspace" => { ws = Some(PathBuf::from(args.get(i + 1).ok_or("missing --workspace dir")?)); i += 2; }
+      "--format" => {
+        let raw = args.get(i + 1).ok_or("missing --format value")?.to_str().ok_or("invalid UTF-8")?;
+        format = ExportFormat::parse(raw).ok_or_else(|| format!("unknown --format `{raw}` (expected: mermaid, dot, json)"))?;
+        i += 2;
+      }
+      "--mode" => {
+        let raw = args.get(i + 1).ok_or("missing --mode value")?.to_str().ok_or("invalid UTF-8")?;
+        mode = ExportMode::parse(raw).ok_or_else(|| format!("unknown --mode `{raw}` (expected: coupling, hotspots, ego, impact)"))?;
+        i += 2;
+      }
+      "--symbol" => {
+        let raw = args.get(i + 1).ok_or("missing --symbol value")?.to_str().ok_or("invalid UTF-8")?;
+        if raw.trim().is_empty() { return Err("empty --symbol value".into()); }
+        symbol = Some(raw.to_owned());
+        i += 2;
+      }
+      "--hops" => {
+        hops = parse_graph_hops(args.get(i + 1).ok_or("missing --hops value")?.to_str().ok_or("invalid UTF-8")?)?;
+        i += 2;
+      }
+      "--max-nodes" => {
+        max_nodes = parse_graph_max_nodes(args.get(i + 1).ok_or("missing --max-nodes value")?.to_str().ok_or("invalid UTF-8")?)?;
+        i += 2;
+      }
+      "--out" => {
+        let raw = args.get(i + 1).ok_or("missing --out path")?;
+        if raw.is_empty() { return Err("empty --out value".into()); }
+        out = Some(PathBuf::from(raw));
+        i += 2;
+      }
+      _ if s.starts_with("--workspace=") => {
+        let d = &s["--workspace=".len()..];
+        if d.is_empty() { return Err("empty --workspace=".into()); }
+        ws = Some(PathBuf::from(d));
+        i += 1;
+      }
+      _ if s.starts_with("--format=") => {
+        let raw = &s["--format=".len()..];
+        format = ExportFormat::parse(raw).ok_or_else(|| format!("unknown --format `{raw}` (expected: mermaid, dot, json)"))?;
+        i += 1;
+      }
+      _ if s.starts_with("--mode=") => {
+        let raw = &s["--mode=".len()..];
+        mode = ExportMode::parse(raw).ok_or_else(|| format!("unknown --mode `{raw}` (expected: coupling, hotspots, ego, impact)"))?;
+        i += 1;
+      }
+      _ if s.starts_with("--symbol=") => {
+        let raw = &s["--symbol=".len()..];
+        if raw.trim().is_empty() { return Err("empty --symbol=".into()); }
+        symbol = Some(raw.to_owned());
+        i += 1;
+      }
+      _ if s.starts_with("--hops=") => { hops = parse_graph_hops(&s["--hops=".len()..])?; i += 1; }
+      _ if s.starts_with("--max-nodes=") => { max_nodes = parse_graph_max_nodes(&s["--max-nodes=".len()..])?; i += 1; }
+      _ if s.starts_with("--out=") => {
+        let p = &s["--out=".len()..];
+        if p.is_empty() { return Err("empty --out=".into()); }
+        out = Some(PathBuf::from(p));
+        i += 1;
+      }
+      _ => return Err(format!("unknown argument `{s}`")),
+    }
+  }
+  if matches!(mode, ExportMode::Ego | ExportMode::Impact) && symbol.is_none() {
+    return Err(format!("`kvor graph export --mode {}` requires `--symbol <name>`", mode.as_str()));
+  }
+  Ok(Cmd::GraphExport { workspace: ws, format, mode, symbol, hops, max_nodes, out })
+}
+
+const DEFAULT_GRAPH_BUILD_WAIT_READY_SECS: u64 = DEFAULT_GRAPH_WAIT_READY_MS / 1000;
+const MAX_GRAPH_BUILD_WAIT_READY_SECS: u64 = MAX_GRAPH_WAIT_READY_MS / 1000;
+
+#[allow(clippy::struct_excessive_bools)]
+struct GraphBuildArgs {
+  workspace: Option<PathBuf>,
+  scope: Vec<PathBuf>,
+  max_edge_symbols: usize,
+  wait_ready_secs: u64,
+  full: bool,
+  force: bool,
+  max_procs: Option<usize>,
+  memory_budget_mb: Option<u64>,
+  json: bool,
+  trust_workspace: bool,
+  trust_roots: Vec<PathBuf>,
+  filter: ToolFilter,
+}
+
+fn emit_graph_error(code: &str, msg: &str, json: bool) -> ExitCode {
+  let clean = clean_term(msg);
+  if json {
+    let _ = write_json_out(&obj([
+      ("status", "error".into()),
+      ("code", code.into()),
+      ("message", clean.into()),
+    ]));
+  } else {
+    eprintln!("error: {clean}");
+  }
+  ExitCode::from(2)
+}
+
+#[allow(clippy::print_stdout)]
+fn emit_graph_build_report(
+  rep: &kvor_graph::HarvestReport,
+  ws: &Path,
+  snap_path: &Path,
+  json: bool,
+) -> ExitCode {
+  let skipped_vec: Vec<&'static str> = rep.skipped_untrusted.iter().copied().collect();
+  let hint = untrusted_hint(&skipped_vec, ws);
+  if json {
+    let mut fields = vec![
+      ("status".into(), "ok".into()),
+      ("snapshot".into(), clean_term(&snap_path.display().to_string()).into()),
+    ];
+    if let JsonValue::Object(rep_fields) = rep.to_json() {
+      fields.extend(rep_fields);
+    }
+    if let Some(ref h) = hint {
+      fields.push(("hint".into(), h.as_str().into()));
+    }
+    if write_json_out(&JsonValue::Object(fields)).is_err() {
+      return ExitCode::from(2);
+    }
+  } else {
+    println!(
+      "graph built for {}: {} files ({} added, {} modified, {} deleted, {} unchanged), {} nodes, {} edges ({} hydrated, {} dirty remaining)",
+      clean_term(&ws.display().to_string()),
+      rep.total_files,
+      rep.added_files,
+      rep.modified_files,
+      rep.deleted_files,
+      rep.unchanged_files,
+      rep.total_nodes,
+      rep.total_edges,
+      rep.hydrated_files,
+      rep.dirty_files_remaining,
+    );
+    println!("snapshot: {}", clean_term(&snap_path.display().to_string()));
+    if !skipped_vec.is_empty() {
+      println!("skipped untrusted LSP(s): {}", skipped_vec.join(", "));
+    }
+    if let Some(ref h) = hint {
+      eprintln!("hint: {}", clean_term(h));
+    }
+    if rep.capped {
+      eprintln!("note: stopped at symbol/graph cap; re-run with `--full` or higher `--max-edge-symbols` to finish");
+    }
+    for err in rep.errors.iter().take(5) {
+      eprintln!("warning: {}", clean_term(err));
+    }
+    if rep.errors.len() > 5 {
+      eprintln!("warning: ... and {} more", rep.errors.len() - 5);
+    }
+  }
+  if rep.discovered_files > 0
+    && rep.added_files == 0
+    && rep.modified_files == 0
+    && rep.unchanged_files == 0
+    && !rep.skipped_untrusted.is_empty()
+  {
+    ExitCode::from(EXIT_ALL_SKIPPED_UNTRUSTED)
+  } else {
+    ExitCode::SUCCESS
+  }
+}
+
+fn run_graph_build(args: GraphBuildArgs) -> ExitCode {
+  let Ok(cwd) = std::env::current_dir() else {
+    return emit_graph_error("io_error", "CWD failed", args.json);
+  };
+  let raw_ws = args.workspace.unwrap_or(cwd);
+  let (ws, _protected) = match validate_cli_workspace_dir(&raw_ws) {
+    Ok(v) => v,
+    Err(e) => return emit_graph_error("path_error", &e.to_string(), args.json),
+  };
+  let Some(resolved_state) = kvor_core::state::resolve_kvor_dir() else {
+    return emit_graph_error(
+      "home_unavailable",
+      "KVOR_HOME/HOME/USERPROFILE is unset or not a clean absolute path",
+      args.json,
+    );
+  };
+  let ws_id = WorkspaceId::from_canonical_dir(&ws);
+  let snap_path = snapshot_path(&resolved_state.kvor_dir, &ws_id);
+  let mut graph = if args.force {
+    CodeGraph::new()
+  } else {
+    match load_snapshot(&snap_path, Some(&ws_id)) {
+      Ok(loaded) => loaded.graph,
+      Err(SnapshotError::NotFound) => CodeGraph::new(),
+      Err(err) => return emit_graph_error("snapshot_error", &err.to_string(), args.json),
+    }
+  };
+  let allowed = match AllowedRoots::new([&ws]) {
+    Ok(a) => a,
+    Err(e) => return emit_graph_error("path_error", &e.to_string(), args.json),
+  };
+  let effective_max_procs = resolve_effective_max_procs(args.max_procs, args.memory_budget_mb);
+  let session = match WorkspaceSession::new(allowed, &ws) {
+    Ok(s) => {
+      let s = s.with_max_lsp_procs(effective_max_procs).with_tool_filter(args.filter);
+      if let Some(mb) = args.memory_budget_mb {
+        s.with_memory_budget_bytes(mb.saturating_mul(1024 * 1024))
+      } else {
+        s
+      }
+    }
+    Err(e) => return emit_graph_error("session_error", &e.to_string(), args.json),
+  };
+  let allowed_snap = session.allowed_roots();
+  let cli_roots = match resolve_cli_trust_roots(
+    args.trust_workspace.then_some(ws.as_path()),
+    &args.trust_roots,
+    Some(&allowed_snap),
+  ) {
+    Ok(r) => r,
+    Err(msg) => {
+      session.shutdown();
+      return emit_graph_error("trust_error", &msg, args.json);
+    }
+  };
+  let session = if cli_roots.is_empty() { session } else { session.with_cli_trust_roots(cli_roots) };
+  let harvest_opts = HarvestOptions {
+    scope: args.scope,
+    max_edge_symbols: args.max_edge_symbols,
+    full: args.full,
+    force: args.force,
+    wait_ready_ms: Some(args.wait_ready_secs.saturating_mul(1000)),
+    snapshot_path: Some(snap_path.clone()),
+    emit_progress: args.full && !args.json,
+    ..HarvestOptions::default()
+  };
+  let res = harvest_workspace(&session, &ws, &mut graph, &harvest_opts);
+  session.shutdown();
+
+  match res {
+    Ok(rep) => emit_graph_build_report(&rep, &ws, &snap_path, args.json),
+    Err(err) => emit_graph_error("snapshot_error", &err.to_string(), args.json),
+  }
+}
+
+fn is_windows_drive_relative(path: &Path) -> bool {
+  let mut comps = path.components();
+  if matches!(comps.next(), Some(std::path::Component::Prefix(_)))
+    && !matches!(comps.next(), Some(std::path::Component::RootDir))
+  {
+    return true;
+  }
+  let raw = path.as_os_str().to_string_lossy();
+  let b = raw.as_bytes();
+  b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
+fn write_export_file_atomic(target: &Path, bytes: &[u8], protected: &[PathBuf]) -> Result<(), String> {
+  let raw_str = target.as_os_str().to_string_lossy();
+  if raw_str.is_empty() || raw_str.contains('\0') || raw_str.ends_with(['/', '\\']) {
+    return Err("invalid --out path".into());
+  }
+  if is_windows_drive_relative(target) {
+    return Err("Windows drive-relative paths rejected for --out".into());
+  }
+  if has_reserved_device_name(target) {
+    return Err("reserved device name or ADS rejected for --out".into());
+  }
+  let stripped_target = kvor_core::strip_windows_verbatim_prefix(target);
+  if kvor_core::is_unc_or_leading_double_slash(&stripped_target) {
+    return Err("UNC or leading double-slash paths rejected for --out".into());
+  }
+  let Some(std::path::Component::Normal(file_name)) = target.components().next_back() else {
+    return Err("--out must name a regular file, not `.` or `..` or root".into());
+  };
+  let abs = if target.is_absolute() {
+    target.to_path_buf()
+  } else {
+    std::env::current_dir().map_err(|e| format!("CWD failed: {}", e.kind()))?.join(target)
+  };
+  if is_secret_or_vcs_path(&abs) || kvor_core::state::is_inside_protected_state_dir(&abs, protected) {
+    return Err("refusing to write --out to secret, VCS, or kvor state path".into());
+  }
+  let parent = abs.parent().ok_or("invalid --out parent directory")?;
+  let parent_meta = fs::symlink_metadata(parent).map_err(|e| format!("--out parent error: {}", e.kind()))?;
+  if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+    return Err("--out parent directory must be a non-symlink directory".into());
+  }
+  let canon_parent = kvor_core::strip_windows_verbatim_prefix(
+    &fs::canonicalize(parent).map_err(|e| format!("--out parent canonicalize failed: {}", e.kind()))?,
+  );
+  if kvor_core::is_unc_or_leading_double_slash(&canon_parent) {
+    return Err("UNC or leading double-slash paths rejected for --out".into());
+  }
+  let canon_parent_meta = fs::symlink_metadata(&canon_parent)
+    .map_err(|e| format!("--out canonical parent error: {}", e.kind()))?;
+  if canon_parent_meta.file_type().is_symlink() || !canon_parent_meta.is_dir() {
+    return Err("--out canonical parent directory must be a non-symlink directory".into());
+  }
+  let canon_target = canon_parent.join(file_name);
+  if has_reserved_device_name(&canon_target) {
+    return Err("reserved device name or ADS rejected for --out".into());
+  }
+  if is_secret_or_vcs_path(&canon_parent)
+    || is_secret_or_vcs_path(&canon_target)
+    || kvor_core::state::is_inside_protected_state_dir(&canon_parent, protected)
+    || kvor_core::state::is_inside_protected_state_dir(&canon_target, protected)
+  {
+    return Err("refusing to write --out to secret, VCS, or kvor state path".into());
+  }
+  match fs::symlink_metadata(&canon_target) {
+    Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+      return Err("--out target must not be a symlink or non-regular file".into());
+    }
+    Ok(_) => {}
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    Err(e) => return Err(format!("--out stat failed: {}", e.kind())),
+  }
+  let seq = INIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let tmp = canon_parent.join(format!(".kvor-export-{}-{seq}.tmp", std::process::id()));
+  let mut opts = fs::OpenOptions::new();
+  opts.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  let mut file = opts.open(&tmp).map_err(|e| format!("--out temp create failed: {}", e.kind()))?;
+  if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    let _ = fs::remove_file(&tmp);
+    return Err(format!("--out write failed: {}", e.kind()));
+  }
+  drop(file);
+  match fs::symlink_metadata(&canon_target) {
+    Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+      let _ = fs::remove_file(&tmp);
+      return Err("--out target changed to symlink or non-regular file".into());
+    }
+    Ok(_) => {}
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    Err(e) => {
+      let _ = fs::remove_file(&tmp);
+      return Err(format!("--out stat failed before rename: {}", e.kind()));
+    }
+  }
+  if let Err(e) = rename_with_retry(&tmp, &canon_target) {
+    let _ = fs::remove_file(&tmp);
+    return Err(format!("--out rename failed: {}", e.kind()));
+  }
+  Ok(())
+}
+
+fn run_graph_export(
+  ws_opt: Option<&Path>,
+  format: ExportFormat,
+  mode: ExportMode,
+  symbol: Option<&str>,
+  hops: u8,
+  max_nodes: usize,
+  out_opt: Option<&Path>,
+) -> ExitCode {
+  let Ok(cwd) = std::env::current_dir() else {
+    eprintln!("error: CWD failed");
+    return ExitCode::from(2);
+  };
+  let raw_ws = ws_opt.unwrap_or(&cwd);
+  let (ws, protected) = match validate_cli_workspace_dir(raw_ws) {
+    Ok(v) => v,
+    Err(e) => {
+      eprintln!("error: {}", clean_term(&e.to_string()));
+      return ExitCode::from(2);
+    }
+  };
+  let Some(resolved_state) = kvor_core::state::resolve_kvor_dir() else {
+    eprintln!("error: KVOR_HOME/HOME/USERPROFILE is unset or not a clean absolute path");
+    return ExitCode::from(2);
+  };
+  let ws_id = WorkspaceId::from_canonical_dir(&ws);
+  let snap_path = snapshot_path(&resolved_state.kvor_dir, &ws_id);
+  let loaded = match load_snapshot(&snap_path, Some(&ws_id)) {
+    Ok(s) => s,
+    Err(SnapshotError::NotFound) => {
+      eprintln!("error: no graph snapshot found at {}; run `kvor graph build` first", clean_term(&snap_path.display().to_string()));
+      return ExitCode::from(2);
+    }
+    Err(err) => {
+      eprintln!("error: {}", clean_term(&err.to_string()));
+      return ExitCode::from(2);
+    }
+  };
+  let rendered = match export_graph(
+    &loaded.graph,
+    &ExportOptions { format, mode, symbol, hops, max_nodes },
+  ) {
+    Ok(s) => s,
+    Err(err) => {
+      eprintln!("error: {}", clean_term(&err.to_string()));
+      return ExitCode::from(2);
+    }
+  };
+  if let Some(out_path) = out_opt {
+    if let Err(msg) = write_export_file_atomic(out_path, rendered.as_bytes(), &protected) {
+      eprintln!("error: {}", clean_term(&msg));
+      return ExitCode::from(2);
+    }
+    return ExitCode::SUCCESS;
+  }
+  let mut stdout = io::stdout().lock();
+  if let Err(e) = stdout.write_all(rendered.as_bytes()).and_then(|()| stdout.flush()) {
+    eprintln!("error: stdout write failed: {}", e.kind());
+    return ExitCode::from(2);
+  }
+  ExitCode::SUCCESS
+}
+
 fn parse_mcp(args: &[OsString]) -> Result<Cmd, String> {
   let (mut ws, mut roots, mut max_procs, mut memory_budget_mb, mut trust_workspace, mut read_only, mut i) = (None, Vec::new(), None, None, false, false, 0);
   let (mut trust_roots, mut filter_acc) = (Vec::new(), FilterAcc::default());
@@ -1766,6 +2373,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cmd, String> {
     "init" => parse_init(&args[1..]),
     "doctor" => parse_doctor(&args[1..]),
     "check" => parse_check(&args[1..]),
+    "graph" => parse_graph(&args[1..]),
     "mcp" => parse_mcp(&args[1..]),
     "install" => parse_install(&args[1..]),
     "update" => parse_update(&args[1..]),
@@ -2813,6 +3421,143 @@ mod tests {
       all_skipped,
       Err(RegistryError::UnsupportedTargetLibc { tool: ManagedTool::Taplo, target: "x86_64-unknown-linux-musl" })
     ));
+    Ok(())
+  }
+
+  #[test]
+  fn graph_cli_parsing_and_zero_lsp_export_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(USAGE.contains("kvor graph build"));
+    assert!(USAGE.contains("kvor graph export"));
+
+    let args = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+    let build = parse_cli(&args(&[
+      "graph", "build", "--workspace", "repo", "--scope", "src", "--scope=lib",
+      "--max-edge-symbols", "500", "--wait-ready-secs", "240", "--full",
+      "--tool-scope", "strict", "--trust-workspace", "--json",
+    ]))?;
+    assert!(matches!(
+      build,
+      Cmd::GraphBuild { max_edge_symbols: 500, wait_ready_secs: 240, full: true, force: false, json: true, trust_workspace: true, .. }
+    ));
+
+    let forced = parse_cli(&args(&["graph", "build", "--force", "--wait-ready-secs=600"]))?;
+    assert!(matches!(
+      forced,
+      Cmd::GraphBuild { wait_ready_secs: 600, force: true, full: false, json: false, .. }
+    ));
+    let defaulted = parse_cli(&args(&["graph", "build"]))?;
+    assert!(matches!(
+      defaulted,
+      Cmd::GraphBuild { wait_ready_secs: DEFAULT_GRAPH_BUILD_WAIT_READY_SECS, .. }
+    ));
+
+    let export = parse_cli(&args(&[
+      "graph", "export", "--format", "dot", "--mode", "impact",
+      "--symbol", "alpha", "--hops", "3", "--max-nodes", "42", "--out", "out.dot",
+    ]))?;
+    assert!(matches!(
+      export,
+      Cmd::GraphExport {
+        format: ExportFormat::Dot,
+        mode: ExportMode::Impact,
+        hops: 3,
+        max_nodes: 42,
+        ..
+      }
+    ));
+
+    assert!(parse_cli(&args(&["graph", "export", "--mode", "ego"])).is_err());
+    assert!(parse_cli(&args(&["graph", "export", "--hops", "4"])).is_err());
+    assert!(parse_cli(&args(&["graph", "export", "--max-nodes", "2001"])).is_err());
+    assert!(parse_cli(&args(&["graph", "build", "--max-edge-symbols", "0"])).is_err());
+    assert!(parse_cli(&args(&["graph", "build", "--max-edge-symbols", "50001"])).is_err());
+    assert!(parse_cli(&args(&["graph", "build", "--wait-ready-secs", "0"])).is_err());
+    assert!(parse_cli(&args(&["graph", "build", "--wait-ready-secs", "601"])).is_err());
+    assert!(parse_cli(&args(&["graph", "build", "--wait-ready-secs=abc"])).is_err());
+    assert!(USAGE.contains("--wait-ready-secs <1..=600>"));
+    assert!(parse_cli(&args(&["graph", "unknown"])).is_err());
+
+    let tmp = Tmp::new()?;
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(&ws)?;
+    let out_file = tmp.0.join("export.mmd");
+    let mut g = CodeGraph::new();
+    let f = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    let _ = g.add_symbol(
+      f,
+      &kvor_graph::SymbolInput {
+        kind: kvor_graph::NodeKind::Function,
+        name: "alpha".to_owned(),
+        container: None,
+        start_line: 1,
+        start_col: 1,
+        end_line: 2,
+        end_col: 1,
+        lang: "rust".to_owned(),
+      },
+    )?;
+    let rendered = export_graph(
+      &g,
+      &ExportOptions {
+        format: ExportFormat::Mermaid,
+        mode: ExportMode::Hotspots,
+        ..ExportOptions::default()
+      },
+    )?;
+    write_export_file_atomic(&out_file, rendered.as_bytes(), &[])?;
+    assert!(fs::read_to_string(&out_file)?.contains("flowchart LR"));
+    assert!(write_export_file_atomic(&ws.join(".env"), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(&ws.join("."), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(&ws.join(".."), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("C:out.mmd"), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("d:sub/out.mmd"), b"x", &[]).is_err());
+    assert!(write_export_file_atomic(Path::new("C:"), b"x", &[]).is_err());
+    assert!(!is_windows_drive_relative(Path::new(r"C:\tmp\out.mmd")));
+    assert!(!is_windows_drive_relative(Path::new("C:/tmp/out.mmd")));
+    assert!(!is_windows_drive_relative(Path::new("out.mmd")));
+    assert!(is_windows_drive_relative(Path::new("C:out.mmd")));
+    Ok(())
+  }
+
+  #[test]
+  fn graph_export_rejects_symlink_ancestors_into_secret_or_state_dirs() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = Tmp::new()?;
+    let git_hooks = tmp.0.join(".git").join("hooks");
+    let docs_dir = tmp.0.join("docs");
+    let state_dir = tmp.0.join("kvor_state");
+    fs::create_dir_all(&git_hooks)?;
+    fs::create_dir_all(&docs_dir)?;
+    fs::create_dir_all(&state_dir)?;
+    let canon_state = kvor_core::strip_windows_verbatim_prefix(&fs::canonicalize(&state_dir)?);
+    let link_git = docs_dir.join("link_git");
+    #[cfg(windows)]
+    let made_git = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(&link_git)
+      .arg(tmp.0.join(".git"))
+      .output()
+      .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let made_git = std::os::unix::fs::symlink(tmp.0.join(".git"), &link_git).is_ok();
+    if made_git {
+      assert!(write_export_file_atomic(&link_git.join("hooks").join("post-checkout"), b"x", &[]).is_err());
+      assert!(write_export_file_atomic(&link_git.join(".").join("config"), b"x", &[]).is_err());
+      assert!(!git_hooks.join("post-checkout").exists());
+    }
+    let link_state = docs_dir.join("link_state");
+    #[cfg(windows)]
+    let made_state = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(&link_state)
+      .arg(&state_dir)
+      .output()
+      .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let made_state = std::os::unix::fs::symlink(&state_dir, &link_state).is_ok();
+    if made_state {
+      assert!(write_export_file_atomic(&link_state.join("out.mmd"), b"x", &[canon_state]).is_err());
+      assert!(!state_dir.join("out.mmd").exists());
+    }
     Ok(())
   }
 }
