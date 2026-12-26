@@ -1,13 +1,69 @@
 //! Deterministic analytical queries and zero-LSP disk staleness checks over [`CodeGraph`].
 
-use crate::harvest::{discover_workspace_files, sha256_file_bounded};
-use crate::model::{CodeGraph, EdgeKind, NodeId};
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use crate::harvest::{
+  MAX_STALENESS_VISITED_ENTRIES, discover_workspace_files_bounded, sha256_file_with_meta,
+};
+use crate::model::{CodeGraph, EdgeKind, MAX_FILES, NodeId};
+use kvor_core::MAX_FILE_BYTES;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
+const RACY_CLEAN_MARGIN: Duration = Duration::from_secs(2);
 type BfsHeapItem = Reverse<(u8, String, u32, String, NodeId)>;
+
+/// File metadata stamp used for racy-clean `(mtime, len)` hash caching and snapshot validation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FileStatStamp {
+  pub mtime: Option<SystemTime>,
+  pub len: u64,
+}
+
+/// Bounded map from workspace-relative path to `(last_stat_stamp, content_sha256)`.
+pub type FileHashCache = HashMap<String, (FileStatStamp, [u8; 32])>;
+
+/// Returns `true` iff `stamp.mtime` is present and strictly older than the 2s racy-clean margin.
+#[must_use]
+pub fn is_racy_clean(stamp: FileStatStamp, now: SystemTime) -> bool {
+  stamp
+    .mtime
+    .is_some_and(|mt| now.duration_since(mt).is_ok_and(|age| age > RACY_CLEAN_MARGIN))
+}
+
+pub(crate) fn sha256_file_with_cache(
+  path: &Path,
+  rel_slash: &str,
+  cache: &mut FileHashCache,
+  now: SystemTime,
+  buf: &mut [u8],
+) -> io::Result<[u8; 32]> {
+  let link_meta = fs::symlink_metadata(path)?;
+  if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+    return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+  }
+  if link_meta.len() > MAX_FILE_BYTES {
+    return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+  }
+  let stamp = FileStatStamp {
+    mtime: link_meta.modified().ok(),
+    len: link_meta.len(),
+  };
+  if let Some(&(cached_stamp, cached_sha)) = cache.get(rel_slash)
+    && cached_stamp == stamp
+    && is_racy_clean(stamp, now)
+  {
+    return Ok(cached_sha);
+  }
+  let sha = sha256_file_with_meta(path, &link_meta, buf)?;
+  if cache.contains_key(rel_slash) || cache.len() < MAX_FILES {
+    cache.insert(rel_slash.to_owned(), (stamp, sha));
+  }
+  Ok(sha)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeSummary {
@@ -100,6 +156,7 @@ pub struct StalenessReport {
   pub stale_files: Vec<String>,
   pub added_files: Vec<String>,
   pub deleted_files: Vec<String>,
+  pub truncated: bool,
 }
 
 fn node_sort_key(graph: &CodeGraph, id: NodeId) -> (&str, u32, &str, NodeId) {
@@ -474,29 +531,74 @@ pub fn impact(graph: &CodeGraph, symbol: &str, hops: u8, limit: usize) -> Impact
 /// Zero-LSP disk diff comparing `graph` against the current workspace files.
 #[must_use]
 pub fn staleness_check(graph: &CodeGraph, ws: &Path, protected: &[PathBuf]) -> StalenessReport {
-  let discovered = discover_workspace_files(ws, protected);
-  let mut seen: BTreeSet<String> = BTreeSet::new();
+  let mut cache = FileHashCache::new();
+  staleness_check_cached(graph, ws, protected, &mut cache)
+}
+
+/// Zero-LSP disk diff using a racy-clean `(mtime, len)` hash cache (files modified within the last
+/// 2s, with future mtimes, or with changed `(mtime, len)` are always re-hashed).
+#[must_use]
+pub fn staleness_check_cached(
+  graph: &CodeGraph,
+  ws: &Path,
+  protected: &[PathBuf],
+  hash_cache: &mut FileHashCache,
+) -> StalenessReport {
+  staleness_check_cached_with_deadline(graph, ws, protected, hash_cache, None)
+}
+
+/// Same as [`staleness_check_cached`], checking `deadline` every 64 entries during discovery and
+/// hashing and setting `truncated = true` on expiry (without reporting unvisited files as deleted).
+#[must_use]
+pub fn staleness_check_cached_with_deadline(
+  graph: &CodeGraph,
+  ws: &Path,
+  protected: &[PathBuf],
+  hash_cache: &mut FileHashCache,
+  deadline: Option<Instant>,
+) -> StalenessReport {
+  let discovery =
+    discover_workspace_files_bounded(ws, protected, MAX_STALENESS_VISITED_ENTRIES, deadline);
+  let discovered = discovery.files;
+  let mut truncated = discovery.truncated;
+  let mut seen: HashSet<&str> = HashSet::with_capacity(discovered.len());
   let mut stale_files = Vec::new();
   let mut added_files = Vec::new();
   let mut hash_buf = vec![0u8; HASH_BUF_BYTES];
+  let now = SystemTime::now();
 
-  for df in discovered {
-    seen.insert(df.rel_slash.clone());
+  for (idx, df) in discovered.iter().enumerate() {
+    if idx > 0 && idx.is_multiple_of(64) && deadline.is_some_and(|at| Instant::now() >= at) {
+      truncated = true;
+      break;
+    }
+    seen.insert(df.rel_slash.as_str());
     match graph.file_id_by_path(&df.rel_slash).and_then(|id| graph.file_meta(id)) {
-      None => added_files.push(df.rel_slash),
-      Some(meta) => match sha256_file_bounded(&df.path, &mut hash_buf) {
-        Ok(sha) if sha != meta.content_sha256 => stale_files.push(df.rel_slash),
+      None => {
+        hash_cache.remove(&df.rel_slash);
+        added_files.push(df.rel_slash.clone());
+      }
+      Some(meta) => match sha256_file_with_cache(&df.path, &df.rel_slash, hash_cache, now, &mut hash_buf) {
+        Ok(sha) if sha != meta.content_sha256 => stale_files.push(df.rel_slash.clone()),
         Ok(_) => {}
-        Err(_) => stale_files.push(df.rel_slash),
+        Err(_) => {
+          hash_cache.remove(&df.rel_slash);
+          stale_files.push(df.rel_slash.clone());
+        }
       },
     }
   }
 
-  let mut deleted_files: Vec<String> = graph
-    .files_iter()
-    .map(|m| graph.str_of(m.rel_path).to_owned())
-    .filter(|rel| !seen.contains(rel))
-    .collect();
+  let mut deleted_files = if truncated {
+    Vec::new()
+  } else {
+    hash_cache.retain(|k, _| seen.contains(k.as_str()));
+    graph
+      .files_iter()
+      .map(|m| graph.str_of(m.rel_path).to_owned())
+      .filter(|rel| !seen.contains(rel.as_str()))
+      .collect()
+  };
 
   stale_files.sort();
   added_files.sort();
@@ -507,6 +609,7 @@ pub fn staleness_check(graph: &CodeGraph, ws: &Path, protected: &[PathBuf]) -> S
     stale_files,
     added_files,
     deleted_files,
+    truncated,
   }
 }
 
@@ -593,6 +696,13 @@ mod tests {
       assert_eq!(rep.stale_files, vec!["src/mod.rs"]);
       assert_eq!(rep.added_files, vec!["src/added.rs"]);
       assert_eq!(rep.deleted_files, vec!["src/gone.rs"]);
+      assert!(!rep.truncated);
+
+      let mut cache = FileHashCache::new();
+      let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+      let trunc = staleness_check_cached_with_deadline(&g, &ws, &[], &mut cache, Some(expired));
+      assert!(trunc.truncated);
+      assert_eq!(trunc.deleted_files, Vec::<String>::new());
       Ok(())
     })();
     let _ = fs::remove_dir_all(&ws);

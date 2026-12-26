@@ -815,7 +815,9 @@ impl CodeGraph {
         return Err(GraphError::LimitExceeded("MAX_STRING_BYTES"));
       }
       let sid = StrId(u32::try_from(idx).map_err(|_| GraphError::LimitExceeded("MAX_STRINGS"))?);
-      str_intern.entry(s.clone()).or_insert(sid);
+      if str_intern.insert(s.clone(), sid).is_some() {
+        return Err(GraphError::DuplicateEntry("string table"));
+      }
     }
 
     let mut files: BTreeMap<NodeId, FileMeta> = BTreeMap::new();

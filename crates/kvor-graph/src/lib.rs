@@ -12,8 +12,10 @@ pub use export::{
   MAX_EXPORT_NODES, escape_dot_label, escape_mermaid_label, export_graph,
 };
 pub use harvest::{
-  DEFAULT_CHECKPOINT_FILES, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_EDGE_SYMBOLS, HarvestOptions,
-  HarvestReport, MAX_MAX_EDGE_SYMBOLS, harvest_workspace,
+  DEFAULT_CHECKPOINT_FILES, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_GRAPH_WAIT_READY_MS,
+  DEFAULT_MAX_EDGE_SYMBOLS, HarvestOptions, HarvestReport, MAX_DISCOVERY_VISITED_ENTRIES,
+  MAX_GRAPH_WAIT_READY_MS, MAX_MAX_EDGE_SYMBOLS, MAX_STALENESS_VISITED_ENTRIES,
+  harvest_workspace, harvest_workspace_cached,
 };
 pub use model::{
   CodeGraph, Edge, EdgeId, EdgeKind, FileMeta, GraphError, MAX_EDGES, MAX_FILES, MAX_NODES,
@@ -21,12 +23,13 @@ pub use model::{
   filter_function_local_variables, is_valid_rel_path,
 };
 pub use query::{
-  EdgeSummary, EgoResult, FileCouplingEntry, HotspotEntry, ImpactEntry, ImpactResult, NodeSummary,
-  StalenessReport, ego, file_coupling, hotspots, impact, staleness_check,
+  EdgeSummary, EgoResult, FileCouplingEntry, FileHashCache, FileStatStamp, HotspotEntry,
+  ImpactEntry, ImpactResult, NodeSummary, StalenessReport, ego, file_coupling, hotspots, impact,
+  is_racy_clean, staleness_check, staleness_check_cached, staleness_check_cached_with_deadline,
 };
 pub use storage::{
   EDGE_RECORD_BYTES, FILE_RECORD_BYTES, GRAPHS_DIR_NAME, HEADER_BYTES, LoadedSnapshot,
   MAX_SNAPSHOT_BYTES, NODE_RECORD_BYTES, SNAPSHOT_FLAGS, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
   SnapshotError, TRAILER_BYTES, decode_snapshot, load_snapshot, now_unix_secs, save_snapshot,
-  snapshot_path,
+  snapshot_file_stamp, snapshot_path,
 };

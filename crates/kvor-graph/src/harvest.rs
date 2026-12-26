@@ -4,30 +4,36 @@ use crate::model::{
   CodeGraph, EdgeKind, GraphError, MAX_STRING_BYTES, NodeId, NodeKind, SymbolInput,
   filter_function_local_variables,
 };
+use crate::query::{FileHashCache, StalenessReport, sha256_file_with_cache};
 use crate::storage::{SnapshotError, now_unix_secs, save_snapshot, save_snapshot_reporting_compaction};
 use kvor_core::{
-  AllowedRoots, CallOptions, IgnoreStack, KvorError, MAX_FILE_BYTES, MAX_WALK_DEPTH,
-  SemanticHandleOutcome, ServerState, ToolId, ValidatedWorkspacePath, WorkspaceId,
-  WorkspaceSession, file_uri_to_path_with_roots, is_pruned_dir_name, is_secret_or_vcs_path,
-  route_path, state::is_inside_protected_state_dir, strip_control_and_bidi,
-  strip_windows_verbatim_prefix,
+  AllowedRoots, CallOptions, DEFAULT_COLD_WAIT_READY_MS, IgnoreStack, KvorError, MAX_FILE_BYTES,
+  MAX_WALK_DEPTH, SemanticHandleOutcome, SemanticRouteCache, ServerState, ToolId,
+  ValidatedWorkspacePath, WorkspaceId, WorkspaceSession, file_uri_to_path_with_roots,
+  is_pruned_dir_name, is_secret_or_vcs_path, is_unc_or_leading_double_slash, route_path,
+  state::is_inside_protected_state_dir, strip_control_and_bidi, strip_windows_verbatim_prefix,
 };
 use kvor_json::{JsonValue, obj};
 use kvor_lsp::{
-  LspDocumentSymbol, LspPosition, OneBasedLine, PositionEncoding, SymbolAnchor, TextBuffer,
-  norm_uri,
+  COLD_START_GRACE, LspDocumentSymbol, LspPosition, OneBasedLine, PositionEncoding, SymbolAnchor,
+  TextBuffer, norm_uri,
 };
 use kvor_registry::sha256::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const DEFAULT_MAX_EDGE_SYMBOLS: usize = 200;
 pub const MAX_MAX_EDGE_SYMBOLS: usize = 50_000;
 pub const DEFAULT_CHECKPOINT_FILES: usize = 25;
-pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_GRAPH_WAIT_READY_MS: u64 = 120_000;
+pub const MAX_GRAPH_WAIT_READY_MS: u64 = 600_000;
+pub const MAX_DISCOVERY_VISITED_ENTRIES: usize = 500_000;
+pub const MAX_STALENESS_VISITED_ENTRIES: usize = 50_000;
+const INDEXING_SETTLE_WINDOW: Duration = Duration::from_millis(250);
 const MAX_DISCOVERED_FILES: usize = crate::model::MAX_FILES;
 const MAX_ERRORS_RECORDED: usize = 64;
 const MAX_URI_CACHE_ENTRIES: usize = 65_536;
@@ -86,6 +92,7 @@ pub struct HarvestReport {
   pub errors: Vec<String>,
   pub checkpoints_written: usize,
   pub capped: bool,
+  pub remaining_staleness: Option<StalenessReport>,
 }
 
 impl HarvestReport {
@@ -135,43 +142,64 @@ enum WalkStep {
   Leave { checkpoint: usize },
 }
 
-/// Walks `ws` honoring `IgnoreStack`, `PRUNED`, `MAX_WALK_DEPTH`, `is_secret_or_vcs_path`,
-/// `protected_state_dirs`, `MAX_FILE_BYTES`, symlink skipping, and `route_path`.
+pub(crate) struct DiscoveryResult {
+  pub files: Vec<DiscoveredFile>,
+  pub truncated: bool,
+}
+
+/// Bounded workspace walk enforcing a total visited-entries cap, optional deadline, and symlink
+/// re-verification on every entered directory.
 #[must_use]
-pub(crate) fn discover_workspace_files(ws: &Path, protected: &[PathBuf]) -> Vec<DiscoveredFile> {
+pub(crate) fn discover_workspace_files_bounded(
+  ws: &Path,
+  protected: &[PathBuf],
+  max_visited: usize,
+  deadline: Option<Instant>,
+) -> DiscoveryResult {
   let mut out = Vec::new();
+  let mut visited = 0usize;
+  let mut truncated = false;
   let mut ignore_stack = IgnoreStack::empty(ws);
   let mut stack = vec![WalkStep::Enter { dir: ws.to_path_buf(), depth: 0 }];
   while let Some(step) = stack.pop() {
     match step {
       WalkStep::Leave { checkpoint } => ignore_stack.truncate(checkpoint),
       WalkStep::Enter { dir, depth } => {
-        if depth > MAX_WALK_DEPTH || out.len() >= MAX_DISCOVERED_FILES {
+        if depth > MAX_WALK_DEPTH {
           continue;
         }
+        if out.len() >= MAX_DISCOVERED_FILES
+          || visited >= max_visited
+          || deadline.is_some_and(|at| Instant::now() >= at)
+        {
+          truncated = true;
+          break;
+        }
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else { continue };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() { continue; }
         let checkpoint = ignore_stack.push_dir(&dir);
         stack.push(WalkStep::Leave { checkpoint });
-        let Ok(rd) = fs::read_dir(&dir) else {
-          continue;
-        };
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut subdirs = Vec::new();
         for entry_res in rd {
-          if out.len() >= MAX_DISCOVERED_FILES {
+          if out.len() >= MAX_DISCOVERED_FILES || visited >= max_visited {
+            truncated = true;
+            break;
+          }
+          visited += 1;
+          if visited.is_multiple_of(64) && deadline.is_some_and(|at| Instant::now() >= at) {
+            truncated = true;
             break;
           }
           let Ok(entry) = entry_res else { continue };
           let Ok(ft) = entry.file_type() else { continue };
-          if ft.is_symlink() {
-            continue;
-          }
+          if ft.is_symlink() { continue; }
           let name = entry.file_name();
           let name_lossy = name.to_string_lossy();
           let clean_path = strip_windows_verbatim_prefix(&entry.path());
           if ft.is_dir() {
-            if is_pruned_dir_name(&name_lossy) {
-              continue;
-            }
-            if clean_path.starts_with(ws)
+            if !is_pruned_dir_name(&name_lossy)
+              && clean_path.starts_with(ws)
               && !ignore_stack.is_ignored(&clean_path, true)
               && !is_secret_or_vcs_path(&clean_path)
               && !is_inside_protected_state_dir(&clean_path, protected)
@@ -180,13 +208,9 @@ pub(crate) fn discover_workspace_files(ws: &Path, protected: &[PathBuf]) -> Vec<
             }
             continue;
           }
-          if !ft.is_file() {
-            continue;
-          }
+          if !ft.is_file() { continue; }
           let name_path = Path::new(&name);
-          let Some((_spec, _)) = route_path(name_path) else {
-            continue;
-          };
+          let Some((_spec, _)) = route_path(name_path) else { continue };
           if is_secret_or_vcs_path(name_path)
             || is_secret_or_vcs_path(&clean_path)
             || ignore_stack.is_ignored(&clean_path, false)
@@ -195,20 +219,12 @@ pub(crate) fn discover_workspace_files(ws: &Path, protected: &[PathBuf]) -> Vec<
             continue;
           }
           let Ok(meta) = entry.metadata() else { continue };
-          if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-            continue;
-          }
-          let Some(rel_slash) = path_to_rel_slash(ws, &clean_path) else {
-            continue;
-          };
-          if !crate::model::is_valid_rel_path(&rel_slash) {
-            continue;
-          }
-          out.push(DiscoveredFile {
-            rel_slash,
-            path: clean_path,
-          });
+          if !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
+          let Some(rel_slash) = path_to_rel_slash(ws, &clean_path) else { continue };
+          if !crate::model::is_valid_rel_path(&rel_slash) { continue; }
+          out.push(DiscoveredFile { rel_slash, path: clean_path });
         }
+        if truncated { break; }
         // Push subdirs in reverse lexical order for deterministic DFS traversal.
         subdirs.sort();
         for sub in subdirs.into_iter().rev() {
@@ -218,7 +234,7 @@ pub(crate) fn discover_workspace_files(ws: &Path, protected: &[PathBuf]) -> Vec<
     }
   }
   out.sort_by(|a, b| a.rel_slash.cmp(&b.rel_slash));
-  out
+  DiscoveryResult { files: out, truncated }
 }
 
 pub(crate) fn path_to_rel_slash(ws: &Path, path: &Path) -> Option<String> {
@@ -238,9 +254,13 @@ pub(crate) fn path_to_rel_slash(ws: &Path, path: &Path) -> Option<String> {
   (!out.is_empty()).then_some(out)
 }
 
-/// Streams a regular non-symlink file through SHA-256 using `buf`, enforcing `MAX_FILE_BYTES`.
-pub(crate) fn sha256_file_bounded(path: &Path, buf: &mut [u8]) -> io::Result<[u8; 32]> {
-  let link_meta = fs::symlink_metadata(path)?;
+/// Streams a regular non-symlink file through SHA-256 using an already-fetched `link_meta`,
+/// enforcing `MAX_FILE_BYTES`.
+pub(crate) fn sha256_file_with_meta(
+  path: &Path,
+  link_meta: &fs::Metadata,
+  buf: &mut [u8],
+) -> io::Result<[u8; 32]> {
   if link_meta.file_type().is_symlink() || !link_meta.is_file() {
     return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
   }
@@ -282,6 +302,9 @@ fn normalize_scopes(ws: &Path, scopes: &[PathBuf]) -> Option<Vec<String>> {
     } else {
       ws.join(raw)
     };
+    if is_unc_or_leading_double_slash(&abs) {
+      continue;
+    }
     let clean = fs::canonicalize(&abs)
       .map(|p| strip_windows_verbatim_prefix(&p))
       .unwrap_or(abs);
@@ -599,27 +622,37 @@ impl<'a> UriResolver<'a> {
   }
 }
 
-fn remaining_call_opts(ws: &Path, base_wait: Option<u64>, deadline: Option<Instant>) -> CallOptions<'_> {
-  let wait_ready_ms = match deadline {
-    Some(at) => {
-      let rem_ms = u64::try_from(at.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX);
-      Some(base_wait.map_or(rem_ms, |cap| rem_ms.min(cap)))
-    }
-    None => base_wait,
-  };
-  CallOptions { workspace: Some(ws), wait_ready_ms }
+fn tier2_wait_budget(opts: &HarvestOptions) -> Duration {
+  let base_ms = opts
+    .wait_ready_ms
+    .map_or(DEFAULT_COLD_WAIT_READY_MS, |ms| ms.min(MAX_GRAPH_WAIT_READY_MS));
+  let budget = Duration::from_millis(base_ms);
+  match opts.deadline {
+    Some(at) => budget.min(at.saturating_duration_since(Instant::now())),
+    None => budget,
+  }
 }
 
-fn call_opts_for_path<'a>(
-  ws: &'a Path,
-  path: &Path,
-  opts: &HarvestOptions,
-  indexing_tools: &HashSet<ToolId>,
-) -> CallOptions<'a> {
-  let already_indexing = !indexing_tools.is_empty()
-    && route_path(path).is_some_and(|(spec, _)| spec.semantic.iter().any(|t| indexing_tools.contains(t)));
-  let base_wait = if already_indexing { Some(0) } else { opts.wait_ready_ms };
-  remaining_call_opts(ws, base_wait, opts.deadline)
+fn wait_for_tool_ready(sem: &kvor_core::SemanticFileHandle, opts: &HarvestOptions) {
+  let budget = tier2_wait_budget(opts);
+  let has_bg = sem.tool.has_background_indexing();
+  let cold_grace = if has_bg && !budget.is_zero() {
+    COLD_START_GRACE
+  } else {
+    Duration::ZERO
+  };
+  let settle = if has_bg && !budget.is_zero() {
+    INDEXING_SETTLE_WINDOW
+  } else {
+    Duration::ZERO
+  };
+  if opts.emit_progress && !budget.is_zero() && (has_bg || sem.handle.has_active_progress()) {
+    eprintln!(
+      "[kvor graph] waiting for {} to finish indexing...",
+      sem.tool.bin_name()
+    );
+  }
+  let _ = sem.handle.wait_ready_settled(budget, cold_grace, settle);
 }
 
 fn tool_not_ready(sem: &kvor_core::SemanticFileHandle) -> bool {
@@ -627,26 +660,43 @@ fn tool_not_ready(sem: &kvor_core::SemanticFileHandle) -> bool {
   sem
     .server_status
     .iter()
-    .any(|s| s.tool == bin && s.state != ServerState::Ready)
+    .any(|s| s.tool == bin && !matches!(s.state, ServerState::Ready | ServerState::Indexing))
     || sem.handle.has_active_progress()
 }
 
 /// Runs two-tier incremental harvesting against `session` and updates `graph` in place.
 ///
 /// # Errors
-/// Returns [`SnapshotError`] if writing a checkpoint or final snapshot fails, or [`KvorError`]
-/// if `ws` fails workspace confinement.
-#[allow(clippy::too_many_lines)]
+/// Returns [`SnapshotError`] if writing a checkpoint or final snapshot fails.
 pub fn harvest_workspace(
   session: &WorkspaceSession,
   ws: &Path,
   graph: &mut CodeGraph,
   opts: &HarvestOptions,
 ) -> Result<HarvestReport, SnapshotError> {
+  let mut hash_cache = FileHashCache::new();
+  harvest_workspace_cached(session, ws, graph, opts, &mut hash_cache)
+}
+
+/// Same as [`harvest_workspace`], reusing `hash_cache` for racy-clean `(mtime, len)` hashing and
+/// populating `report.remaining_staleness` without a second workspace walk.
+///
+/// # Errors
+/// Returns [`SnapshotError`] if writing a checkpoint or final snapshot fails.
+#[allow(clippy::too_many_lines)]
+pub fn harvest_workspace_cached(
+  session: &WorkspaceSession,
+  ws: &Path,
+  graph: &mut CodeGraph,
+  opts: &HarvestOptions,
+  hash_cache: &mut FileHashCache,
+) -> Result<HarvestReport, SnapshotError> {
   let ws_id = WorkspaceId::from_canonical_dir(ws);
   let protected = session.protected_state_dirs();
   let allowed = session.allowed_roots();
   let max_edge_symbols = opts.max_edge_symbols.clamp(1, MAX_MAX_EDGE_SYMBOLS);
+  let mut route_cache = SemanticRouteCache::new();
+  let now_sys = SystemTime::now();
 
   let mut report = HarvestReport {
     workspace: ws.to_path_buf(),
@@ -654,31 +704,60 @@ pub fn harvest_workspace(
     ..HarvestReport::default()
   };
 
-  // Tier 1: Discover files, prune deleted, re-index new/modified files via documentSymbol.
-  let discovered = discover_workspace_files(ws, &protected);
+  // Tier 1: Discover files, prune deleted (only when walk completed), re-index dirty files via documentSymbol.
+  let max_visited = if opts.deadline.is_some() {
+    MAX_STALENESS_VISITED_ENTRIES
+  } else {
+    MAX_DISCOVERY_VISITED_ENTRIES
+  };
+  let discovery = discover_workspace_files_bounded(ws, &protected, max_visited, opts.deadline);
+  let discovered = discovery.files;
   report.discovered_files = discovered.len();
+  if discovery.truncated {
+    report.capped = true;
+  }
   let discovered_set: HashSet<&str> = discovered.iter().map(|d| d.rel_slash.as_str()).collect();
 
-  let deleted_ids: Vec<NodeId> = graph
-    .files_iter()
-    .filter(|m| !discovered_set.contains(graph.str_of(m.rel_path)))
-    .map(|m| m.node_id)
-    .collect();
-  for fid in deleted_ids {
-    if graph.invalidate_file(fid) {
-      report.deleted_files += 1;
+  if !discovery.truncated {
+    hash_cache.retain(|k, _| discovered_set.contains(k.as_str()));
+    let deleted_ids: Vec<NodeId> = graph
+      .files_iter()
+      .filter(|m| !discovered_set.contains(graph.str_of(m.rel_path)))
+      .map(|m| m.node_id)
+      .collect();
+    for fid in deleted_ids {
+      if graph.invalidate_file(fid) {
+        report.deleted_files += 1;
+      }
     }
   }
 
   let mut hash_buf = vec![0u8; HASH_BUF_BYTES];
   let mut dirty_handled: HashSet<String> = HashSet::new();
-  let mut indexing_tools: HashSet<ToolId> = HashSet::new();
+  let mut rem_stale: Vec<String> = Vec::new();
+  let mut rem_added: Vec<String> = Vec::new();
+  let mut rem_truncated = discovery.truncated;
   let mut tier1_attempted = 0usize;
   let mut stop_tier2 = false;
-  for df in &discovered {
-    let sha = match sha256_file_bounded(&df.path, &mut hash_buf) {
+  for (idx, df) in discovered.iter().enumerate() {
+    if idx > 0 && idx.is_multiple_of(64) && opts.deadline.is_some_and(|at| Instant::now() >= at) {
+      report.capped = true;
+      stop_tier2 = true;
+      rem_truncated = true;
+      for unvisited in &discovered[idx..] {
+        if graph.file_id_by_path(&unvisited.rel_slash).is_none() {
+          rem_added.push(unvisited.rel_slash.clone());
+        } else {
+          rem_stale.push(unvisited.rel_slash.clone());
+        }
+      }
+      break;
+    }
+    let sha = match sha256_file_with_cache(&df.path, &df.rel_slash, hash_cache, now_sys, &mut hash_buf) {
       Ok(s) => s,
       Err(e) => {
+        hash_cache.remove(&df.rel_slash);
+        rem_stale.push(df.rel_slash.clone());
         report.push_error(&format!("{}: hash failed ({})", df.rel_slash, e.kind()));
         continue;
       }
@@ -693,20 +772,46 @@ pub fn harvest_workspace(
 
     if opts.max_dirty_files.is_some_and(|lim| dirty_handled.len() >= lim) {
       report.capped = true;
+      rem_truncated = true;
+      if existing_id.is_some() {
+        rem_stale.push(df.rel_slash.clone());
+      } else {
+        rem_added.push(df.rel_slash.clone());
+      }
+      for unvisited in &discovered[idx + 1..] {
+        if graph.file_id_by_path(&unvisited.rel_slash).is_none() {
+          rem_added.push(unvisited.rel_slash.clone());
+        }
+      }
       break;
     }
     if tier1_attempted > 0 && opts.deadline.is_some_and(|at| Instant::now() >= at) {
       report.capped = true;
       stop_tier2 = true;
+      rem_truncated = true;
+      if existing_id.is_some() {
+        rem_stale.push(df.rel_slash.clone());
+      } else {
+        rem_added.push(df.rel_slash.clone());
+      }
+      for unvisited in &discovered[idx + 1..] {
+        if graph.file_id_by_path(&unvisited.rel_slash).is_none() {
+          rem_added.push(unvisited.rel_slash.clone());
+        } else {
+          rem_stale.push(unvisited.rel_slash.clone());
+        }
+      }
       break;
     }
     if opts.max_dirty_files.is_some() {
       dirty_handled.insert(df.rel_slash.clone());
     }
     tier1_attempted += 1;
-    let call_opts = call_opts_for_path(ws, &df.path, opts, &indexing_tools);
+    // Tier 1 only needs syntactic documentSymbol; never block on background indexing.
+    let call_opts = CallOptions { workspace: Some(ws), wait_ready_ms: Some(0) };
 
-    match session.acquire_semantic_handle(ws, &df.path, call_opts) {
+    let mut updated_in_graph = false;
+    match session.acquire_semantic_handle_cached(ws, &df.path, call_opts, &mut route_cache) {
       Ok(SemanticHandleOutcome::UntrustedSkipped { skipped_untrusted, .. }) => {
         // Preserve existing cached file/symbols when trust gating prevents re-indexing.
         report.skipped_untrusted.extend(skipped_untrusted);
@@ -716,11 +821,6 @@ pub fn harvest_workspace(
         report.skipped_inactive_files += 1;
       }
       Ok(SemanticHandleOutcome::Ready(sem)) => {
-        if tool_not_ready(&sem) {
-          indexing_tools.insert(sem.tool);
-        } else {
-          indexing_tools.remove(&sem.tool);
-        }
         report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
         match sem.handle.document_symbols(sem.vp.file_uri()) {
           Ok(None) => {
@@ -737,6 +837,7 @@ pub fn harvest_workspace(
             }
             match graph.add_file(&df.rel_slash, sha, sem.spec.lang, false) {
               Ok(file_id) => {
+                updated_in_graph = true;
                 let mut sym_limit_hit = false;
                 for sym in &filtered {
                   if let Err(err) = graph.add_symbol(file_id, sym) {
@@ -755,12 +856,14 @@ pub fn harvest_workspace(
                 }
                 if sym_limit_hit {
                   stop_tier2 = true;
+                  rem_truncated = true;
                   break;
                 }
               }
               Err(GraphError::LimitExceeded(_)) => {
                 report.capped = true;
                 stop_tier2 = true;
+                rem_truncated = true;
                 break;
               }
               Err(err) => {
@@ -781,6 +884,13 @@ pub fn harvest_workspace(
         report.push_error(&format!("{}: {err}", df.rel_slash));
       }
     }
+    if !updated_in_graph {
+      if existing_id.is_some() {
+        rem_stale.push(df.rel_slash.clone());
+      } else {
+        rem_added.push(df.rel_slash.clone());
+      }
+    }
   }
 
   // Tier 2: Hydrate edges for dirty files (using rel_paths so compaction/checkpointing never invalidates queue).
@@ -794,7 +904,8 @@ pub fn harvest_workspace(
   let dirty_total = dirty_paths.len();
 
   let mut uri_resolver = UriResolver::new(&allowed, ws, &protected);
-  let mut tier2_indexing_tools: HashSet<ToolId> = HashSet::new();
+  let mut waited_handles: HashSet<u64> = HashSet::new();
+  let mut tier2_indexing_routes: HashSet<(ToolId, PathBuf)> = HashSet::new();
   let mut since_checkpoint_files = 0usize;
   let mut last_checkpoint_at = Instant::now();
   let mut printed_progress = false;
@@ -842,38 +953,61 @@ pub fn harvest_workspace(
       since_checkpoint_files += 1;
     } else {
       let abs_path = ws.join(rel_path);
-      if !tier2_indexing_tools.is_empty()
-        && route_path(&abs_path)
-          .is_some_and(|(spec, _)| spec.semantic.iter().any(|t| tier2_indexing_tools.contains(t)))
+      if !tier2_indexing_routes.is_empty()
+        && let Some((spec, _)) = route_path(&abs_path)
+        && let Some(parent_dir) = abs_path.parent()
+        && spec.semantic.iter().any(|&t| {
+          route_cache
+            .cached_subroot(parent_dir, t)
+            .is_some_and(|sr| tier2_indexing_routes.contains(&(t, sr.to_path_buf())))
+        })
       {
         continue;
       }
-      let call_opts = call_opts_for_path(ws, &abs_path, opts, &indexing_tools);
-      let file_complete = match session.acquire_semantic_handle(ws, &abs_path, call_opts) {
+      let call_opts = CallOptions { workspace: Some(ws), wait_ready_ms: Some(0) };
+      let file_complete = match session.acquire_semantic_handle_cached(ws, &abs_path, call_opts, &mut route_cache) {
         Ok(SemanticHandleOutcome::Ready(sem)) => {
-          if tool_not_ready(&sem) {
-            indexing_tools.insert(sem.tool);
-            tier2_indexing_tools.insert(sem.tool);
+          let route_key = (sem.tool, sem.handle.workspace_dir().to_path_buf());
+          if tier2_indexing_routes.contains(&route_key) {
+            false
           } else {
-            indexing_tools.remove(&sem.tool);
+            let hid = sem.handle.handle_id();
+            if !waited_handles.contains(&hid) {
+              let needs_wait = sem.handle.has_active_progress()
+                || !sem.handle.has_completed_initial_wait();
+              waited_handles.insert(hid);
+              if needs_wait {
+                wait_for_tool_ready(&sem, opts);
+              }
+            }
+            if sem.handle.has_active_progress() {
+              if tier2_indexing_routes.insert(route_key) {
+                report.push_error(&format!(
+                  "{}: {} is still indexing (not ready); edges not cached",
+                  sem.vp.rel_slash(),
+                  sem.tool.bin_name()
+                ));
+              }
+              false
+            } else {
+              report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
+              let ok = hydrate_file_symbols(
+                &sem,
+                file_id,
+                &symbols,
+                graph,
+                &mut uri_resolver,
+                opts,
+                max_edge_symbols,
+                &mut report,
+                &mut stop_tier2,
+              );
+              if !ok && tool_not_ready(&sem) {
+                tier2_indexing_routes.insert(route_key);
+              }
+              ok
+            }
           }
-          report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
-          let ok = hydrate_file_symbols(
-            &sem,
-            file_id,
-            &symbols,
-            graph,
-            &mut uri_resolver,
-            opts,
-            max_edge_symbols,
-            &mut report,
-            &mut stop_tier2,
-          );
-          if !ok && tool_not_ready(&sem) {
-            indexing_tools.insert(sem.tool);
-            tier2_indexing_tools.insert(sem.tool);
-          }
-          ok
         }
         Ok(SemanticHandleOutcome::UntrustedSkipped { skipped_untrusted, .. }) => {
           report.skipped_untrusted.extend(skipped_untrusted);
@@ -914,8 +1048,7 @@ pub fn harvest_workspace(
       }
       if let Some(snap_path) = opts.snapshot_path.as_deref()
         && since_checkpoint_files > 0
-        && (since_checkpoint_files >= opts.checkpoint_files.max(1)
-          || last_checkpoint_at.elapsed() >= opts.checkpoint_interval)
+        && last_checkpoint_at.elapsed() >= opts.checkpoint_interval
       {
         if save_snapshot_reporting_compaction(snap_path, &ws_id, graph, now_unix_secs())? {
           uri_resolver.clear_cache();
@@ -930,6 +1063,17 @@ pub fn harvest_workspace(
   if printed_progress {
     eprintln!();
   }
+
+  rem_stale.sort();
+  rem_added.sort();
+  let stale_file_count = rem_stale.len() + rem_added.len();
+  report.remaining_staleness = Some(StalenessReport {
+    stale_file_count,
+    stale_files: rem_stale,
+    added_files: rem_added,
+    deleted_files: Vec::new(),
+    truncated: rem_truncated,
+  });
 
   report.dirty_files_remaining = graph.files_iter().filter(|m| !m.edges_hydrated).count();
   report.total_files = graph.file_count();
@@ -1915,21 +2059,13 @@ pub fn attr_fn() {}
     let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
 
     // Deterministic check on both multi-tool routes: Python ([Ty, Ruff]) and TS ([TsLs, Biome]).
-    let opts = HarvestOptions {
-      wait_ready_ms: Some(30_000),
-      ..HarvestOptions::default()
-    };
-    let mut py_indexing = HashSet::new();
-    py_indexing.insert(ToolId::Ty);
     assert_eq!(
-      call_opts_for_path(&canon_ws, Path::new("src/a.py"), &opts, &py_indexing).wait_ready_ms,
-      Some(0)
+      route_path(Path::new("src/a.py")).map(|(s, _)| s.semantic),
+      Some(&[ToolId::Ty, ToolId::Ruff][..])
     );
-    let mut ts_indexing = HashSet::new();
-    ts_indexing.insert(ToolId::TypeScriptLanguageServer);
     assert_eq!(
-      call_opts_for_path(&canon_ws, Path::new("src/a.ts"), &opts, &ts_indexing).wait_ready_ms,
-      Some(0)
+      route_path(Path::new("src/a.ts")).map(|(s, _)| s.semantic),
+      Some(&[ToolId::TypeScriptLanguageServer, ToolId::Biome][..])
     );
 
     let ref_calls = Arc::new(AtomicU64::new(0));
@@ -2018,15 +2154,15 @@ pub fn attr_fn() {}
       &canon_ws,
       &mut graph,
       &HarvestOptions {
-        wait_ready_ms: Some(1_000),
+        wait_ready_ms: Some(600),
         ..HarvestOptions::default()
       },
     )?;
     let elapsed = started.elapsed();
 
-    // Only the initial file may wait up to 1s; b.py/c.py must not re-wait or re-enter Tier 2.
+    // Only the initial file may wait up to 600ms; b.py/c.py must not re-wait or re-enter Tier 2.
     assert!(
-      elapsed < Duration::from_millis(1_800),
+      elapsed < Duration::from_millis(1_300),
       "expected at most one wait while ty is indexing, took {elapsed:?}"
     );
     assert_eq!(rep.added_files, 3);
@@ -2036,6 +2172,534 @@ pub fn attr_fn() {}
     assert!(rep.errors[0].contains("indexing"));
     assert_eq!(ref_calls.load(Ordering::Relaxed), 0);
     assert!(graph.files_iter().all(|m| !m.edges_hydrated));
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn tier2_wait_budget_defaults_clamps_and_respects_deadline() {
+    assert_eq!(
+      tier2_wait_budget(&HarvestOptions::default()),
+      Duration::from_millis(DEFAULT_COLD_WAIT_READY_MS)
+    );
+    assert_eq!(
+      tier2_wait_budget(&HarvestOptions {
+        wait_ready_ms: Some(MAX_GRAPH_WAIT_READY_MS + 50_000),
+        ..HarvestOptions::default()
+      }),
+      Duration::from_millis(MAX_GRAPH_WAIT_READY_MS)
+    );
+    assert_eq!(
+      tier2_wait_budget(&HarvestOptions {
+        wait_ready_ms: Some(0),
+        ..HarvestOptions::default()
+      }),
+      Duration::ZERO
+    );
+    let dl = Instant::now() + Duration::from_millis(50);
+    let bounded = tier2_wait_budget(&HarvestOptions {
+      wait_ready_ms: Some(MAX_GRAPH_WAIT_READY_MS),
+      deadline: Some(dl),
+      ..HarvestOptions::default()
+    });
+    assert!(bounded <= Duration::from_millis(50));
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn tier1_does_not_stall_while_tier2_waits_and_hydrates() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_json::rpc_notification;
+
+    let tmp = TmpWs::new("t1-t2-handoff")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"handoff\"\nversion = \"0.1.0\"\n")?;
+    let file_a = ws_raw.join("src/a.rs");
+    let file_b = ws_raw.join("src/b.rs");
+    fs::write(&file_a, "pub fn caller() {\n  target();\n}\n")?;
+    fs::write(&file_b, "pub fn target() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_a)?))?;
+    let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_b)?))?;
+
+    let first_doc_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let second_doc_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let phase_ended = Arc::new(AtomicBool::new(false));
+    let saw_call_hier_before_ready = Arc::new(AtomicBool::new(false));
+    let first_doc_slot = Arc::clone(&first_doc_at);
+    let second_doc_slot = Arc::clone(&second_doc_at);
+    let phase_ended_c = Arc::clone(&phase_ended);
+    let early_ch_c = Arc::clone(&saw_call_hier_before_ready);
+
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+      if tool != ToolId::RustAnalyzer {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+      }
+      let (c2s_tx, c2s_rx) = mpsc::channel();
+      let (s2c_tx, s2c_rx) = mpsc::channel();
+      let ua = uri_a.clone();
+      let ub = uri_b.clone();
+      let da = Arc::clone(&first_doc_slot);
+      let db = Arc::clone(&second_doc_slot);
+      let pe = Arc::clone(&phase_ended_c);
+      let early = Arc::clone(&early_ch_c);
+      thread::spawn(move || -> Result<(), FrameError> {
+        let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+        let mut sw = BufWriter::new(ChW(s2c_tx.clone()));
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        let mut started_bg = false;
+        while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+          let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            continue;
+          };
+          let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+          match method {
+            "initialize" => {
+              let caps = obj([
+                ("positionEncoding", "utf-8".into()),
+                ("documentSymbolProvider", true.into()),
+                ("callHierarchyProvider", true.into()),
+                ("referencesProvider", true.into()),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+            }
+            "textDocument/documentSymbol" => {
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let is_a = norm_uri(doc_uri) == norm_uri(&ua);
+              if is_a && !started_bg {
+                started_bg = true;
+                *da.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                write_content_length_frame(
+                  &mut sw,
+                  &rpc_notification(
+                    "$/progress",
+                    obj([
+                      ("token", "ra-idx-1".into()),
+                      ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())])),
+                    ]),
+                  ),
+                  &mut wb,
+                )?;
+                let tx_end = s2c_tx.clone();
+                let pe_bg = Arc::clone(&pe);
+                thread::spawn(move || {
+                  thread::sleep(Duration::from_millis(250));
+                  pe_bg.store(true, Ordering::SeqCst);
+                  let (mut frame, mut scratch) = (Vec::new(), Vec::new());
+                  if write_content_length_frame(
+                    &mut frame,
+                    &rpc_notification(
+                      "$/progress",
+                      obj([("token", "ra-idx-1".into()), ("value", obj([("kind", "end".into())]))]),
+                    ),
+                    &mut scratch,
+                  )
+                  .is_ok()
+                  {
+                    let _ = tx_end.send(frame);
+                  }
+                });
+              } else if !is_a {
+                *db.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+              }
+              let syms = if is_a {
+                JsonValue::Array(vec![obj([
+                  ("name", "caller".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 2, 1)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              } else {
+                JsonValue::Array(vec![obj([
+                  ("name", "target".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 0, 18)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+            }
+            "textDocument/prepareCallHierarchy" => {
+              if !pe.load(Ordering::SeqCst) {
+                early.store(true, Ordering::SeqCst);
+              }
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let is_b = norm_uri(doc_uri) == norm_uri(&ub);
+              let item = obj([
+                ("name", if is_b { "target" } else { "caller" }.into()),
+                ("kind", 12u32.into()),
+                ("uri", if is_b { ub.as_str() } else { ua.as_str() }.into()),
+                ("range", range_json(0, 0, 0, 15)),
+                ("selectionRange", range_json(0, 7, 0, 13)),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![item])), &mut wb)?;
+            }
+            "callHierarchy/incomingCalls" => {
+              let name = msg
+                .get("params")
+                .and_then(|p| p.get("item"))
+                .and_then(|i| i.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let calls = if name == "target" {
+                vec![obj([
+                  (
+                    "from",
+                    obj([
+                      ("name", "caller".into()),
+                      ("kind", 12u32.into()),
+                      ("uri", ua.as_str().into()),
+                      ("range", range_json(0, 0, 2, 1)),
+                      ("selectionRange", range_json(0, 7, 0, 13)),
+                    ]),
+                  ),
+                  ("fromRanges", JsonValue::Array(vec![range_json(1, 2, 1, 8)])),
+                ])]
+              } else {
+                Vec::new()
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(calls)), &mut wb)?;
+            }
+            "callHierarchy/outgoingCalls" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+            }
+            "shutdown" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+              break;
+            }
+            _ => {}
+          }
+        }
+        Ok(())
+      });
+      let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+      let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+      LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx))
+        .map_err(KvorError::Lsp)
+    });
+
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let mut graph = CodeGraph::new();
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        wait_ready_ms: Some(3_000),
+        ..HarvestOptions::default()
+      },
+    )?;
+
+    let t_first = first_doc_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ok_or("missing first doc timestamp")?;
+    let t_second = second_doc_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ok_or("missing second doc timestamp")?;
+    assert!(
+      t_second.saturating_duration_since(t_first) < Duration::from_millis(150),
+      "Tier 1 stalled waiting for background indexing: {:?}",
+      t_second.saturating_duration_since(t_first)
+    );
+    assert!(!saw_call_hier_before_ready.load(Ordering::SeqCst), "Tier 2 queried before indexing finished");
+    assert_eq!(rep.added_files, 2);
+    assert_eq!(rep.hydrated_files, 2);
+    assert_eq!(rep.dirty_files_remaining, 0);
+    assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
+    assert_eq!(graph.live_edges().filter(|(_, e)| e.kind != EdgeKind::Defines).count(), 1);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn tier2_awaits_multi_phase_progress_before_hydrating() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_json::rpc_notification;
+
+    let tmp = TmpWs::new("multi-phase")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"mp\"\nversion = \"0.1.0\"\n")?;
+    let file_a = ws_raw.join("src/a.rs");
+    let file_b = ws_raw.join("src/b.rs");
+    fs::write(&file_a, "pub fn caller() {\n  target();\n}\n")?;
+    fs::write(&file_b, "pub fn target() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_a)?))?;
+    let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&file_b)?))?;
+
+    let phase2_ended = Arc::new(AtomicBool::new(false));
+    let saw_call_hier_before_p2 = Arc::new(AtomicBool::new(false));
+    let phase2_ended_c = Arc::clone(&phase2_ended);
+    let early_c = Arc::clone(&saw_call_hier_before_p2);
+
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+      if tool != ToolId::RustAnalyzer {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+      }
+      let (c2s_tx, c2s_rx) = mpsc::channel();
+      let (s2c_tx, s2c_rx) = mpsc::channel();
+      let ua = uri_a.clone();
+      let ub = uri_b.clone();
+      let p2 = Arc::clone(&phase2_ended_c);
+      let early = Arc::clone(&early_c);
+      thread::spawn(move || -> Result<(), FrameError> {
+        let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+        let mut sw = BufWriter::new(ChW(s2c_tx.clone()));
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        let mut started_bg = false;
+        while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+          let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            continue;
+          };
+          let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+          match method {
+            "initialize" => {
+              let caps = obj([
+                ("positionEncoding", "utf-8".into()),
+                ("documentSymbolProvider", true.into()),
+                ("callHierarchyProvider", true.into()),
+                ("referencesProvider", true.into()),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+            }
+            "textDocument/documentSymbol" => {
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let is_a = norm_uri(doc_uri) == norm_uri(&ua);
+              if is_a && !started_bg {
+                started_bg = true;
+                write_content_length_frame(
+                  &mut sw,
+                  &rpc_notification(
+                    "$/progress",
+                    obj([
+                      ("token", "phase-1".into()),
+                      ("value", obj([("kind", "begin".into()), ("title", "Loading".into())])),
+                    ]),
+                  ),
+                  &mut wb,
+                )?;
+                let tx_bg = s2c_tx.clone();
+                let p2_bg = Arc::clone(&p2);
+                thread::spawn(move || {
+                  let send_notif = |tok: &str, kind: &str| {
+                    let (mut frame, mut scratch) = (Vec::new(), Vec::new());
+                    let val = if kind == "begin" {
+                      obj([("kind", kind.into()), ("title", "Indexing".into())])
+                    } else {
+                      obj([("kind", kind.into())])
+                    };
+                    if write_content_length_frame(
+                      &mut frame,
+                      &rpc_notification("$/progress", obj([("token", tok.into()), ("value", val)])),
+                      &mut scratch,
+                    )
+                    .is_ok()
+                    {
+                      let _ = tx_bg.send(frame);
+                    }
+                  };
+                  thread::sleep(Duration::from_millis(80));
+                  send_notif("phase-1", "end");
+                  // Gap well inside the 250ms settle window before phase-2 begins.
+                  thread::sleep(Duration::from_millis(50));
+                  send_notif("phase-2", "begin");
+                  thread::sleep(Duration::from_millis(120));
+                  p2_bg.store(true, Ordering::SeqCst);
+                  send_notif("phase-2", "end");
+                });
+              }
+              let syms = if is_a {
+                JsonValue::Array(vec![obj([
+                  ("name", "caller".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 2, 1)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              } else {
+                JsonValue::Array(vec![obj([
+                  ("name", "target".into()),
+                  ("kind", 12u32.into()),
+                  ("range", range_json(0, 0, 0, 18)),
+                  ("selectionRange", range_json(0, 7, 0, 13)),
+                ])])
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+            }
+            "textDocument/prepareCallHierarchy" => {
+              if !p2.load(Ordering::SeqCst) {
+                early.store(true, Ordering::SeqCst);
+              }
+              let doc_uri = msg
+                .get("params")
+                .and_then(|p| p.get("textDocument"))
+                .and_then(|t| t.get("uri"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let is_b = norm_uri(doc_uri) == norm_uri(&ub);
+              let item = obj([
+                ("name", if is_b { "target" } else { "caller" }.into()),
+                ("kind", 12u32.into()),
+                ("uri", if is_b { ub.as_str() } else { ua.as_str() }.into()),
+                ("range", range_json(0, 0, 0, 15)),
+                ("selectionRange", range_json(0, 7, 0, 13)),
+              ]);
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![item])), &mut wb)?;
+            }
+            "callHierarchy/incomingCalls" => {
+              let name = msg
+                .get("params")
+                .and_then(|p| p.get("item"))
+                .and_then(|i| i.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+              let calls = if name == "target" {
+                vec![obj([
+                  (
+                    "from",
+                    obj([
+                      ("name", "caller".into()),
+                      ("kind", 12u32.into()),
+                      ("uri", ua.as_str().into()),
+                      ("range", range_json(0, 0, 2, 1)),
+                      ("selectionRange", range_json(0, 7, 0, 13)),
+                    ]),
+                  ),
+                  ("fromRanges", JsonValue::Array(vec![range_json(1, 2, 1, 8)])),
+                ])]
+              } else {
+                Vec::new()
+              };
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(calls)), &mut wb)?;
+            }
+            "callHierarchy/outgoingCalls" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+            }
+            "shutdown" => {
+              write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+              break;
+            }
+            _ => {}
+          }
+        }
+        Ok(())
+      });
+      let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+      let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+      LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx))
+        .map_err(KvorError::Lsp)
+    });
+
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      spawner,
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let mut graph = CodeGraph::new();
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        wait_ready_ms: Some(3_000),
+        ..HarvestOptions::default()
+      },
+    )?;
+
+    assert!(
+      !saw_call_hier_before_p2.load(Ordering::SeqCst),
+      "Tier 2 hydrated before phase-2 progress finished"
+    );
+    assert!(phase2_ended.load(Ordering::SeqCst));
+    assert_eq!(rep.added_files, 2);
+    assert_eq!(rep.hydrated_files, 2);
+    assert_eq!(rep.dirty_files_remaining, 0);
+    assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
+    assert_eq!(graph.live_edges().filter(|(_, e)| e.kind != EdgeKind::Defines).count(), 1);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn discovery_visited_cap_sets_truncated_and_normalize_scopes_rejects_unc() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("visit-cap")?;
+    let ws = tmp.0.join("repo");
+    fs::create_dir_all(ws.join("src"))?;
+    for i in 0..10u32 {
+      fs::write(ws.join(format!("noise_{i}.txt")), b"x")?;
+    }
+    fs::write(ws.join("src/a.rs"), b"pub fn a() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+    let res = discover_workspace_files_bounded(&canon_ws, &[], 5, None);
+    assert!(res.truncated, "expected discovery to truncate at visited cap");
+    assert!(normalize_scopes(&canon_ws, &[PathBuf::from(r"\\server\share\src")]).is_some_and(|s| s.is_empty()));
+    assert!(normalize_scopes(&canon_ws, &[PathBuf::from("//server/share/src")]).is_some_and(|s| s.is_empty()));
+    Ok(())
+  }
+
+  #[test]
+  fn full_mode_checkpoints_strictly_on_elapsed_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("ckpt-wall")?;
+    let ws_raw = tmp.0.join("repo");
+    let kvor_dir = tmp.0.join("kvor");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    let file_a = ws_raw.join("src/a.rs");
+    let file_b = ws_raw.join("src/b.rs");
+    fs::write(&file_a, "pub fn caller() {}\n")?;
+    fs::write(&file_b, "pub fn target() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      make_mock_spawner(
+        Arc::new(AtomicBool::new(false)),
+        false,
+        path_to_file_uri(&canon_ws.join("src/a.rs"))?,
+        path_to_file_uri(&canon_ws.join("src/b.rs"))?,
+      ),
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let ws_id = WorkspaceId::from_canonical_dir(&canon_ws);
+    let snap_path = crate::storage::snapshot_path(&kvor_dir, &ws_id);
+    let mut graph = CodeGraph::new();
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        full: true,
+        snapshot_path: Some(snap_path),
+        checkpoint_files: 1,
+        checkpoint_interval: Duration::from_secs(60),
+        emit_progress: false,
+        ..HarvestOptions::default()
+      },
+    )?;
+    assert_eq!(rep.hydrated_files, 2);
+    assert_eq!(rep.checkpoints_written, 1, "only final snapshot should write before checkpoint_interval elapses");
     session.shutdown();
     Ok(())
   }

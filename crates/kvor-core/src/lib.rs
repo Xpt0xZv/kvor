@@ -29,8 +29,9 @@ pub use fixes::{BatchSafeFixesItem, BatchSafeFixesReport, MAX_SAFE_FIX_PATHS, Sa
 pub use path::{
     AllowedRoots, MAX_FILE_BYTES, MAX_HOST_ROOTS, MAX_HOST_URI_BYTES, MAX_RAW_HOST_URIS,
     PathError, ValidatedWorkspacePath, file_uri_to_path, file_uri_to_path_with_roots,
-    has_reserved_device_name, is_safe_cli_rel_probe, is_secret_or_vcs_path, path_to_file_uri,
-    strip_windows_verbatim_prefix, validate_host_root_uri,
+    has_reserved_device_name, is_safe_cli_rel_probe, is_secret_or_vcs_path,
+    is_unc_or_leading_double_slash, path_to_file_uri, strip_windows_verbatim_prefix,
+    validate_host_root_uri,
 };
 pub use profile::{
     CompanionKind, LangSpec, MAX_CSV_BYTES, MAX_CSV_ITEMS, MAX_MARKER_SCAN_DEPTH,
@@ -83,7 +84,7 @@ pub use vfs::{
     MAX_FULL_CONTENT_LINES, MAX_HUNK_EDITS, MAX_MAX_LSP_PROCS, MAX_MULTI_EDIT_FILES,
     MAX_OUTLINE_SYMBOLS, MAX_OVERLAY_BYTES, MAX_SNIPPET_BYTES, MAX_SNIPPET_LINE_BYTES,
     MAX_SNIPPET_READ_BYTES, MAX_WAIT_READY_MS, MIN_MAX_LSP_PROCS, MultiValidateEditReport,
-    OutlineSymbol, SemanticFileHandle, SemanticHandleOutcome, SymbolLocation, ValidateEditReport,
-    WorkspaceSession, WorkspaceSummary,
+    OutlineSymbol, SemanticFileHandle, SemanticHandleOutcome, SemanticRouteCache, SymbolLocation,
+    ValidateEditReport, WorkspaceSession, WorkspaceSummary,
     apply_hunk_edits, apply_lsp_text_edits,
 };

@@ -7,15 +7,17 @@ use kvor_core::{
   trace_base, untrusted_hint,
 };
 use kvor_graph::{
-  CodeGraph, DEFAULT_MAX_EDGE_SYMBOLS, EdgeSummary, FileCouplingEntry, HarvestOptions,
-  HotspotEntry, ImpactEntry, NodeSummary, SnapshotError, ego, file_coupling, harvest_workspace,
-  hotspots, impact, load_snapshot, snapshot_path, staleness_check,
+  CodeGraph, DEFAULT_MAX_EDGE_SYMBOLS, EdgeSummary, FileCouplingEntry, FileHashCache,
+  FileStatStamp, HarvestOptions, HotspotEntry, ImpactEntry, NodeSummary, SnapshotError, ego,
+  file_coupling, harvest_workspace_cached, hotspots, impact, is_racy_clean, load_snapshot,
+  snapshot_file_stamp, snapshot_path, staleness_check_cached_with_deadline,
 };
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const MAX_DIAG_PAYLOAD_BYTES: usize = 16_384;
 const MAX_GRAPH_SYMBOL_BYTES: usize = 256;
@@ -26,6 +28,66 @@ const MAX_GRAPH_LIMIT: u64 = 50;
 const MAX_GRAPH_REFRESH_FILES: usize = 10;
 const DEFAULT_GRAPH_REFRESH_WAIT_MS: u64 = 1_500;
 const MAX_STALE_FILES_SHOWN: usize = 10;
+const MAX_GRAPH_CACHE_ENTRIES: usize = 8;
+
+type GraphCacheKey = (PathBuf, kvor_core::WorkspaceId, PathBuf);
+
+struct CachedGraphEntry {
+  snap_stamp: FileStatStamp,
+  graph: Arc<CodeGraph>,
+  hash_cache: Arc<Mutex<FileHashCache>>,
+  last_used: u64,
+}
+
+#[derive(Default)]
+struct GraphCache {
+  entries: HashMap<GraphCacheKey, CachedGraphEntry>,
+  clock: u64,
+}
+
+impl GraphCache {
+  fn next_clock(&mut self) -> u64 {
+    self.clock = self.clock.wrapping_add(1);
+    self.clock
+  }
+
+  fn get(&mut self, key: &GraphCacheKey) -> Option<(FileStatStamp, Arc<CodeGraph>, Arc<Mutex<FileHashCache>>)> {
+    let clk = self.next_clock();
+    let entry = self.entries.get_mut(key)?;
+    entry.last_used = clk;
+    Some((entry.snap_stamp, Arc::clone(&entry.graph), Arc::clone(&entry.hash_cache)))
+  }
+
+  fn take(&mut self, key: &GraphCacheKey) -> Option<CachedGraphEntry> {
+    self.entries.remove(key)
+  }
+
+  fn remove(&mut self, key: &GraphCacheKey) {
+    self.entries.remove(key);
+  }
+
+  fn upsert(
+    &mut self,
+    key: GraphCacheKey,
+    snap_stamp: FileStatStamp,
+    graph: Arc<CodeGraph>,
+    hash_cache: Arc<Mutex<FileHashCache>>,
+  ) {
+    if !self.entries.contains_key(&key)
+      && self.entries.len() >= MAX_GRAPH_CACHE_ENTRIES
+      && let Some(lru_key) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone())
+    {
+      self.entries.remove(&lru_key);
+    }
+    let last_used = self.next_clock();
+    self.entries.insert(key, CachedGraphEntry { snap_stamp, graph, hash_cache, last_used });
+  }
+}
+
+fn graph_cache() -> &'static Mutex<GraphCache> {
+  static CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(GraphCache::default()))
+}
 
 #[derive(Debug)]
 pub struct InvalidParams(pub &'static str);
@@ -823,6 +885,133 @@ fn build_graph_body(graph: &CodeGraph, args: &ExploreArgs<'_>) -> (GraphBody, bo
   }
 }
 
+enum GraphLoadOutcome {
+  Missing,
+  Loaded {
+    snap_stamp: Option<FileStatStamp>,
+    graph: Arc<CodeGraph>,
+    hash_cache: Arc<Mutex<FileHashCache>>,
+    cache_hit: bool,
+  },
+}
+
+fn load_or_reuse_graph(
+  ws: &Path,
+  ws_id: &kvor_core::WorkspaceId,
+  snap_path: &Path,
+  cache_key: &GraphCacheKey,
+  refresh: bool,
+) -> Result<GraphLoadOutcome, CallErr> {
+  let empty_or_missing = || {
+    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
+    if refresh {
+      GraphLoadOutcome::Loaded {
+        snap_stamp: None,
+        graph: Arc::new(CodeGraph::new()),
+        hash_cache: Arc::new(Mutex::new(FileHashCache::new())),
+        cache_hit: false,
+      }
+    } else {
+      GraphLoadOutcome::Missing
+    }
+  };
+  let evict_io_err = |err: SnapshotError| {
+    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).remove(cache_key);
+    CallErr::Domain(KvorError::Io(
+      ws.to_path_buf(),
+      std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
+    ))
+  };
+
+  // Always run directory/symlink/security checks on every call before consulting the in-memory cache.
+  let disk_stamp = match snapshot_file_stamp(snap_path) {
+    Ok(st) => st,
+    Err(SnapshotError::NotFound) => return Ok(empty_or_missing()),
+    Err(err) => return Err(evict_io_err(err)),
+  };
+  let racy_clean = is_racy_clean(disk_stamp, SystemTime::now());
+  // On refresh, take ownership out of the cache so Arc::make_mut mutates in place when uncontended
+  // and never leaves partial state in GraphCache if harvesting fails.
+  let cached = {
+    let mut gc = graph_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    if refresh {
+      gc.take(cache_key).map(|e| (e.snap_stamp, e.graph, e.hash_cache))
+    } else {
+      gc.get(cache_key)
+    }
+  };
+  let hash_cache = match cached {
+    Some((cached_stamp, cached_graph, cached_hashes)) if cached_stamp == disk_stamp && racy_clean => {
+      return Ok(GraphLoadOutcome::Loaded {
+        snap_stamp: Some(disk_stamp),
+        graph: cached_graph,
+        hash_cache: cached_hashes,
+        cache_hit: true,
+      });
+    }
+    Some((_, _, cached_hashes)) => cached_hashes,
+    None => Arc::new(Mutex::new(FileHashCache::new())),
+  };
+  match load_snapshot(snap_path, Some(ws_id)) {
+    Ok(loaded) => Ok(GraphLoadOutcome::Loaded {
+      snap_stamp: Some(disk_stamp),
+      graph: Arc::new(loaded.graph),
+      hash_cache,
+      cache_hit: false,
+    }),
+    Err(SnapshotError::NotFound) => Ok(empty_or_missing()),
+    Err(err) => Err(evict_io_err(err)),
+  }
+}
+
+fn refresh_cached_graph(
+  s: &WorkspaceSession,
+  ws: &Path,
+  snap_path: &Path,
+  cache_key: GraphCacheKey,
+  effective_wait_ms: u64,
+  graph_arc: &mut Arc<CodeGraph>,
+  hash_cache: &Arc<Mutex<FileHashCache>>,
+) -> Result<(GraphRefreshMeta, kvor_graph::StalenessReport), CallErr> {
+  // Start refresh deadline after cache checkout / snapshot load.
+  let harvest_opts = HarvestOptions {
+    max_edge_symbols: DEFAULT_MAX_EDGE_SYMBOLS,
+    wait_ready_ms: Some(effective_wait_ms),
+    snapshot_path: Some(snap_path.to_path_buf()),
+    max_dirty_files: Some(MAX_GRAPH_REFRESH_FILES),
+    deadline: Some(Instant::now() + Duration::from_millis(effective_wait_ms)),
+    ..HarvestOptions::default()
+  };
+  let graph_mut = Arc::make_mut(graph_arc);
+  let rep = {
+    let mut hc = hash_cache.lock().unwrap_or_else(PoisonError::into_inner);
+    harvest_workspace_cached(s, ws, graph_mut, &harvest_opts, &mut hc)
+  }
+  .map_err(|err| {
+    CallErr::Domain(KvorError::Io(ws.to_path_buf(), std::io::Error::other(err.to_string())))
+  })?;
+  let rem_stale = rep.remaining_staleness.unwrap_or_default();
+  if let Ok(new_stamp) = snapshot_file_stamp(snap_path) {
+    graph_cache().lock().unwrap_or_else(PoisonError::into_inner).upsert(
+      cache_key,
+      new_stamp,
+      Arc::clone(graph_arc),
+      Arc::clone(hash_cache),
+    );
+  }
+  Ok((
+    GraphRefreshMeta {
+      added_files: rep.added_files,
+      modified_files: rep.modified_files,
+      deleted_files: rep.deleted_files,
+      hydrated_files: rep.hydrated_files,
+      capped: rep.capped,
+      skipped_untrusted: rep.skipped_untrusted.into_iter().collect(),
+    },
+    rem_stale,
+  ))
+}
+
 fn explore_graph_with_state_dir(
   s: &WorkspaceSession,
   a: &JsonValue,
@@ -854,52 +1043,44 @@ fn explore_graph_with_state_dir(
 
   let ws_id = kvor_core::WorkspaceId::from_canonical_dir(&ws);
   let snap_path = snapshot_path(kvor_dir, &ws_id);
-  let mut graph = match load_snapshot(&snap_path, Some(&ws_id)) {
-    Ok(loaded) => loaded.graph,
-    Err(SnapshotError::NotFound) if !args.refresh => {
-      return Ok(obj([
-        ("mode", args.mode.as_str().into()),
-        ("graph_status", "missing".into()),
-        ("cache_missing", true.into()),
-        ("hint", "No graph cache found. Run `kvor graph build` or call explore_graph with refresh: true.".into()),
-      ]));
-    }
-    Err(SnapshotError::NotFound) => CodeGraph::new(),
-    Err(err) => {
-      return Err(CallErr::Domain(KvorError::Io(
-        ws,
-        std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
-      )));
-    }
-  };
-
-  let refresh_meta = if args.refresh {
-    let effective_wait_ms = args.wait_ms.unwrap_or(DEFAULT_GRAPH_REFRESH_WAIT_MS);
-    let harvest_opts = HarvestOptions {
-      max_edge_symbols: DEFAULT_MAX_EDGE_SYMBOLS,
-      wait_ready_ms: Some(effective_wait_ms),
-      snapshot_path: Some(snap_path.clone()),
-      max_dirty_files: Some(MAX_GRAPH_REFRESH_FILES),
-      deadline: Some(Instant::now() + Duration::from_millis(effective_wait_ms)),
-      ..HarvestOptions::default()
-    };
-    let rep = harvest_workspace(s, &ws, &mut graph, &harvest_opts).map_err(|err| {
-      CallErr::Domain(KvorError::Io(ws.clone(), std::io::Error::other(err.to_string())))
-    })?;
-    Some(GraphRefreshMeta {
-      added_files: rep.added_files,
-      modified_files: rep.modified_files,
-      deleted_files: rep.deleted_files,
-      hydrated_files: rep.hydrated_files,
-      capped: rep.capped,
-      skipped_untrusted: rep.skipped_untrusted.into_iter().collect(),
-    })
-  } else {
-    None
-  };
-
+  let cache_key: GraphCacheKey = (ws.clone(), ws_id.clone(), snap_path.clone());
   let protected = s.protected_state_dirs();
-  let stale = staleness_check(&graph, &ws, &protected);
+
+  let (snap_stamp_opt, mut graph_arc, hash_cache, cache_hit) =
+    match load_or_reuse_graph(&ws, &ws_id, &snap_path, &cache_key, args.refresh)? {
+      GraphLoadOutcome::Missing => {
+        return Ok(obj([
+          ("mode", args.mode.as_str().into()),
+          ("graph_status", "missing".into()),
+          ("cache_missing", true.into()),
+          ("hint", "No graph cache found. Run `kvor graph build` or call explore_graph with refresh: true.".into()),
+        ]));
+      }
+      GraphLoadOutcome::Loaded { snap_stamp, graph, hash_cache, cache_hit } => {
+        (snap_stamp, graph, hash_cache, cache_hit)
+      }
+    };
+
+  let effective_wait_ms = args.wait_ms.unwrap_or(DEFAULT_GRAPH_REFRESH_WAIT_MS);
+  let (refresh_meta, stale) = if args.refresh {
+    let (meta, rem) = refresh_cached_graph(s, &ws, &snap_path, cache_key, effective_wait_ms, &mut graph_arc, &hash_cache)?;
+    (Some(meta), rem)
+  } else {
+    let stale_deadline = Some(Instant::now() + Duration::from_millis(effective_wait_ms));
+    let stale = {
+      let mut hc = hash_cache.lock().unwrap_or_else(PoisonError::into_inner);
+      staleness_check_cached_with_deadline(&graph_arc, &ws, &protected, &mut hc, stale_deadline)
+    };
+    if !cache_hit && let Some(stamp) = snap_stamp_opt {
+      graph_cache().lock().unwrap_or_else(PoisonError::into_inner).upsert(
+        cache_key,
+        stamp,
+        Arc::clone(&graph_arc),
+        hash_cache,
+      );
+    }
+    (None, stale)
+  };
   let stale_files: Vec<JsonValue> = stale
     .stale_files
     .iter()
@@ -914,13 +1095,13 @@ fn explore_graph_with_state_dir(
     && !snap_path.exists()
   {
     "missing"
-  } else if stale.stale_file_count == 0 {
+  } else if stale.stale_file_count == 0 && !stale.truncated {
     "fresh"
   } else {
     "stale"
   };
 
-  let (body, truncated) = build_graph_body(&graph, &args);
+  let (body, truncated) = build_graph_body(&graph_arc, &args);
   let hdr = GraphHeader {
     mode: args.mode,
     status,

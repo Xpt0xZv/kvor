@@ -1041,7 +1041,7 @@ fn harvester_tier2_bounded_cap_vs_full_and_references_fallback() -> TestResult {
       full: true,
       snapshot_path: Some(snap_path.clone()),
       checkpoint_files: 1,
-      checkpoint_interval: Duration::from_secs(60),
+      checkpoint_interval: Duration::ZERO,
       emit_progress: false,
       ..HarvestOptions::default()
     },
@@ -1743,5 +1743,551 @@ fn harvester_indexing_guard_across_mid_flight_progress_and_snapshot_reload() -> 
   assert!(reloaded.files_iter().all(|m| m.edges_hydrated));
   assert!(reloaded.live_edges().filter(|(_, e)| e.kind != EdgeKind::Defines).count() >= 1);
   session.shutdown();
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn harvester_tier2_deadline_zero_wait_and_server_crash_fail_closed() -> TestResult {
+  use kvor_core::{ToolId, route_path};
+  use std::time::Instant;
+
+  // 1. wait_ready_ms = Some(0) and tight deadline against indexing RustAnalyzer both fail closed.
+  let tmp = TmpDir::new("t2-dl")?;
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"dl\"\nversion = \"0.1.0\"\n")?;
+  let (fa, fb) = (ws_raw.join("src/a.rs"), ws_raw.join("src/b.rs"));
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+  let uri_a = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+
+  let ch_calls = Arc::new(AtomicUsize::new(0));
+  let ch_calls_c = Arc::clone(&ch_calls);
+  let crash_on_ch = Arc::new(AtomicBool::new(false));
+  let crash_on_ch_c = Arc::clone(&crash_on_ch);
+  let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+    if tool != ToolId::RustAnalyzer {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let (c2s_tx, c2s_rx) = mpsc::channel();
+    let (s2c_tx, s2c_rx) = mpsc::channel();
+    let ua = uri_a.clone();
+    let ub = uri_b.clone();
+    let ch = Arc::clone(&ch_calls_c);
+    let crash = Arc::clone(&crash_on_ch_c);
+    thread::spawn(move || -> Result<(), FrameError> {
+      let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(s2c_tx));
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut sent_begin = false;
+      while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+          continue;
+        };
+        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        match method {
+          "initialize" => {
+            let caps = obj([
+              ("positionEncoding", "utf-8".into()),
+              ("documentSymbolProvider", true.into()),
+              ("callHierarchyProvider", true.into()),
+              ("referencesProvider", true.into()),
+            ]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+          }
+          "textDocument/documentSymbol" => {
+            if !crash.load(Ordering::SeqCst) && !sent_begin {
+              sent_begin = true;
+              let notif = rpc_notification(
+                "$/progress",
+                obj([("token", "idx-dl".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))]),
+              );
+              write_content_length_frame(&mut sw, &notif, &mut wb)?;
+            }
+            let is_a = norm_uri(msg_uri(&msg)) == norm_uri(&ua);
+            let spec = if is_a {
+              DocSymSpec { name: "caller", kind: 12, range: (0, 0, 2, 1), sel_range: (0, 7, 0, 13) }
+            } else {
+              DocSymSpec { name: "target", kind: 12, range: (0, 0, 0, 18), sel_range: (0, 7, 0, 13) }
+            };
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![sym_json(&spec, None)])), &mut wb)?;
+          }
+          "textDocument/prepareCallHierarchy" => {
+            ch.fetch_add(1, Ordering::SeqCst);
+            if crash.load(Ordering::SeqCst) {
+              // Simulate abrupt LSP process crash / EOF mid-Tier 2.
+              drop(sw);
+              break;
+            }
+            let _ = &ub;
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+          }
+          "shutdown" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+            break;
+          }
+          _ => {}
+        }
+      }
+      Ok(())
+    });
+    let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+    let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+    LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx)).map_err(KvorError::Lsp)
+  });
+
+  // Subcase A: wait_ready_ms = Some(0) skips 250ms settle window and fails closed immediately.
+  let sess0 = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_ws])?, &canon_ws, Arc::clone(&spawner), 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+  let mut g0 = CodeGraph::new();
+  let t0 = Instant::now();
+  let rep0 = harvest_workspace(
+    &sess0,
+    &canon_ws,
+    &mut g0,
+    &HarvestOptions { wait_ready_ms: Some(0), ..HarvestOptions::default() },
+  )?;
+  assert!(t0.elapsed() < Duration::from_millis(200), "wait_ready_ms=0 stalled: {:?}", t0.elapsed());
+  assert_eq!((rep0.added_files, rep0.hydrated_files, rep0.dirty_files_remaining), (2, 0, 2));
+  assert_eq!(ch_calls.load(Ordering::SeqCst), 0);
+  assert!(g0.files_iter().all(|m| !m.edges_hydrated));
+
+  // Subcase B: Tight deadline (80ms) overrides 120s wait_ready_ms and fails closed cleanly.
+  let t1 = Instant::now();
+  let rep1 = harvest_workspace(
+    &sess0,
+    &canon_ws,
+    &mut g0,
+    &HarvestOptions {
+      wait_ready_ms: Some(120_000),
+      deadline: Some(Instant::now() + Duration::from_millis(80)),
+      ..HarvestOptions::default()
+    },
+  )?;
+  assert!(t1.elapsed() < Duration::from_millis(500), "tight deadline exceeded: {:?}", t1.elapsed());
+  assert_eq!((rep1.hydrated_files, rep1.dirty_files_remaining), (0, 2));
+  assert_eq!(ch_calls.load(Ordering::SeqCst), 0);
+  assert!(g0.files_iter().all(|m| !m.edges_hydrated));
+  sess0.shutdown();
+
+  // Subcase C: Crash / EOF mid-Tier 2 leaves edges_hydrated = false.
+  crash_on_ch.store(true, Ordering::SeqCst);
+  let sess_crash = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_ws])?, &canon_ws, spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+  let mut g_crash = CodeGraph::new();
+  let rep_crash = harvest_workspace(
+    &sess_crash,
+    &canon_ws,
+    &mut g_crash,
+    &HarvestOptions { wait_ready_ms: Some(50), ..HarvestOptions::default() },
+  )?;
+  assert_eq!(rep_crash.added_files, 2);
+  assert_eq!(rep_crash.hydrated_files, 0);
+  assert_eq!(rep_crash.dirty_files_remaining, 2);
+  assert_ne!(rep_crash.errors, Vec::<String>::new());
+  assert!(g_crash.files_iter().all(|m| !m.edges_hydrated));
+  sess_crash.shutdown();
+
+  // 2. Multi-tool route ([Ty, Ruff]): mid-flight $/progress on Ty short-circuits b.py/c.py without Ruff fallback.
+  let py_tmp = TmpDir::new("py-mid")?;
+  let py_raw = py_tmp.0.join("repo");
+  fs::create_dir_all(py_raw.join("src"))?;
+  fs::write(py_raw.join("pyproject.toml"), "[project]\nname = \"mid\"\nversion = \"0.1.0\"\n")?;
+  for stem in ["a", "b", "c"] {
+    fs::write(py_raw.join(format!("src/{stem}.py")), format!("def fn_{stem}():\n  pass\n"))?;
+  }
+  let py_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&py_raw)?);
+  assert_eq!(
+    route_path(std::path::Path::new("src/a.py")).map(|(s, _)| s.semantic),
+    Some(&[ToolId::Ty, ToolId::Ruff][..])
+  );
+
+  let ty_ref_calls = Arc::new(AtomicUsize::new(0));
+  let ruff_spawns = Arc::new(AtomicUsize::new(0));
+  let ty_ref_c = Arc::clone(&ty_ref_calls);
+  let ruff_c = Arc::clone(&ruff_spawns);
+  let py_spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+    if tool == ToolId::Ruff {
+      ruff_c.fetch_add(1, Ordering::SeqCst);
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    if tool != ToolId::Ty {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let (c2s_tx, c2s_rx) = mpsc::channel();
+    let (s2c_tx, s2c_rx) = mpsc::channel();
+    let refs = Arc::clone(&ty_ref_c);
+    thread::spawn(move || -> Result<(), FrameError> {
+      let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(s2c_tx));
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut started_mid = false;
+      while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+          continue;
+        };
+        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        match method {
+          "initialize" => {
+            let caps = obj([
+              ("positionEncoding", "utf-8".into()),
+              ("documentSymbolProvider", true.into()),
+              ("callHierarchyProvider", false.into()),
+              ("referencesProvider", true.into()),
+            ]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+          }
+          "textDocument/documentSymbol" => {
+            let syms = JsonValue::Array(vec![obj([
+              ("name", "fn_x".into()),
+              ("kind", 12u32.into()),
+              ("range", range_json(0, 0, 1, 6)),
+              ("selectionRange", range_json(0, 4, 0, 8)),
+            ])]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, syms), &mut wb)?;
+          }
+          "textDocument/references" => {
+            refs.fetch_add(1, Ordering::SeqCst);
+            if !started_mid {
+              started_mid = true;
+              let notif = rpc_notification(
+                "$/progress",
+                obj([("token", "ty-mid".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))]),
+              );
+              write_content_length_frame(&mut sw, &notif, &mut wb)?;
+            }
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+          }
+          "shutdown" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+            break;
+          }
+          _ => {}
+        }
+      }
+      Ok(())
+    });
+    let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+    let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+    LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx)).map_err(KvorError::Lsp)
+  });
+
+  let py_sess = WorkspaceSession::with_spawner(AllowedRoots::new([&py_ws])?, &py_ws, py_spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&py_ws)?);
+  let mut py_graph = CodeGraph::new();
+  let py_rep = harvest_workspace(
+    &py_sess,
+    &py_ws,
+    &mut py_graph,
+    &HarvestOptions { wait_ready_ms: Some(400), ..HarvestOptions::default() },
+  )?;
+  assert_eq!(py_rep.added_files, 3);
+  assert_eq!(py_rep.hydrated_files, 0);
+  assert_eq!(py_rep.dirty_files_remaining, 3);
+  assert_eq!(ty_ref_calls.load(Ordering::SeqCst), 1, "b.py/c.py must short-circuit after Ty mid-flight indexing");
+  assert_eq!(ruff_spawns.load(Ordering::SeqCst), 0, "must not fall back to Ruff when Ty is indexing");
+  assert!(py_graph.files_iter().all(|m| !m.edges_hydrated));
+  py_sess.shutdown();
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn harvester_audit_regressions_dup_strings_truncated_walk_and_multi_subroot() -> TestResult {
+  use kvor_core::ToolId;
+  use std::time::Instant;
+
+  // 1. Duplicate string table entries in KVGR fail closed with DuplicateEntry("string table").
+  let mut dup_sb = SnapshotBuilder::minimal();
+  dup_sb.strings = vec!["src/a.rs".into(), "src/a.rs".into(), "alpha".into()];
+  let dup_bytes = dup_sb.build_signed()?;
+  assert!(matches!(
+    decode_snapshot(&dup_bytes, None),
+    Err(SnapshotError::Graph(GraphError::DuplicateEntry("string table")))
+  ));
+
+  // 2. Expired deadline during discovery truncates walk without falsely pruning existing files.
+  let tmp_trunc = TmpDir::new("trunc-prune")?;
+  let ws_trunc = tmp_trunc.0.join("repo");
+  fs::create_dir_all(ws_trunc.join("src"))?;
+  fs::write(ws_trunc.join("src/a.rs"), "pub fn a() {}\n")?;
+  let canon_trunc = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_trunc)?);
+  let panic_spawner: Arc<CustomSpawner> = Arc::new(|tool, _, ext| {
+    Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() })
+  });
+  let trunc_sess = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_trunc])?, &canon_trunc, panic_spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_trunc)?);
+  let mut g_trunc = CodeGraph::new();
+  g_trunc.add_file("src/a.rs", [1; 32], "rust", true)?;
+  let rep_trunc = harvest_workspace(
+    &trunc_sess,
+    &canon_trunc,
+    &mut g_trunc,
+    &HarvestOptions {
+      deadline: Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now)),
+      ..HarvestOptions::default()
+    },
+  )?;
+  assert!(rep_trunc.capped);
+  assert_eq!(rep_trunc.deleted_files, 0, "truncated walk must not delete existing cached files");
+  assert_eq!(g_trunc.file_count(), 1);
+  trunc_sess.shutdown();
+
+  // 3. Multi-subroot monorepo: crate_a indexing never blocks crate_b hydration, and crate_a/a2.rs
+  //    short-circuits without extra prepareCallHierarchy calls.
+  let tmp_mono = TmpDir::new("mono")?;
+  let ws_mono = tmp_mono.0.join("mono");
+  fs::create_dir_all(ws_mono.join("crate_a/src"))?;
+  fs::create_dir_all(ws_mono.join("crate_b/src"))?;
+  fs::write(ws_mono.join("crate_a/Cargo.toml"), "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n")?;
+  fs::write(ws_mono.join("crate_b/Cargo.toml"), "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n")?;
+  fs::write(ws_mono.join("crate_a/src/a1.rs"), "pub fn fa1() {}\n")?;
+  fs::write(ws_mono.join("crate_a/src/a2.rs"), "pub fn fa2() {}\n")?;
+  fs::write(ws_mono.join("crate_b/src/b1.rs"), "pub fn fb1() {}\n")?;
+  let canon_mono = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_mono)?);
+  let canon_a = strip_windows_verbatim_prefix(&fs::canonicalize(ws_mono.join("crate_a"))?);
+
+  let ch_a = Arc::new(AtomicUsize::new(0));
+  let ch_b = Arc::new(AtomicUsize::new(0));
+  let ch_crate_a = Arc::clone(&ch_a);
+  let ch_crate_b = Arc::clone(&ch_b);
+  let mono_spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+    if tool != ToolId::RustAnalyzer {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let is_crate_a = strip_windows_verbatim_prefix(subroot) == canon_a;
+    let (c2s_tx, c2s_rx) = mpsc::channel();
+    let (s2c_tx, s2c_rx) = mpsc::channel();
+    let ch_cnt = Arc::clone(if is_crate_a { &ch_crate_a } else { &ch_crate_b });
+    thread::spawn(move || -> Result<(), FrameError> {
+      let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(s2c_tx));
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut sent_begin = false;
+      while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+          continue;
+        };
+        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        match method {
+          "initialize" => {
+            let caps = obj([
+              ("positionEncoding", "utf-8".into()),
+              ("documentSymbolProvider", true.into()),
+              ("callHierarchyProvider", true.into()),
+              ("referencesProvider", true.into()),
+            ]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+          }
+          "initialized" => {
+            if is_crate_a && !sent_begin {
+              sent_begin = true;
+              let notif = rpc_notification(
+                "$/progress",
+                obj([("token", "a-idx".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))]),
+              );
+              write_content_length_frame(&mut sw, &notif, &mut wb)?;
+            }
+          }
+          "textDocument/documentSymbol" => {
+            let sym = DocSymSpec { name: if is_crate_a { "fa1" } else { "fb1" }, kind: 12, range: (0, 0, 0, 15), sel_range: (0, 7, 0, 10) };
+            let name = if msg_uri(&msg).ends_with("a2.rs") { "fa2" } else { sym.name };
+            let spec = DocSymSpec { name, ..sym };
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![sym_json(&spec, None)])), &mut wb)?;
+          }
+          "textDocument/prepareCallHierarchy" | "textDocument/references" => {
+            if method == "textDocument/prepareCallHierarchy" {
+              ch_cnt.fetch_add(1, Ordering::SeqCst);
+            }
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+          }
+          "shutdown" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+            break;
+          }
+          _ => {}
+        }
+      }
+      Ok(())
+    });
+    let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+    let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+    LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx)).map_err(KvorError::Lsp)
+  });
+
+  let mono_sess = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_mono])?, &canon_mono, mono_spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_mono)?);
+  let mut mono_graph = CodeGraph::new();
+  let mono_rep = harvest_workspace(
+    &mono_sess,
+    &canon_mono,
+    &mut mono_graph,
+    &HarvestOptions { wait_ready_ms: Some(100), ..HarvestOptions::default() },
+  )?;
+  assert_eq!(mono_rep.added_files, 3);
+  assert_eq!(mono_rep.hydrated_files, 1);
+  assert_eq!(mono_rep.dirty_files_remaining, 2);
+  assert_eq!(ch_a.load(Ordering::SeqCst), 0, "indexing crate_a must not query callHierarchy");
+  assert_eq!(ch_b.load(Ordering::SeqCst), 1, "ready crate_b must hydrate despite crate_a indexing");
+  let fa1 = mono_graph.file_id_by_path("crate_a/src/a1.rs").ok_or("missing a1")?;
+  let fa2 = mono_graph.file_id_by_path("crate_a/src/a2.rs").ok_or("missing a2")?;
+  let fb1 = mono_graph.file_id_by_path("crate_b/src/b1.rs").ok_or("missing b1")?;
+  assert!(!mono_graph.file_meta(fa1).ok_or("meta a1")?.edges_hydrated);
+  assert!(!mono_graph.file_meta(fa2).ok_or("meta a2")?.edges_hydrated);
+  assert!(mono_graph.file_meta(fb1).ok_or("meta b1")?.edges_hydrated);
+  mono_sess.shutdown();
+
+  // 4. 0ms Tier 1 wait does not flip first_wait_done: delayed $/progress (within COLD_START_GRACE)
+  //    is still awaited by Tier 2 before prepareCallHierarchy runs.
+  let tmp_grace = TmpDir::new("grace0")?;
+  let ws_grace = tmp_grace.0.join("repo");
+  fs::create_dir_all(ws_grace.join("src"))?;
+  fs::write(ws_grace.join("Cargo.toml"), "[package]\nname = \"gr\"\nversion = \"0.1.0\"\n")?;
+  fs::write(ws_grace.join("src/a.rs"), "pub fn solo() {}\n")?;
+  let canon_grace = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_grace)?);
+  let p_ended = Arc::new(AtomicBool::new(false));
+  let early_ch = Arc::new(AtomicBool::new(false));
+  let p_ended_c = Arc::clone(&p_ended);
+  let early_ch_c = Arc::clone(&early_ch);
+  let grace_spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, ext| {
+    if tool != ToolId::RustAnalyzer {
+      return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: ext.to_owned() });
+    }
+    let (c2s_tx, c2s_rx) = mpsc::channel();
+    let (s2c_tx, s2c_rx) = mpsc::channel();
+    let pe = Arc::clone(&p_ended_c);
+    let early = Arc::clone(&early_ch_c);
+    thread::spawn(move || -> Result<(), FrameError> {
+      let mut sr = BufReader::new(ChR(c2s_rx, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(s2c_tx.clone()));
+      let (mut wb, mut rb) = (Vec::new(), Vec::new());
+      let mut started_bg = false;
+      while let Some(msg) = read_content_length_frame(&mut sr, &mut rb)? {
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+          continue;
+        };
+        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        match method {
+          "initialize" => {
+            let caps = obj([
+              ("positionEncoding", "utf-8".into()),
+              ("documentSymbolProvider", true.into()),
+              ("callHierarchyProvider", true.into()),
+              ("referencesProvider", true.into()),
+            ]);
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, obj([("capabilities", caps)])), &mut wb)?;
+          }
+          "initialized" => {
+            if !started_bg {
+              started_bg = true;
+              let tx_bg = s2c_tx.clone();
+              let pe_bg = Arc::clone(&pe);
+              thread::spawn(move || {
+                let send = |kind: &str, title: Option<&str>| {
+                  let (mut frame, mut scratch) = (Vec::new(), Vec::new());
+                  let val = match title {
+                    Some(t) => obj([("kind", kind.into()), ("title", t.into())]),
+                    None => obj([("kind", kind.into())]),
+                  };
+                  if write_content_length_frame(&mut frame, &rpc_notification("$/progress", obj([("token", "late-1".into()), ("value", val)])), &mut scratch).is_ok() {
+                    let _ = tx_bg.send(frame);
+                  }
+                };
+                // Arrives after Tier 1 documentSymbol but within Tier 2 settle/grace window.
+                thread::sleep(Duration::from_millis(60));
+                send("begin", Some("Indexing"));
+                thread::sleep(Duration::from_millis(120));
+                pe_bg.store(true, Ordering::SeqCst);
+                send("end", None);
+              });
+            }
+          }
+          "textDocument/documentSymbol" => {
+            let spec = DocSymSpec { name: "solo", kind: 12, range: (0, 0, 0, 16), sel_range: (0, 7, 0, 11) };
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(vec![sym_json(&spec, None)])), &mut wb)?;
+          }
+          "textDocument/prepareCallHierarchy" => {
+            if !pe.load(Ordering::SeqCst) {
+              early.store(true, Ordering::SeqCst);
+            }
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+          }
+          "textDocument/references" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Array(Vec::new())), &mut wb)?;
+          }
+          "shutdown" => {
+            write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb)?;
+            break;
+          }
+          _ => {}
+        }
+      }
+      Ok(())
+    });
+    let root_uri = path_to_file_uri(subroot).unwrap_or_else(|_| "file:///".into());
+    let cfg = LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root_uri, subroot.to_path_buf());
+    LspServerHandle::from_io(cfg, ChR(s2c_rx, Cursor::new(Vec::new())), ChW(c2s_tx)).map_err(KvorError::Lsp)
+  });
+
+  let grace_sess = WorkspaceSession::with_spawner(AllowedRoots::new([&canon_grace])?, &canon_grace, grace_spawner, 64 * 1024 * 1024)?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_grace)?);
+  let mut grace_graph = CodeGraph::new();
+  let grace_rep = harvest_workspace(
+    &grace_sess,
+    &canon_grace,
+    &mut grace_graph,
+    &HarvestOptions { wait_ready_ms: Some(1_500), ..HarvestOptions::default() },
+  )?;
+  assert!(p_ended.load(Ordering::SeqCst));
+  assert!(!early_ch.load(Ordering::SeqCst), "0ms Tier 1 wait must not bypass Tier 2 grace/settle window");
+  assert_eq!(grace_rep.hydrated_files, 1);
+  grace_sess.shutdown();
+  Ok(())
+}
+
+#[test]
+fn staleness_deadline_truncation_and_racy_clean_rehash() -> TestResult {
+  use kvor_graph::{
+    FileHashCache, FileStatStamp, is_racy_clean, staleness_check_cached_with_deadline,
+  };
+  use std::time::{Instant, SystemTime};
+
+  let tmp = TmpDir::new("stale-dl")?;
+  let ws = tmp.0.join("repo");
+  fs::create_dir_all(ws.join("src"))?;
+  let fa = ws.join("src/a.rs");
+  let v1 = b"pub fn a1() {}\n";
+  let v2 = b"pub fn a2() {}\n"; // exact same byte length as v1
+  assert_eq!(v1.len(), v2.len());
+  fs::write(&fa, v1)?;
+  let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws)?);
+
+  let mut g = CodeGraph::new();
+  g.add_file("src/a.rs", sha256_bytes(v1), "rust", true)?;
+  g.add_file("src/missing.rs", [0x22; 32], "rust", true)?;
+
+  // 1. Expired deadline truncates discovery and omits unvisited files from deleted_files.
+  let mut cache = FileHashCache::new();
+  let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+  let trunc = staleness_check_cached_with_deadline(&g, &canon_ws, &[], &mut cache, Some(expired));
+  assert!(trunc.truncated);
+  assert!(trunc.deleted_files.is_empty(), "truncated staleness must not mark unvisited files deleted");
+
+  // 2. Freshly written file is not racy-clean (< 2s); same-size mutation with matching stamp forces re-hash.
+  let fresh_stamp = FileStatStamp {
+    mtime: fs::symlink_metadata(&fa)?.modified().ok(),
+    len: v1.len() as u64,
+  };
+  assert!(!is_racy_clean(fresh_stamp, SystemTime::now()));
+  cache.insert("src/a.rs".to_owned(), (fresh_stamp, sha256_bytes(v1)));
+  fs::write(&fa, v2)?;
+  // Even if the FS mtime tick didn't advance, racy-clean guard must re-hash and detect v2 != v1.
+  let rep = staleness_check_cached_with_deadline(&g, &canon_ws, &[], &mut cache, None);
+  assert!(!rep.truncated);
+  assert_eq!(rep.stale_files, vec!["src/a.rs"]);
+  assert_eq!(rep.deleted_files, vec!["src/missing.rs"]);
   Ok(())
 }

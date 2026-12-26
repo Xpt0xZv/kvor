@@ -9,7 +9,7 @@ use kvor_graph::{
   snapshot_path,
 };
 use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
-use kvor_json::{JsonValue, obj, parse_json, parse_json_bytes, rpc_request, rpc_response_ok};
+use kvor_json::{JsonValue, obj, parse_json, parse_json_bytes, rpc_notification, rpc_request, rpc_response_ok};
 use kvor_lsp::{LspServerHandle, LspSpawnConfig};
 use kvor_mcp::{
   MAX_DIAG_PAYLOAD_BYTES, McpConfig, McpDispatcher, WireStyle, dispatch_tool_call,
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1248,6 +1248,183 @@ fn untrusted_refresh_preserves_existing_snapshot() -> TestResult {
       b2_loaded.graph.file_count()
     );
     b2_sess.shutdown();
+    Ok(())
+  })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn explore_graph_wait_ready_ms_bounded_never_inherits_cli_default() -> TestResult {
+  run_in_isolated_home("explore_graph_wait_ready_ms_bounded_never_inherits_cli_default", |kvor_home, _| {
+    let tmp = TmpDir::new("eg-bound")?;
+    let ws = make_canonical_ws(&tmp.0, "repo")?;
+    fs::write(ws.join("src/a.rs"), "pub fn alpha() {}\n")?;
+    fs::write(ws.join("src/b.rs"), "pub fn beta() {}\n")?;
+
+    let ch_calls = Arc::new(AtomicUsize::new(0));
+    let ch_calls_c = Arc::clone(&ch_calls);
+    let hang_spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, root| {
+      if tool != ToolId::RustAnalyzer {
+        return Err(kvor_core::KvorError::ToolNotInstalled {
+          tool: tool.bin_name(),
+          extension: root.to_owned(),
+        });
+      }
+      let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+      let mut sr = BufReader::new(ChR(rx1, Cursor::new(Vec::new())));
+      let mut sw = BufWriter::new(ChW(tx2));
+      let ch = Arc::clone(&ch_calls_c);
+      thread::spawn(move || {
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        let rng = range_json(0, 0, 12);
+        let mut sent_begin = false;
+        while let Ok(Some(msg)) = read_content_length_frame(&mut sr, &mut rb) {
+          let method = msg.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+          let Some(id) = msg.get("id").cloned() else {
+            continue;
+          };
+          if method == "shutdown" {
+            let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb);
+            break;
+          }
+          if method == "textDocument/documentSymbol" && !sent_begin {
+            sent_begin = true;
+            let notif = rpc_notification(
+              "$/progress",
+              obj([("token", "mcp-idx".into()), ("value", obj([("kind", "begin".into()), ("title", "Indexing".into())]))]),
+            );
+            let _ = write_content_length_frame(&mut sw, &notif, &mut wb);
+          } else if method == "textDocument/prepareCallHierarchy" {
+            ch.fetch_add(1, Ordering::SeqCst);
+          }
+          let res = match method.as_str() {
+            "initialize" => parse_json(
+              r#"{"capabilities":{"positionEncoding":"utf-8","documentSymbolProvider":true,"callHierarchyProvider":true,"referencesProvider":true}}"#,
+            )
+            .unwrap_or(JsonValue::Null),
+            "textDocument/documentSymbol" => JsonValue::Array(vec![obj([
+              ("name", "alpha".into()),
+              ("kind", 12.into()),
+              ("range", rng.clone()),
+              ("selectionRange", rng.clone()),
+            ])]),
+            "textDocument/prepareCallHierarchy"
+            | "callHierarchy/outgoingCalls"
+            | "callHierarchy/incomingCalls"
+            | "textDocument/references" => JsonValue::Array(Vec::new()),
+            _ => JsonValue::Null,
+          };
+          let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+        }
+      });
+      Ok(LspServerHandle::from_io(
+        LspSpawnConfig::new(
+          tool.bin_name(),
+          PathBuf::from("/mock"),
+          Vec::new(),
+          root.to_owned(),
+          subroot.to_path_buf(),
+        ),
+        ChR(rx2, Cursor::new(Vec::new())),
+        ChW(tx1),
+      )?)
+    });
+
+    let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, hang_spawner, 1 << 20)?
+      .with_trust_policy(TrustPolicy::for_cli_root(&ws)?);
+
+    // 1. Strict upper bound: 5001 and -1 rejected; 5000 accepted (with refresh: false, fast).
+    assert!(call_eg(&sess, obj([("mode", "hotspots".into()), ("wait_ready_ms", 5001.into())])).is_err());
+    assert!(call_eg(&sess, obj([("mode", "hotspots".into()), ("wait_ready_ms", (-1).into())])).is_err());
+    let ok_max = call_eg(&sess, obj([("mode", "hotspots".into()), ("wait_ready_ms", 5000.into())]))?;
+    assert_eq!(ok_max.get("isError").and_then(JsonValue::as_bool), Some(false));
+
+    // 2. Omitting wait_ready_ms on refresh: true uses the 1500ms MCP bound (never 120s CLI default)
+    //    and fails closed (edges_hydrated stays false, 0 callHierarchy calls).
+    let t0 = Instant::now();
+    let rf = call_eg(&sess, obj([("mode", "hotspots".into()), ("refresh", true.into())]))?;
+    let elapsed = t0.elapsed();
+    assert!(
+      elapsed < Duration::from_secs(5),
+      "MCP explore_graph refresh stalled ({elapsed:?}); must stay bounded <= 5000ms"
+    );
+    let txt = rf
+      .get("content")
+      .and_then(JsonValue::as_array)
+      .and_then(|a| a.first())
+      .and_then(|c| c.get("text"))
+      .and_then(JsonValue::as_str)
+      .ok_or("missing text")?;
+    let body = parse_json(txt)?;
+    assert_eq!(body.get("added_files").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(body.get("hydrated_files").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(ch_calls.load(Ordering::SeqCst), 0);
+
+    let snap = snapshot_path(kvor_home, &WorkspaceId::from_canonical_dir(&ws));
+    let loaded = load_snapshot(&snap, Some(&WorkspaceId::from_canonical_dir(&ws)))?;
+    assert!(loaded.graph.files_iter().all(|m| !m.edges_hydrated));
+    sess.shutdown();
+    Ok(())
+  })
+}
+
+#[test]
+fn explore_graph_snapshot_cache_invalidates_on_external_replace_corrupt_and_delete() -> TestResult {
+  run_in_isolated_home("explore_graph_snapshot_cache_invalidates_on_external_replace_corrupt_and_delete", |kvor_home, _| {
+    let tmp = TmpDir::new("eg-cache")?;
+    let ws = make_canonical_ws(&tmp.0, "repo")?;
+    let src_a = b"pub fn sym_v1() {}\n";
+    fs::write(ws.join("src/a.rs"), src_a)?;
+    let ws_id = WorkspaceId::from_canonical_dir(&ws);
+    let snap = snapshot_path(kvor_home, &ws_id);
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let sess = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&ws])?,
+      &ws,
+      panic_spawner(Arc::clone(&spawns)),
+      1 << 20,
+    )?
+    .with_trust_policy(TrustPolicy::untrusted());
+
+    // 1. Initial snapshot cached in GraphCache.
+    let mut g1 = CodeGraph::new();
+    let f1 = g1.add_file("src/a.rs", sha256_bytes(src_a), "rust", true)?;
+    g1.add_symbol(f1, &sym_in("sym_v1", None, 1, 2))?;
+    save_snapshot(&snap, &ws_id, &mut g1, now_unix_secs())?;
+
+    let r1 = call_eg(&sess, obj([("mode", "ego".into()), ("symbol", "sym_v1".into())]))?;
+    let b1 = parse_json(r1.get("content").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("b1")?)?;
+    assert_eq!(b1.get("seeds").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(1));
+
+    // 2. External replacement on disk with larger snapshot (sym_v2) invalidates GraphCache.
+    let src_a2 = b"pub fn sym_v1() {}\npub fn sym_v2_extra_symbol_name() {}\n";
+    fs::write(ws.join("src/a.rs"), src_a2)?;
+    let mut g2 = CodeGraph::new();
+    let f2 = g2.add_file("src/a.rs", sha256_bytes(src_a2), "rust", true)?;
+    g2.add_symbol(f2, &sym_in("sym_v1", None, 1, 2))?;
+    g2.add_symbol(f2, &sym_in("sym_v2_extra_symbol_name", None, 2, 3))?;
+    save_snapshot(&snap, &ws_id, &mut g2, now_unix_secs())?;
+
+    let r2 = call_eg(&sess, obj([("mode", "ego".into()), ("symbol", "sym_v2_extra_symbol_name".into())]))?;
+    let b2 = parse_json(r2.get("content").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("b2")?)?;
+    assert_eq!(b2.get("seeds").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(1));
+
+    // 3. External corruption on disk fails closed instead of serving stale GraphCache.
+    let mut corrupt = fs::read(&snap)?;
+    corrupt.push(0xAA);
+    fs::write(&snap, corrupt)?;
+    let r3 = call_eg(&sess, obj([("mode", "hotspots".into())]))?;
+    assert_eq!(r3.get("isError").and_then(JsonValue::as_bool), Some(true));
+
+    // 4. External deletion on disk returns graph_status: "missing" instead of stale GraphCache.
+    fs::remove_file(&snap)?;
+    let r4 = call_eg(&sess, obj([("mode", "hotspots".into())]))?;
+    assert_eq!(r4.get("isError").and_then(JsonValue::as_bool), Some(false));
+    let b4 = parse_json(r4.get("content").and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|c| c.get("text")).and_then(JsonValue::as_str).ok_or("b4")?)?;
+    assert_eq!(b4.get("graph_status").and_then(JsonValue::as_str), Some("missing"));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    sess.shutdown();
     Ok(())
   })
 }

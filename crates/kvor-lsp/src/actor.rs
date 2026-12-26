@@ -302,7 +302,10 @@ impl Shared {
   }
 }
 
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct LspServerHandle {
+  id: u64,
   cfg: LspSpawnConfig, next_id: AtomicU64, w_tx: Option<SyncSender<Option<JsonValue>>>, s_tx: SyncSender<(bool, SyncSender<()>)>,
   sh: Arc<Shared>, child_pid: Option<u32>, stopped: AtomicBool, sup_join: Option<JoinHandle<()>>, joins: Vec<JoinHandle<()>>,
 }
@@ -338,6 +341,12 @@ impl LspServerHandle {
   }
 
   #[must_use]
+  pub const fn handle_id(&self) -> u64 { self.id }
+
+  #[must_use]
+  pub fn workspace_dir(&self) -> &Path { &self.cfg.workspace_dir }
+
+  #[must_use]
   pub const fn child_pid(&self) -> Option<u32> { self.child_pid }
 
   #[must_use]
@@ -368,13 +377,28 @@ impl LspServerHandle {
   }
 
   /// Waits up to `budget` for background `$/progress` tokens (and `cold_start_grace` for indexing servers).
-  /// Marks the initial wait completed and returns `true` iff the server is still indexing at return.
+  /// When `budget` is zero, returns [`Self::has_active_progress`] without marking the initial wait completed.
+  /// Returns `true` iff the server is still indexing at return.
   pub fn wait_ready(&self, budget: Duration, cold_start_grace: Duration) -> bool {
+    self.wait_ready_settled(budget, cold_start_grace, Duration::ZERO)
+  }
+
+  /// Waits up to `budget` for background `$/progress` tokens to finish and stay quiet for `settle`
+  /// on the progress condvar (catching sequential progress phases without polling).
+  /// When `budget` is zero, returns [`Self::has_active_progress`] without marking the initial wait completed.
+  /// Returns `true` iff the server is still indexing at return.
+  pub fn wait_ready_settled(&self, budget: Duration, cold_start_grace: Duration, settle: Duration) -> bool {
     if self.is_closed() {
-      self.sh.first_wait_done.store(true, Ordering::Release);
+      if !budget.is_zero() {
+        self.sh.first_wait_done.store(true, Ordering::Release);
+      }
       return false;
     }
+    if budget.is_zero() {
+      return self.has_active_progress();
+    }
     let deadline = Instant::now() + budget;
+    let mut quiet_since: Option<Instant> = None;
     let mut pg = lk(&self.sh.progress.0);
     loop {
       if pg.closed || self.stopped.load(Ordering::Relaxed) {
@@ -384,6 +408,7 @@ impl LspServerHandle {
       let now = Instant::now();
       pg.prune(now);
       if !pg.active_tokens.is_empty() || !pg.created_pending.is_empty() {
+        quiet_since = None;
         if now >= deadline {
           self.sh.first_wait_done.store(true, Ordering::Release);
           return true;
@@ -399,9 +424,21 @@ impl LspServerHandle {
       {
         let grace_end = ready_at + cold_start_grace;
         if now < grace_end && now < deadline {
+          quiet_since = None;
           let wait = grace_end.min(deadline).saturating_duration_since(now);
           pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
           continue;
+        }
+      }
+      if !settle.is_zero() && now < deadline {
+        let since = *quiet_since.get_or_insert(now);
+        let settle_end = since + settle;
+        if now < settle_end {
+          let wait = settle_end.min(deadline).saturating_duration_since(now);
+          if !wait.is_zero() {
+            pg = self.sh.progress.1.wait_timeout(pg, wait).unwrap_or_else(PoisonError::into_inner).0;
+            continue;
+          }
         }
       }
       self.sh.first_wait_done.store(true, Ordering::Release);
@@ -429,7 +466,8 @@ impl LspServerHandle {
       Some(c) => Some(spawn_t("lsp-s", { let s = Arc::clone(&sh); move || s_loop(c, &s_rx, &s) })?),
       None => None,
     };
-    Ok(Self { cfg, next_id: AtomicU64::new(1), w_tx: Some(w_tx), s_tx, sh, child_pid, stopped: AtomicBool::new(false), sup_join, joins })
+    let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(Self { id, cfg, next_id: AtomicU64::new(1), w_tx: Some(w_tx), s_tx, sh, child_pid, stopped: AtomicBool::new(false), sup_join, joins })
   }
 
   /// # Errors

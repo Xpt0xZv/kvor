@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -45,6 +46,10 @@ const MOCK_RA_SRC: &str = r#"
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 fn rd(r: &mut impl BufRead) -> Option<String> {
   let mut n = 0usize;
@@ -59,9 +64,19 @@ fn rd(r: &mut impl BufRead) -> Option<String> {
   String::from_utf8(b).ok()
 }
 
-fn wr(w: &mut impl Write, s: &str) {
-  let _ = write!(w, "Content-Length: {}\r\n\r\n{s}", s.len());
-  let _ = w.flush();
+fn wr(w: &Arc<Mutex<io::Stdout>>, s: &str) {
+  let mut guard = w.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let _ = write!(guard, "Content-Length: {}\r\n\r\n{s}", s.len());
+  let _ = guard.flush();
+}
+
+fn append_log(path: &Option<PathBuf>, line: &str) {
+  if let Some(p) = path {
+    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+      let _ = writeln!(f, "{line}");
+    }
+  }
 }
 
 fn extract_id(req: &str) -> u64 {
@@ -83,49 +98,67 @@ fn main() {
     return;
   }
   let log_file = std::env::var_os("KVOR_QA_GRAPH_LOG").map(PathBuf::from);
+  let early_ch_log = std::env::var_os("KVOR_QA_CH_BEFORE_READY_LOG").map(PathBuf::from);
+  let bg_mode = std::env::var("KVOR_QA_BG_MODE").unwrap_or_default();
   let uri_a = std::env::var("KVOR_QA_URI_A").unwrap_or_default();
   let uri_b = std::env::var("KVOR_QA_URI_B").unwrap_or_default();
   let mut si = BufReader::new(io::stdin());
-  let mut so = io::stdout();
+  let so = Arc::new(Mutex::new(io::stdout()));
   let mut did_log_init = false;
+  let mut started_bg = false;
+  let bg_ready = Arc::new(AtomicBool::new(bg_mode.is_empty()));
 
   while let Some(req) = rd(&mut si) {
     let method = extract_str(&req, "method");
     let id = extract_id(&req);
     if !did_log_init && method == "initialize" {
       did_log_init = true;
-      if let Some(ref p) = log_file {
-        if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-          let _ = writeln!(f, "SPAWNED");
+      append_log(&log_file, "SPAWNED");
+      wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"positionEncoding\":\"utf-8\",\"documentSymbolProvider\":true,\"callHierarchyProvider\":true,\"referencesProvider\":true}}}}}}"));
+    } else if method == "initialized" {
+      if !bg_mode.is_empty() && !started_bg {
+        started_bg = true;
+        wr(&so, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"ra-idx\",\"value\":{\"kind\":\"begin\",\"title\":\"Indexing\"}}}");
+        if let Some(ms_str) = bg_mode.strip_prefix("delay_ms:") {
+          if let Ok(ms) = ms_str.parse::<u64>() {
+            let so_bg = Arc::clone(&so);
+            let ready_bg = Arc::clone(&bg_ready);
+            thread::spawn(move || {
+              thread::sleep(Duration::from_millis(ms));
+              ready_bg.store(true, Ordering::SeqCst);
+              wr(&so_bg, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"ra-idx\",\"value\":{\"kind\":\"end\"}}}");
+            });
+          }
         }
       }
-      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"positionEncoding\":\"utf-8\",\"documentSymbolProvider\":true,\"callHierarchyProvider\":true,\"referencesProvider\":true}}}}}}"));
     } else if method == "textDocument/documentSymbol" {
       let doc = extract_str(&req, "uri");
       let name = if doc.ends_with("/a.rs") { "caller" } else { "target" };
       let end_line = if doc.ends_with("/a.rs") { 2 } else { 0 };
-      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
+      wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
     } else if method == "textDocument/prepareCallHierarchy" {
+      if !bg_ready.load(Ordering::SeqCst) {
+        append_log(&early_ch_log, "EARLY_CH");
+      }
       let doc = extract_str(&req, "uri");
       let (name, uri) = if doc.ends_with("/a.rs") { ("caller", uri_a.as_str()) } else { ("target", uri_b.as_str()) };
-      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
+      wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"name\":\"{name}\",\"kind\":12,\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}}]}}"));
     } else if method == "callHierarchy/outgoingCalls" {
       let name = extract_str(&req, "name");
       if name == "caller" {
-        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"to\":{{\"name\":\"target\",\"kind\":12,\"uri\":\"{uri_b}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":18}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
+        wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"to\":{{\"name\":\"target\",\"kind\":12,\"uri\":\"{uri_b}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":18}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
       } else {
-        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
+        wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
       }
     } else if method == "callHierarchy/incomingCalls" {
       let name = extract_str(&req, "name");
       if name == "target" {
-        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"from\":{{\"name\":\"caller\",\"kind\":12,\"uri\":\"{uri_a}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
+        wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"from\":{{\"name\":\"caller\",\"kind\":12,\"uri\":\"{uri_a}\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":7}},\"end\":{{\"line\":0,\"character\":13}}}}}},\"fromRanges\":[{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":8}}}}]}}]}}"));
       } else {
-        wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
+        wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}"));
       }
     } else if method == "shutdown" {
-      wr(&mut so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+      wr(&so, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
       break;
     }
   }
@@ -160,6 +193,13 @@ fn graph_cli_arg_validation_and_missing_snapshot_errors() -> TestResult {
     vec!["graph".into(), "build".into(), "--max-edge-symbols".into(), "0".into()],
     vec!["graph".into(), "build".into(), "--max-edge-symbols".into(), "50001".into()],
     vec!["graph".into(), "build".into(), "--max-edge-symbols=abc".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs".into(), "0".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs".into(), "601".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs=-1".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs=abc".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs=".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs".into()],
+    vec!["graph".into(), "build".into(), "--wait-ready-secs".into(), "18446744073709551616".into()],
     vec!["graph".into(), "build".into(), "--scope".into(), String::new()],
     vec!["graph".into(), "build".into(), "--scope=".into()],
     vec!["graph".into(), "build".into(), "--workspace".into(), missing_ws.to_string_lossy().into_owned()],
@@ -353,8 +393,14 @@ fn graph_cli_live_mock_build_export_untrusted_cap_full_and_corrupt_snapshot() ->
   assert_eq!(imp_j.get("mode").and_then(JsonValue::as_str), Some("impact"));
   assert_eq!(imp_j.get("node_count").and_then(JsonValue::as_u64), Some(2));
 
-  // --out refuses secret (.env) and protected KVOR_HOME paths.
-  for bad_out in [ws_raw.join(".env"), kvor_home.join("evil.json")] {
+  // --out refuses secret (.env), protected KVOR_HOME, and UNC / leading-double-slash paths.
+  for bad_out in [
+    ws_raw.join(".env"),
+    kvor_home.join("evil.json"),
+    PathBuf::from(r"\\server\share\out.json"),
+    PathBuf::from("//server/share/out.json"),
+    PathBuf::from(r"\\?\UNC\server\share\out.json"),
+  ] {
     let denied = Command::new(bin)
       .env("KVOR_HOME", &kvor_home)
       .env("HOME", &home)
@@ -546,5 +592,122 @@ fn graph_cli_force_rebuild_recovers_corrupt_snapshot_and_preserves_untrusted() -
     .args(["--format", "json", "--mode", "ego", "--symbol", "caller", "--hops", "2"])
     .output()?;
   assert_eq!(after_recover.status.code(), Some(0));
+  Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn graph_cli_wait_ready_secs_boundaries_and_live_handoff() -> TestResult {
+  let bin = env!("CARGO_BIN_EXE_kvor");
+  let tmp = Tmp::new("wait-ready")?;
+  let bin_dir = tmp.0.join("bins");
+  let early_log = tmp.0.join("logs/early_ch.log");
+  let ws_raw = tmp.0.join("repo");
+  fs::create_dir_all(ws_raw.join("src"))?;
+  compile_mock_ra(&bin_dir)?;
+
+  fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"wr\"\nversion = \"0.1.0\"\n")?;
+  let fa = ws_raw.join("src/a.rs");
+  let fb = ws_raw.join("src/b.rs");
+  fs::write(&fa, "pub fn caller() {\n  target();\n}\n")?;
+  fs::write(&fb, "pub fn target() {}\n")?;
+
+  let uri_a = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fa)?))?;
+  let uri_b = kvor_core::path_to_file_uri(&strip_windows_verbatim_prefix(&fs::canonicalize(&fb)?))?;
+  let kvor_home = tmp.kvor_home();
+  let home = tmp.home();
+
+  // 0. `--help` advertises `--wait-ready-secs <1..=600>`.
+  let help = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", "")
+    .arg("--help")
+    .output()?;
+  assert_eq!(help.status.code(), Some(0));
+  assert!(String::from_utf8_lossy(&help.stdout).contains("--wait-ready-secs <1..=600>"));
+
+  // 1. `--wait-ready-secs 1` fails closed on hung background indexing without hanging 120s.
+  let t0 = Instant::now();
+  let hung = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_BG_MODE", "hang")
+    .env("KVOR_QA_CH_BEFORE_READY_LOG", &early_log)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--wait-ready-secs", "1", "--json"])
+    .output()?;
+  let elapsed_hung = t0.elapsed();
+  assert!(
+    elapsed_hung < Duration::from_secs(6),
+    "--wait-ready-secs 1 took too long ({elapsed_hung:?}); may have inherited 120s default"
+  );
+  assert_eq!(hung.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&hung.stderr));
+  let hung_j = parse_json_bytes(&hung.stdout)?;
+  assert_eq!(hung_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(hung_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(0));
+  assert_eq!(hung_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(2));
+  assert!(
+    hung_j
+      .get("errors")
+      .and_then(JsonValue::as_array)
+      .is_some_and(|errs| errs.iter().any(|e| e.as_str().is_some_and(|s| s.contains("indexing")))),
+    "expected indexing error in {hung_j:?}"
+  );
+  assert!(!early_log.exists(), "prepareCallHierarchy ran while server was still indexing");
+
+  // 2. Omitted `--wait-ready-secs` uses 120s CLI default (> 1500ms MCP cold wait), allowing
+  //    a 1700ms indexing server to finish Tier 2 cleanly after Tier 1 completes.
+  let ready_default = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_BG_MODE", "delay_ms:1700")
+    .env("KVOR_QA_CH_BEFORE_READY_LOG", &early_log)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--json"])
+    .output()?;
+  assert_eq!(
+    ready_default.status.code(),
+    Some(0),
+    "stderr={}",
+    String::from_utf8_lossy(&ready_default.stderr)
+  );
+  let rd_j = parse_json_bytes(&ready_default.stdout)?;
+  assert_eq!(rd_j.get("unchanged_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(rd_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(rd_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(0));
+  assert!(!early_log.exists(), "Tier 2 queried prepareCallHierarchy before $/progress end");
+
+  // 3. `--wait-ready-secs=3 --force` rebuilds from scratch and hydrates 1700ms server.
+  let forced_wait = Command::new(bin)
+    .env("KVOR_HOME", &kvor_home)
+    .env("HOME", &home)
+    .env("USERPROFILE", &home)
+    .env("PATH", &bin_dir)
+    .env("KVOR_QA_BG_MODE", "delay_ms:1700")
+    .env("KVOR_QA_CH_BEFORE_READY_LOG", &early_log)
+    .env("KVOR_QA_URI_A", &uri_a)
+    .env("KVOR_QA_URI_B", &uri_b)
+    .args(["graph", "build", "--workspace"])
+    .arg(&ws_raw)
+    .args(["--trust-workspace", "--force", "--wait-ready-secs=3", "--json"])
+    .output()?;
+  assert_eq!(forced_wait.status.code(), Some(0));
+  let fw_j = parse_json_bytes(&forced_wait.stdout)?;
+  assert_eq!(fw_j.get("added_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(fw_j.get("hydrated_files").and_then(JsonValue::as_u64), Some(2));
+  assert_eq!(fw_j.get("dirty_files_remaining").and_then(JsonValue::as_u64), Some(0));
+  assert!(!early_log.exists(), "Tier 2 queried prepareCallHierarchy before $/progress end");
   Ok(())
 }

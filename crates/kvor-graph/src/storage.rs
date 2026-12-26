@@ -458,15 +458,20 @@ pub(crate) fn save_snapshot_reporting_compaction(
   Ok(compacted)
 }
 
-/// Loads, verifies, and parses a `KVGR` v1 snapshot from disk with fail-closed security and bounds checks.
-///
-/// # Errors
-/// Returns [`SnapshotError`] if missing, symlinked, insecure, oversized, checksum-invalid, or malformed.
-pub fn load_snapshot(
-  path: &Path,
-  expected_ws_id: Option<&WorkspaceId>,
-) -> Result<LoadedSnapshot, SnapshotError> {
+fn validate_snapshot_dirs(path: &Path) -> Result<&Path, SnapshotError> {
   let graphs_dir = path.parent().ok_or(SnapshotError::Io(io::ErrorKind::InvalidInput))?;
+  if let Some(kvor_dir) = graphs_dir.parent()
+    && !kvor_dir.as_os_str().is_empty()
+  {
+    let kvor_meta = fs::symlink_metadata(kvor_dir)?;
+    if kvor_meta.file_type().is_symlink() {
+      return Err(SnapshotError::Symlinked);
+    }
+    if !kvor_meta.is_dir() {
+      return Err(SnapshotError::NotADirectory);
+    }
+    verify_dir_security(kvor_dir, &kvor_meta)?;
+  }
   let dir_meta = fs::symlink_metadata(graphs_dir)?;
   if dir_meta.file_type().is_symlink() {
     return Err(SnapshotError::Symlinked);
@@ -475,6 +480,61 @@ pub fn load_snapshot(
     return Err(SnapshotError::NotADirectory);
   }
   verify_dir_security(graphs_dir, &dir_meta)?;
+  Ok(graphs_dir)
+}
+
+#[cfg(unix)]
+fn verify_link_meta_security(dir: &Path, link_meta: &fs::Metadata) -> Result<(), SnapshotError> {
+  use std::os::unix::fs::MetadataExt;
+  if link_meta.mode() & 0o022 != 0 {
+    return Err(SnapshotError::InsecurePermissions);
+  }
+  let parent = dir.parent().ok_or(SnapshotError::Io(io::ErrorKind::InvalidInput))?;
+  if !kvor_core::state::verify_owner_uid(parent, link_meta.uid())? {
+    return Err(SnapshotError::WrongOwner);
+  }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_link_meta_security(_dir: &Path, _link_meta: &fs::Metadata) -> Result<(), SnapshotError> {
+  Ok(())
+}
+
+/// Validates `kvor_dir`, `graphs_dir`, and `path` (non-symlink, regular file, size, permissions)
+/// and returns the snapshot's `(mtime, len)` stamp without reading the snapshot bytes.
+///
+/// # Errors
+/// Returns [`SnapshotError`] if missing, symlinked, insecure, non-regular, or oversized.
+pub fn snapshot_file_stamp(path: &Path) -> Result<crate::query::FileStatStamp, SnapshotError> {
+  let graphs_dir = validate_snapshot_dirs(path)?;
+  let link_meta = fs::symlink_metadata(path)?;
+  if link_meta.file_type().is_symlink() {
+    return Err(SnapshotError::Symlinked);
+  }
+  if !link_meta.is_file() {
+    return Err(SnapshotError::NotARegularFile);
+  }
+  verify_link_meta_security(graphs_dir, &link_meta)?;
+  if link_meta.len() > MAX_SNAPSHOT_BYTES as u64 {
+    return Err(SnapshotError::TooLarge);
+  }
+  Ok(crate::query::FileStatStamp {
+    mtime: link_meta.modified().ok(),
+    len: link_meta.len(),
+  })
+}
+
+/// Loads, verifies, and parses a `KVGR` v1 snapshot from disk with fail-closed security and bounds checks.
+///
+/// # Errors
+/// Returns [`SnapshotError`] if missing, symlinked, insecure, oversized, checksum-invalid, or malformed.
+pub fn load_snapshot(
+  path: &Path,
+  expected_ws_id: Option<&WorkspaceId>,
+) -> Result<LoadedSnapshot, SnapshotError> {
+  let graphs_dir = validate_snapshot_dirs(path)?;
 
   let link_meta = fs::symlink_metadata(path)?;
   if link_meta.file_type().is_symlink() {
@@ -964,6 +1024,74 @@ mod tests {
     assert!(matches!(
       decode_snapshot(&resign(p), None),
       Err(SnapshotError::Graph(GraphError::InvalidPath(_)))
+    ));
+  }
+
+  #[test]
+  fn load_snapshot_validates_kvor_dir_non_dir_and_symlink() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpDir::new("kvor-parent")?;
+    let dir = tmp.0.as_path();
+    let ws = WorkspaceId::from_canonical_dir(dir);
+
+    // Non-directory `kvor_dir` must fail with NotADirectory.
+    let fake_kvor_file = dir.join("kvor_file");
+    fs::write(&fake_kvor_file, b"not a dir")?;
+    let bad_path = fake_kvor_file.join(GRAPHS_DIR_NAME).join("x.kgraph");
+    assert!(matches!(
+      load_snapshot(&bad_path, Some(&ws)),
+      Err(SnapshotError::NotADirectory)
+    ));
+    assert!(matches!(
+      snapshot_file_stamp(&bad_path),
+      Err(SnapshotError::NotADirectory)
+    ));
+
+    // Symlinked/junctioned `kvor_dir` must fail with Symlinked.
+    let real_kvor = dir.join("real_kvor");
+    fs::create_dir_all(real_kvor.join(GRAPHS_DIR_NAME))?;
+    let real_snap = snapshot_path(&real_kvor, &ws);
+    let mut g = CodeGraph::new();
+    save_snapshot(&real_snap, &ws, &mut g, 1)?;
+    let link_kvor = dir.join("link_kvor");
+    #[cfg(windows)]
+    let linked = std::process::Command::new("cmd")
+      .args(["/C", "mklink", "/J"])
+      .arg(&link_kvor)
+      .arg(&real_kvor)
+      .output()
+      .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&real_kvor, &link_kvor).is_ok();
+    #[cfg(not(any(windows, unix)))]
+    let linked = false;
+    if linked {
+      let via_link = snapshot_path(&link_kvor, &ws);
+      assert!(matches!(load_snapshot(&via_link, Some(&ws)), Err(SnapshotError::Symlinked)));
+      assert!(matches!(snapshot_file_stamp(&via_link), Err(SnapshotError::Symlinked)));
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn decode_snapshot_rejects_duplicate_strings() {
+    let mut p = Vec::new();
+    p.extend_from_slice(SNAPSHOT_MAGIC);
+    p.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    p.extend_from_slice(&0u16.to_le_bytes());
+    p.extend_from_slice(&0u64.to_le_bytes());
+    p.extend_from_slice(&2u32.to_le_bytes()); // str_count
+    p.extend_from_slice(&0u32.to_le_bytes()); // file_count
+    p.extend_from_slice(&0u32.to_le_bytes()); // node_count
+    p.extend_from_slice(&0u32.to_le_bytes()); // edge_count
+    p.extend_from_slice(b"0123456789abcdef");
+    p.extend_from_slice(&[0u8; 16]);
+    for s in ["dup", "dup"] {
+      p.extend_from_slice(&u32::try_from(s.len()).unwrap_or(0).to_le_bytes());
+      p.extend_from_slice(s.as_bytes());
+    }
+    assert!(matches!(
+      decode_snapshot(&resign(p), None),
+      Err(SnapshotError::Graph(GraphError::DuplicateEntry("string table")))
     ));
   }
 }
