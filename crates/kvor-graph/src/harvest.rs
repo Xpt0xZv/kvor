@@ -42,6 +42,8 @@ pub struct HarvestOptions {
   pub checkpoint_files: usize,
   pub checkpoint_interval: Duration,
   pub emit_progress: bool,
+  pub max_dirty_files: Option<usize>,
+  pub deadline: Option<Instant>,
 }
 
 impl Default for HarvestOptions {
@@ -55,6 +57,8 @@ impl Default for HarvestOptions {
       checkpoint_files: DEFAULT_CHECKPOINT_FILES,
       checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
       emit_progress: false,
+      max_dirty_files: None,
+      deadline: None,
     }
   }
 }
@@ -438,6 +442,17 @@ impl<'a> UriResolver<'a> {
   }
 }
 
+fn remaining_call_opts(ws: &Path, base_wait: Option<u64>, deadline: Option<Instant>) -> CallOptions<'_> {
+  let wait_ready_ms = match deadline {
+    Some(at) => {
+      let rem_ms = u64::try_from(at.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX);
+      Some(base_wait.map_or(rem_ms, |cap| rem_ms.min(cap)))
+    }
+    None => base_wait,
+  };
+  CallOptions { workspace: Some(ws), wait_ready_ms }
+}
+
 /// Runs two-tier incremental harvesting against `session` and updates `graph` in place.
 ///
 /// # Errors
@@ -454,10 +469,6 @@ pub fn harvest_workspace(
   let protected = session.protected_state_dirs();
   let allowed = session.allowed_roots();
   let max_edge_symbols = opts.max_edge_symbols.clamp(1, MAX_MAX_EDGE_SYMBOLS);
-  let call_opts = CallOptions {
-    workspace: Some(ws),
-    wait_ready_ms: opts.wait_ready_ms,
-  };
 
   let mut report = HarvestReport {
     workspace: ws.to_path_buf(),
@@ -482,6 +493,9 @@ pub fn harvest_workspace(
   }
 
   let mut hash_buf = vec![0u8; HASH_BUF_BYTES];
+  let mut dirty_handled: HashSet<String> = HashSet::new();
+  let mut tier1_attempted = 0usize;
+  let mut stop_tier2 = false;
   for df in &discovered {
     let sha = match sha256_file_bounded(&df.path, &mut hash_buf) {
       Ok(s) => s,
@@ -498,17 +512,28 @@ pub fn harvest_workspace(
       continue;
     }
 
+    if opts.max_dirty_files.is_some_and(|lim| dirty_handled.len() >= lim) {
+      report.capped = true;
+      break;
+    }
+    if tier1_attempted > 0 && opts.deadline.is_some_and(|at| Instant::now() >= at) {
+      report.capped = true;
+      stop_tier2 = true;
+      break;
+    }
+    if opts.max_dirty_files.is_some() {
+      dirty_handled.insert(df.rel_slash.clone());
+    }
+    tier1_attempted += 1;
+    let call_opts = remaining_call_opts(ws, opts.wait_ready_ms, opts.deadline);
+
     match session.acquire_semantic_handle(ws, &df.path, call_opts) {
       Ok(SemanticHandleOutcome::UntrustedSkipped { skipped_untrusted, .. }) => {
-        if let Some(fid) = existing_id {
-          graph.invalidate_file(fid);
-        }
+        // Preserve existing cached file/symbols when trust gating prevents re-indexing.
         report.skipped_untrusted.extend(skipped_untrusted);
       }
       Ok(SemanticHandleOutcome::StackInactive { .. }) => {
-        if let Some(fid) = existing_id {
-          graph.invalidate_file(fid);
-        }
+        // Preserve existing cached file/symbols when stack is inactive.
         report.skipped_inactive_files += 1;
       }
       Ok(SemanticHandleOutcome::Ready(sem)) => {
@@ -545,11 +570,13 @@ pub fn harvest_workspace(
                   report.added_files += 1;
                 }
                 if sym_limit_hit {
+                  stop_tier2 = true;
                   break;
                 }
               }
               Err(GraphError::LimitExceeded(_)) => {
                 report.capped = true;
+                stop_tier2 = true;
                 break;
               }
               Err(err) => {
@@ -563,9 +590,7 @@ pub fn harvest_workspace(
         }
       }
       Err(KvorError::ToolNotInstalled { tool, .. }) => {
-        if let Some(fid) = existing_id {
-          graph.invalidate_file(fid);
-        }
+        // Preserve existing cached file/symbols when the tool is unavailable.
         report.skipped_missing_tools.insert(tool);
       }
       Err(err) => {
@@ -588,15 +613,25 @@ pub fn harvest_workspace(
   let mut since_checkpoint_files = 0usize;
   let mut last_checkpoint_at = Instant::now();
   let mut printed_progress = false;
-  let mut stop_tier2 = report.capped;
 
   for (file_idx, rel_path) in dirty_paths.iter().enumerate() {
     if stop_tier2 {
       break;
     }
-    if !opts.full && report.hydrated_symbols >= max_edge_symbols {
+    if opts.deadline.is_some_and(|at| Instant::now() >= at)
+      || (!opts.full && report.hydrated_symbols >= max_edge_symbols)
+    {
       report.capped = true;
       break;
+    }
+    if let Some(lim) = opts.max_dirty_files
+      && !dirty_handled.contains(rel_path)
+    {
+      if dirty_handled.len() >= lim {
+        report.capped = true;
+        continue;
+      }
+      dirty_handled.insert(rel_path.clone());
     }
     let Some(file_id) = graph.file_id_by_path(rel_path) else {
       continue;
@@ -622,6 +657,7 @@ pub fn harvest_workspace(
       since_checkpoint_files += 1;
     } else {
       let abs_path = ws.join(rel_path);
+      let call_opts = remaining_call_opts(ws, opts.wait_ready_ms, opts.deadline);
       let file_complete = match session.acquire_semantic_handle(ws, &abs_path, call_opts) {
         Ok(SemanticHandleOutcome::Ready(sem)) => {
           report.skipped_untrusted.extend(sem.skipped_untrusted.iter().copied());
@@ -699,13 +735,15 @@ pub fn harvest_workspace(
   report.total_edges = graph.edge_count();
 
   if let Some(snap_path) = opts.snapshot_path.as_deref() {
+    let skip_empty_untrusted =
+      !snap_path.exists() && graph.file_count() == 0 && !report.skipped_untrusted.is_empty();
     let changed = report.added_files > 0
       || report.modified_files > 0
       || report.deleted_files > 0
       || report.hydrated_files > 0
       || graph.has_tombstones()
       || !snap_path.exists();
-    if changed {
+    if changed && !skip_empty_untrusted {
       save_snapshot(snap_path, &ws_id, graph, now_unix_secs())?;
       report.checkpoints_written += 1;
     }
@@ -836,7 +874,9 @@ fn hydrate_file_symbols(
   let mut file_complete = true;
 
   for (sym_id, kind, name, start_line, start_col, end_line) in symbols {
-    if !opts.full && report.hydrated_symbols >= max_edge_symbols {
+    if opts.deadline.is_some_and(|at| Instant::now() >= at)
+      || (!opts.full && report.hydrated_symbols >= max_edge_symbols)
+    {
       report.capped = true;
       *stop_tier2 = true;
       return false;
@@ -1244,6 +1284,117 @@ mod tests {
     assert_eq!(rep2.unchanged_files, 2);
     assert_eq!(rep2.hydrated_files, 0);
     assert_eq!(rep2.dirty_files_remaining, 0);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn max_dirty_files_caps_tier1_and_still_hydrates_added_batch() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("dirty-cap")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"cap\"\nversion = \"0.1.0\"\n")?;
+    let file_a = ws_raw.join("src/a.rs");
+    let file_b = ws_raw.join("src/b.rs");
+    let file_c = ws_raw.join("src/c.rs");
+    fs::write(&file_a, "pub fn caller() {}\n")?;
+    fs::write(&file_b, "pub fn target() {}\n")?;
+    fs::write(&file_c, "pub fn extra() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let canon_a = strip_windows_verbatim_prefix(&fs::canonicalize(&file_a)?);
+    let canon_b = strip_windows_verbatim_prefix(&fs::canonicalize(&file_b)?);
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      make_mock_spawner(
+        Arc::new(AtomicBool::new(false)),
+        false,
+        path_to_file_uri(&canon_a)?,
+        path_to_file_uri(&canon_b)?,
+      ),
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    let mut graph = CodeGraph::new();
+    let opts = HarvestOptions {
+      max_dirty_files: Some(3),
+      ..HarvestOptions::default()
+    };
+    // Discovered lexically: Cargo.toml (missing taplo), src/a.rs, src/b.rs, src/c.rs.
+    let rep1 = harvest_workspace(&session, &canon_ws, &mut graph, &opts)?;
+    assert_eq!(rep1.added_files, 2);
+    assert_eq!(rep1.hydrated_files, 2);
+    assert!(rep1.capped);
+    assert_eq!(graph.file_count(), 2);
+
+    let rep2 = harvest_workspace(&session, &canon_ws, &mut graph, &opts)?;
+    assert_eq!(rep2.unchanged_files, 2);
+    assert_eq!(rep2.added_files, 1);
+    assert_eq!(rep2.hydrated_files, 1);
+    assert!(!rep2.capped);
+    assert_eq!(graph.file_count(), 3);
+    session.shutdown();
+    Ok(())
+  }
+
+  #[test]
+  fn max_dirty_files_shares_budget_across_tier1_and_tier2() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TmpWs::new("shared-cap")?;
+    let ws_raw = tmp.0.join("repo");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    let file_u1 = ws_raw.join("src/u1.rs");
+    let file_u2 = ws_raw.join("src/u2.rs");
+    let file_new = ws_raw.join("src/n1.rs");
+    let b_u1 = b"pub fn u1() {}\n";
+    let b_u2 = b"pub fn u2() {}\n";
+    fs::write(&file_u1, b_u1)?;
+    fs::write(&file_u2, b_u2)?;
+    fs::write(&file_new, b"pub fn n1() {}\n")?;
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let session = WorkspaceSession::with_spawner(
+      AllowedRoots::new([&canon_ws])?,
+      &canon_ws,
+      make_mock_spawner(
+        Arc::new(AtomicBool::new(false)),
+        false,
+        path_to_file_uri(&canon_ws.join("src/u1.rs"))?,
+        path_to_file_uri(&canon_ws.join("src/u2.rs"))?,
+      ),
+      64 * 1024 * 1024,
+    )?
+    .with_trust_policy(TrustPolicy::for_cli_root(&canon_ws)?);
+
+    // Pre-populate two unhydrated files; add 1 new file on disk -> budget 2 handles n1 + 1 unhydrated (not 1 + 2).
+    let mut graph = CodeGraph::new();
+    let fu1 = graph.add_file("src/u1.rs", kvor_registry::sha256::sha256_bytes(b_u1), "rust", false)?;
+    let fu2 = graph.add_file("src/u2.rs", kvor_registry::sha256::sha256_bytes(b_u2), "rust", false)?;
+    let sym = |name: &str| SymbolInput {
+      kind: NodeKind::Function,
+      name: name.to_owned(),
+      container: None,
+      start_line: 1,
+      start_col: 1,
+      end_line: 1,
+      end_col: 10,
+      lang: "rust".to_owned(),
+    };
+    graph.add_symbol(fu1, &sym("u1"))?;
+    graph.add_symbol(fu2, &sym("u2"))?;
+
+    let rep = harvest_workspace(
+      &session,
+      &canon_ws,
+      &mut graph,
+      &HarvestOptions {
+        max_dirty_files: Some(2),
+        ..HarvestOptions::default()
+      },
+    )?;
+    assert_eq!(rep.added_files, 1);
+    assert_eq!(rep.hydrated_files, 2);
+    assert_eq!(rep.dirty_files_remaining, 1);
+    assert!(rep.capped);
     session.shutdown();
     Ok(())
   }

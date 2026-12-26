@@ -6,12 +6,26 @@ use kvor_core::{
   ServerStatus, SymbolLocation, WorkspaceSession, estimate_tokens, stack_inactive_hint,
   trace_base, untrusted_hint,
 };
+use kvor_graph::{
+  CodeGraph, DEFAULT_MAX_EDGE_SYMBOLS, EdgeSummary, FileCouplingEntry, HarvestOptions,
+  HotspotEntry, ImpactEntry, NodeSummary, SnapshotError, ego, file_coupling, harvest_workspace,
+  hotspots, impact, load_snapshot, snapshot_path, staleness_check,
+};
 use kvor_json::{JsonValue, obj, to_json_string, write_json};
 use kvor_lsp::{OneBasedLine, SymbolResolveError};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const MAX_DIAG_PAYLOAD_BYTES: usize = 16_384;
+const MAX_GRAPH_SYMBOL_BYTES: usize = 256;
+const DEFAULT_GRAPH_HOPS: u8 = 2;
+const MAX_GRAPH_HOPS: u64 = 3;
+const DEFAULT_GRAPH_LIMIT: usize = 20;
+const MAX_GRAPH_LIMIT: u64 = 50;
+const MAX_GRAPH_REFRESH_FILES: usize = 10;
+const DEFAULT_GRAPH_REFRESH_WAIT_MS: u64 = 1_500;
+const MAX_STALE_FILES_SHOWN: usize = 10;
 
 #[derive(Debug)]
 pub struct InvalidParams(pub &'static str);
@@ -51,6 +65,7 @@ pub fn dispatch_tool_call_with_read_only(session: &WorkspaceSession, params: Opt
     "validate_edit" => val_edit(session, args, read_only),
     "file_outline" => file_outline_call(session, args),
     "find_symbol" => find_sym(session, args),
+    "explore_graph" => explore_graph(session, args, read_only),
     _ => return Err(InvalidParams("unknown tool")),
   };
   match out {
@@ -475,6 +490,449 @@ fn file_outline_call(s: &WorkspaceSession, a: &JsonValue) -> Result<JsonValue, C
   Ok(JsonValue::Object(fields))
 }
 
+#[derive(Copy, Clone)]
+enum ExploreMode {
+  Ego,
+  Impact,
+  Hotspots,
+  FileCoupling,
+}
+
+impl ExploreMode {
+  const fn as_str(self) -> &'static str {
+    match self {
+      Self::Ego => "ego",
+      Self::Impact => "impact",
+      Self::Hotspots => "hotspots",
+      Self::FileCoupling => "file_coupling",
+    }
+  }
+}
+
+struct GraphRefreshMeta {
+  added_files: usize,
+  modified_files: usize,
+  deleted_files: usize,
+  hydrated_files: usize,
+  capped: bool,
+  skipped_untrusted: Vec<&'static str>,
+}
+
+struct GraphHeader<'a> {
+  mode: ExploreMode,
+  status: &'static str,
+  ws: &'a Path,
+  stale_file_count: usize,
+  refresh: Option<&'a GraphRefreshMeta>,
+  symbol: Option<&'a str>,
+  hops: u8,
+}
+
+enum GraphBody {
+  Coupling(Vec<JsonValue>),
+  Hotspots(Vec<JsonValue>),
+  Ego { seeds: Vec<JsonValue>, nodes: Vec<JsonValue>, edges: Vec<JsonValue> },
+  Impact { seeds: Vec<JsonValue>, impacted: Vec<JsonValue>, edges: Vec<JsonValue> },
+}
+
+fn clean_cap(raw: &str, max_bytes: usize) -> String {
+  let mut out = kvor_core::strip_control_and_bidi(raw);
+  trunc_s(&mut out, max_bytes);
+  out
+}
+
+fn graph_node_json(n: &NodeSummary) -> JsonValue {
+  let mut fs = vec![
+    ("id".to_owned(), n.id.0.into()),
+    ("kind".to_owned(), n.kind.into()),
+    ("name".to_owned(), clean_cap(&n.name, 512).into()),
+    ("file".to_owned(), clean_cap(&n.file, 512).into()),
+    ("start_line".to_owned(), n.start_line.into()),
+    ("end_line".to_owned(), n.end_line.into()),
+    ("lang".to_owned(), clean_cap(&n.lang, 64).into()),
+  ];
+  if let Some(ref c) = n.container {
+    fs.push(("container".to_owned(), clean_cap(c, 256).into()));
+  }
+  JsonValue::Object(fs)
+}
+
+fn graph_edge_json(e: &EdgeSummary) -> JsonValue {
+  obj([
+    ("from", e.from.0.into()),
+    ("to", e.to.0.into()),
+    ("kind", e.kind.into()),
+    ("site_count", e.site_count.into()),
+    ("site_file", clean_cap(&e.site_file, 512).into()),
+  ])
+}
+
+fn coupling_entry_json(c: &FileCouplingEntry) -> JsonValue {
+  obj([
+    ("from_file", clean_cap(&c.from_file, 512).into()),
+    ("to_file", clean_cap(&c.to_file, 512).into()),
+    ("call_sites", c.call_sites.into()),
+    ("ref_sites", c.ref_sites.into()),
+    ("total_sites", c.total_sites.into()),
+    ("edge_count", c.edge_count.into()),
+  ])
+}
+
+fn hotspot_entry_json(h: &HotspotEntry) -> JsonValue {
+  obj([
+    ("node", graph_node_json(&h.node)),
+    ("fan_in", h.fan_in.into()),
+    ("fan_out", h.fan_out.into()),
+    ("total_degree", h.total_degree.into()),
+    ("call_in", h.call_in.into()),
+    ("ref_in", h.ref_in.into()),
+    ("call_out", h.call_out.into()),
+    ("ref_out", h.ref_out.into()),
+  ])
+}
+
+fn impact_entry_json(it: &ImpactEntry) -> JsonValue {
+  obj([("hop", u32::from(it.hop).into()), ("node", graph_node_json(&it.node))])
+}
+
+fn json_encoded_len(val: &JsonValue, scratch: &mut Vec<u8>) -> usize {
+  scratch.clear();
+  write_json(scratch, val);
+  scratch.len()
+}
+
+/// Returns `(kept_count, added_bytes_over_empty_array)` for the longest prefix fitting in `budget`.
+fn fit_array_prefix(items: &[JsonValue], budget: usize, scratch: &mut Vec<u8>) -> (usize, usize) {
+  let mut extra = 0usize;
+  let mut kept = 0usize;
+  for item in items {
+    let add = json_encoded_len(item, scratch).saturating_add(usize::from(kept > 0));
+    if extra.saturating_add(add) > budget {
+      break;
+    }
+    extra = extra.saturating_add(add);
+    kept += 1;
+  }
+  (kept, extra)
+}
+
+fn push_graph_fixed_fields(fields: &mut Vec<(String, JsonValue)>, hdr: &GraphHeader<'_>, truncated: bool) {
+  fields.push(("mode".to_owned(), hdr.mode.as_str().into()));
+  fields.push(("graph_status".to_owned(), hdr.status.into()));
+  fields.push(("stale_file_count".to_owned(), hdr.stale_file_count.into()));
+  fields.push(("truncated".to_owned(), truncated.into()));
+  if matches!(hdr.mode, ExploreMode::Ego | ExploreMode::Impact) {
+    if let Some(sym) = hdr.symbol {
+      fields.push(("symbol".to_owned(), sym.into()));
+    }
+    fields.push(("hops".to_owned(), u32::from(hdr.hops).into()));
+  }
+  if let Some(ref_meta) = hdr.refresh {
+    fields.push(("refreshed".to_owned(), true.into()));
+    fields.push(("added_files".to_owned(), ref_meta.added_files.into()));
+    fields.push(("modified_files".to_owned(), ref_meta.modified_files.into()));
+    fields.push(("deleted_files".to_owned(), ref_meta.deleted_files.into()));
+    fields.push(("hydrated_files".to_owned(), ref_meta.hydrated_files.into()));
+    fields.push(("refresh_capped".to_owned(), ref_meta.capped.into()));
+    fields.extend(untrusted_fields(hdr.ws, &ref_meta.skipped_untrusted));
+  }
+}
+
+fn budget_graph_response(
+  hdr: &GraphHeader<'_>,
+  mut stale_files: Vec<JsonValue>,
+  mut body: GraphBody,
+  mut truncated: bool,
+) -> JsonValue {
+  let mut scratch = Vec::with_capacity(512);
+  let mut base_fields = Vec::with_capacity(20);
+  push_graph_fixed_fields(&mut base_fields, hdr, truncated);
+  base_fields.push(("stale_files".to_owned(), JsonValue::Array(Vec::new())));
+  match hdr.mode {
+    ExploreMode::FileCoupling => base_fields.push(("coupling".to_owned(), JsonValue::Array(Vec::new()))),
+    ExploreMode::Hotspots => base_fields.push(("hotspots".to_owned(), JsonValue::Array(Vec::new()))),
+    ExploreMode::Ego => {
+      base_fields.push(("seeds".to_owned(), JsonValue::Array(Vec::new())));
+      base_fields.push(("nodes".to_owned(), JsonValue::Array(Vec::new())));
+      base_fields.push(("edges".to_owned(), JsonValue::Array(Vec::new())));
+    }
+    ExploreMode::Impact => {
+      base_fields.push(("seeds".to_owned(), JsonValue::Array(Vec::new())));
+      base_fields.push(("impacted".to_owned(), JsonValue::Array(Vec::new())));
+      base_fields.push(("edges".to_owned(), JsonValue::Array(Vec::new())));
+    }
+  }
+  let base_bytes = json_encoded_len(&JsonValue::Object(base_fields), &mut scratch);
+  let mut remaining = MAX_DIAG_PAYLOAD_BYTES.saturating_sub(base_bytes);
+
+  let (kept_stale, stale_extra) = fit_array_prefix(&stale_files, remaining, &mut scratch);
+  let stale_trimmed = kept_stale < stale_files.len();
+  stale_files.truncate(kept_stale);
+  remaining = remaining.saturating_sub(stale_extra);
+
+  match &mut body {
+    GraphBody::Coupling(rows) | GraphBody::Hotspots(rows) => {
+      let budget = if stale_trimmed { 0 } else { remaining };
+      let (kept, _) = fit_array_prefix(rows, budget, &mut scratch);
+      if kept < rows.len() {
+        truncated = true;
+      }
+      rows.truncate(kept);
+    }
+    GraphBody::Ego { seeds, nodes, edges } => {
+      let (kept_seeds, seeds_extra) = if stale_trimmed { (0, 0) } else { fit_array_prefix(seeds, remaining, &mut scratch) };
+      let seeds_trimmed = kept_seeds < seeds.len();
+      seeds.truncate(kept_seeds);
+      remaining = remaining.saturating_sub(seeds_extra);
+
+      let (kept_nodes, nodes_extra) = if stale_trimmed || seeds_trimmed { (0, 0) } else { fit_array_prefix(nodes, remaining, &mut scratch) };
+      let nodes_trimmed = kept_nodes < nodes.len();
+      nodes.truncate(kept_nodes);
+      remaining = remaining.saturating_sub(nodes_extra);
+
+      let kept_edges = if stale_trimmed || seeds_trimmed || nodes_trimmed { 0 } else { fit_array_prefix(edges, remaining, &mut scratch).0 };
+      if seeds_trimmed || nodes_trimmed || kept_edges < edges.len() {
+        truncated = true;
+      }
+      edges.truncate(kept_edges);
+    }
+    GraphBody::Impact { seeds, impacted, edges } => {
+      let (kept_seeds, seeds_extra) = if stale_trimmed { (0, 0) } else { fit_array_prefix(seeds, remaining, &mut scratch) };
+      let seeds_trimmed = kept_seeds < seeds.len();
+      seeds.truncate(kept_seeds);
+      remaining = remaining.saturating_sub(seeds_extra);
+
+      let (kept_imp, imp_extra) = if stale_trimmed || seeds_trimmed { (0, 0) } else { fit_array_prefix(impacted, remaining, &mut scratch) };
+      let imp_trimmed = kept_imp < impacted.len();
+      impacted.truncate(kept_imp);
+      remaining = remaining.saturating_sub(imp_extra);
+
+      let kept_edges = if stale_trimmed || seeds_trimmed || imp_trimmed { 0 } else { fit_array_prefix(edges, remaining, &mut scratch).0 };
+      if seeds_trimmed || imp_trimmed || kept_edges < edges.len() {
+        truncated = true;
+      }
+      edges.truncate(kept_edges);
+    }
+  }
+
+  let mut fields = Vec::with_capacity(20);
+  push_graph_fixed_fields(&mut fields, hdr, truncated);
+  fields.push(("stale_files".to_owned(), JsonValue::Array(stale_files)));
+  match body {
+    GraphBody::Coupling(rows) => fields.push(("coupling".to_owned(), JsonValue::Array(rows))),
+    GraphBody::Hotspots(rows) => fields.push(("hotspots".to_owned(), JsonValue::Array(rows))),
+    GraphBody::Ego { seeds, nodes, edges } => {
+      fields.push(("seeds".to_owned(), JsonValue::Array(seeds)));
+      fields.push(("nodes".to_owned(), JsonValue::Array(nodes)));
+      fields.push(("edges".to_owned(), JsonValue::Array(edges)));
+    }
+    GraphBody::Impact { seeds, impacted, edges } => {
+      fields.push(("seeds".to_owned(), JsonValue::Array(seeds)));
+      fields.push(("impacted".to_owned(), JsonValue::Array(impacted)));
+      fields.push(("edges".to_owned(), JsonValue::Array(edges)));
+    }
+  }
+  JsonValue::Object(fields)
+}
+
+fn explore_graph(s: &WorkspaceSession, a: &JsonValue, read_only: bool) -> Result<JsonValue, CallErr> {
+  explore_graph_with_state_dir(s, a, read_only, None)
+}
+
+struct ExploreArgs<'a> {
+  mode: ExploreMode,
+  symbol: Option<&'a str>,
+  hops: u8,
+  limit: usize,
+  refresh: bool,
+  ws_opt: Option<&'a Path>,
+  wait_ms: Option<u64>,
+}
+
+fn parse_explore_graph_args(a: &JsonValue) -> Result<ExploreArgs<'_>, InvalidParams> {
+  keys(a, &["mode", "symbol", "hops", "limit", "refresh", "workspace", "wait_ready_ms"])?;
+  let mode = match req_s(a, "mode")? {
+    "ego" => ExploreMode::Ego,
+    "impact" => ExploreMode::Impact,
+    "hotspots" => ExploreMode::Hotspots,
+    "file_coupling" => ExploreMode::FileCoupling,
+    _ => return Err(InvalidParams("mode must be ego, impact, hotspots, or file_coupling")),
+  };
+  let symbol = opt_s(a, "symbol")?;
+  if let Some(sym) = symbol
+    && (sym.trim().is_empty()
+      || sym.len() > MAX_GRAPH_SYMBOL_BYTES
+      || kvor_core::has_control_or_bidi(sym))
+  {
+    return Err(InvalidParams("symbol must be 1..=256 non-control non-bidi bytes"));
+  }
+  if matches!(mode, ExploreMode::Ego | ExploreMode::Impact) && symbol.is_none() {
+    return Err(InvalidParams("symbol is required for ego and impact modes"));
+  }
+  let hops = match opt_u(a, "hops")? {
+    None => DEFAULT_GRAPH_HOPS,
+    Some(n @ 1..=MAX_GRAPH_HOPS) => u8::try_from(n).unwrap_or(DEFAULT_GRAPH_HOPS),
+    Some(_) => return Err(InvalidParams("hops must be 1..=3")),
+  };
+  let limit = match opt_u(a, "limit")? {
+    None => DEFAULT_GRAPH_LIMIT,
+    Some(n @ 1..=MAX_GRAPH_LIMIT) => usize::try_from(n).unwrap_or(DEFAULT_GRAPH_LIMIT),
+    Some(_) => return Err(InvalidParams("limit must be 1..=50")),
+  };
+  let refresh = opt_b(a, "refresh", false)?;
+  let (ws_opt, wait_ms) = call_options(a)?;
+  Ok(ExploreArgs { mode, symbol, hops, limit, refresh, ws_opt, wait_ms })
+}
+
+fn build_graph_body(graph: &CodeGraph, args: &ExploreArgs<'_>) -> (GraphBody, bool) {
+  match args.mode {
+    ExploreMode::FileCoupling => {
+      let mut rows = file_coupling(graph, args.limit.saturating_add(1));
+      let trunc = rows.len() > args.limit;
+      rows.truncate(args.limit);
+      (GraphBody::Coupling(rows.iter().map(coupling_entry_json).collect()), trunc)
+    }
+    ExploreMode::Hotspots => {
+      let mut rows = hotspots(graph, args.limit.saturating_add(1));
+      let trunc = rows.len() > args.limit;
+      rows.truncate(args.limit);
+      (GraphBody::Hotspots(rows.iter().map(hotspot_entry_json).collect()), trunc)
+    }
+    ExploreMode::Ego => {
+      let res = ego(graph, args.symbol.unwrap_or_default(), args.hops, args.limit);
+      (
+        GraphBody::Ego {
+          seeds: res.seeds.iter().map(graph_node_json).collect(),
+          nodes: res.nodes.iter().map(graph_node_json).collect(),
+          edges: res.edges.iter().map(graph_edge_json).collect(),
+        },
+        res.truncated,
+      )
+    }
+    ExploreMode::Impact => {
+      let res = impact(graph, args.symbol.unwrap_or_default(), args.hops, args.limit);
+      (
+        GraphBody::Impact {
+          seeds: res.seeds.iter().map(graph_node_json).collect(),
+          impacted: res.impacted.iter().map(impact_entry_json).collect(),
+          edges: res.edges.iter().map(graph_edge_json).collect(),
+        },
+        res.truncated,
+      )
+    }
+  }
+}
+
+fn explore_graph_with_state_dir(
+  s: &WorkspaceSession,
+  a: &JsonValue,
+  read_only: bool,
+  override_kvor_dir: Option<&Path>,
+) -> Result<JsonValue, CallErr> {
+  let args = parse_explore_graph_args(a)?;
+  if read_only && args.refresh {
+    return Err(CallErr::Domain(KvorError::ReadOnly));
+  }
+
+  let ws = s.resolve_workspace_for_call(args.ws_opt, &[])?;
+  let owned_kvor_dir;
+  let kvor_dir = if let Some(dir) = override_kvor_dir {
+    dir
+  } else {
+    let Some(resolved) = kvor_core::resolve_kvor_dir() else {
+      return Err(CallErr::Domain(KvorError::Io(
+        ws,
+        std::io::Error::new(
+          std::io::ErrorKind::NotFound,
+          "kvor state directory is unavailable (KVOR_HOME/HOME/USERPROFILE unset or invalid)",
+        ),
+      )));
+    };
+    owned_kvor_dir = resolved.kvor_dir;
+    &owned_kvor_dir
+  };
+
+  let ws_id = kvor_core::WorkspaceId::from_canonical_dir(&ws);
+  let snap_path = snapshot_path(kvor_dir, &ws_id);
+  let mut graph = match load_snapshot(&snap_path, Some(&ws_id)) {
+    Ok(loaded) => loaded.graph,
+    Err(SnapshotError::NotFound) if !args.refresh => {
+      return Ok(obj([
+        ("mode", args.mode.as_str().into()),
+        ("graph_status", "missing".into()),
+        ("cache_missing", true.into()),
+        ("hint", "No graph cache found. Run `kvor graph build` or call explore_graph with refresh: true.".into()),
+      ]));
+    }
+    Err(SnapshotError::NotFound) => CodeGraph::new(),
+    Err(err) => {
+      return Err(CallErr::Domain(KvorError::Io(
+        ws,
+        std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
+      )));
+    }
+  };
+
+  let refresh_meta = if args.refresh {
+    let effective_wait_ms = args.wait_ms.unwrap_or(DEFAULT_GRAPH_REFRESH_WAIT_MS);
+    let harvest_opts = HarvestOptions {
+      max_edge_symbols: DEFAULT_MAX_EDGE_SYMBOLS,
+      wait_ready_ms: Some(effective_wait_ms),
+      snapshot_path: Some(snap_path.clone()),
+      max_dirty_files: Some(MAX_GRAPH_REFRESH_FILES),
+      deadline: Some(Instant::now() + Duration::from_millis(effective_wait_ms)),
+      ..HarvestOptions::default()
+    };
+    let rep = harvest_workspace(s, &ws, &mut graph, &harvest_opts).map_err(|err| {
+      CallErr::Domain(KvorError::Io(ws.clone(), std::io::Error::other(err.to_string())))
+    })?;
+    Some(GraphRefreshMeta {
+      added_files: rep.added_files,
+      modified_files: rep.modified_files,
+      deleted_files: rep.deleted_files,
+      hydrated_files: rep.hydrated_files,
+      capped: rep.capped,
+      skipped_untrusted: rep.skipped_untrusted.into_iter().collect(),
+    })
+  } else {
+    None
+  };
+
+  let protected = s.protected_state_dirs();
+  let stale = staleness_check(&graph, &ws, &protected);
+  let stale_files: Vec<JsonValue> = stale
+    .stale_files
+    .iter()
+    .chain(&stale.added_files)
+    .chain(&stale.deleted_files)
+    .take(MAX_STALE_FILES_SHOWN)
+    .map(|p| clean_cap(p, 256).into())
+    .collect();
+  let status = if refresh_meta
+    .as_ref()
+    .is_some_and(|m| !m.skipped_untrusted.is_empty())
+    && !snap_path.exists()
+  {
+    "missing"
+  } else if stale.stale_file_count == 0 {
+    "fresh"
+  } else {
+    "stale"
+  };
+
+  let (body, truncated) = build_graph_body(&graph, &args);
+  let hdr = GraphHeader {
+    mode: args.mode,
+    status,
+    ws: &ws,
+    stale_file_count: stale.stale_file_count,
+    refresh: refresh_meta.as_ref(),
+    symbol: args.symbol,
+    hops: args.hops,
+  };
+  Ok(budget_graph_response(&hdr, stale_files, body, truncated))
+}
+
 fn parse_edits_opt(v: Option<&JsonValue>) -> Result<Option<Vec<HunkEdit>>, InvalidParams> {
   match v {
     None | Some(JsonValue::Null) => Ok(None),
@@ -839,7 +1297,7 @@ mod tests {
       assert!(instr.len() <= 900 && instr.contains("file_outline") && instr.contains("include_callers") && instr.contains("changes") && instr.contains("find_symbol"));
       let list = tools_list_result_with_read_only(ro);
       let tools = list.get("tools").and_then(JsonValue::as_array).ok_or("tools")?;
-      assert_eq!(tools.len(), if ro { 6 } else { 7 });
+      assert_eq!(tools.len(), if ro { 7 } else { 8 });
       let fo = tools.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some("file_outline")).ok_or("file_outline")?;
       assert_eq!(fo.get("inputSchema").and_then(|s| s.get("properties")).and_then(|p| p.get("max_symbols")).and_then(|m| m.get("maximum")).and_then(JsonValue::as_u64), Some(200));
       let ve = tools.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some("validate_edit")).ok_or("validate_edit")?;
@@ -1140,6 +1598,215 @@ mod tests {
 
     sess.shutdown();
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn explore_graph_modes_staleness_budget_readonly_and_refresh() -> Result<(), Box<dyn std::error::Error>> {
+    use kvor_core::{AllowedRoots, CustomSpawner, TrustPolicy, WorkspaceId, path_to_file_uri, strip_windows_verbatim_prefix};
+    use kvor_graph::{EdgeKind, NodeKind, SymbolInput, now_unix_secs, save_snapshot};
+    use kvor_json::framing::{read_content_length_frame, write_content_length_frame};
+    use kvor_json::{parse_json, rpc_response_ok};
+    use kvor_lsp::{LspServerHandle, LspSpawnConfig};
+    use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    struct Tmp(PathBuf);
+    impl Tmp {
+      fn new(tag: &str) -> io::Result<Self> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+          "kv-eg-{tag}-{}-{nanos}-{}",
+          std::process::id(),
+          SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p)?;
+        Ok(Self(p))
+      }
+    }
+    impl Drop for Tmp {
+      fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    struct ChR(mpsc::Receiver<Vec<u8>>, Cursor<Vec<u8>>);
+    impl Read for ChR {
+      fn read(&mut self, o: &mut [u8]) -> io::Result<usize> {
+        if self.1.position() >= self.1.get_ref().len() as u64 {
+          let Ok(v) = self.0.recv() else { return Ok(0) };
+          self.1 = Cursor::new(v);
+        }
+        self.1.read(o)
+      }
+    }
+    struct ChW(mpsc::SyncSender<Vec<u8>>);
+    impl Write for ChW {
+      fn write(&mut self, d: &[u8]) -> io::Result<usize> {
+        if d.is_empty() { return Ok(0); }
+        self.0.send(d.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+        Ok(d.len())
+      }
+      fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let tmp = Tmp::new("main")?;
+    let ws_raw = tmp.0.join("ws");
+    let kvor_dir = tmp.0.join("kvor");
+    fs::create_dir_all(ws_raw.join("src"))?;
+    fs::create_dir_all(&kvor_dir)?;
+    fs::write(ws_raw.join("Cargo.toml"), "[package]\nname = \"eg\"\nversion = \"0.1.0\"\n")?;
+    fs::write(ws_raw.join("src/a.rs"), "pub fn entry() {}\n")?;
+    fs::write(ws_raw.join("src/b.rs"), "pub fn leaf() {}\n")?;
+    let ws = strip_windows_verbatim_prefix(&fs::canonicalize(&ws_raw)?);
+    let ws_id = WorkspaceId::from_canonical_dir(&ws);
+    let snap = snapshot_path(&kvor_dir, &ws_id);
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let sp_cnt = Arc::clone(&spawns);
+    let spawner: Arc<CustomSpawner> = Arc::new(move |tool, subroot, root| {
+      if tool != kvor_core::ToolId::RustAnalyzer {
+        return Err(KvorError::ToolNotInstalled { tool: tool.bin_name(), extension: root.to_owned() });
+      }
+      sp_cnt.fetch_add(1, Ordering::SeqCst);
+      let ((tx1, rx1), (tx2, rx2)) = (mpsc::sync_channel(64), mpsc::sync_channel(64));
+      let (mut sr, mut sw) = (BufReader::new(ChR(rx1, Cursor::new(Vec::new()))), BufWriter::new(ChW(tx2)));
+      let ws_c = subroot.to_path_buf();
+      thread::spawn(move || {
+        let (mut wb, mut rb) = (Vec::new(), Vec::new());
+        let rng = obj([("start", obj([("line", 0.into()), ("character", 0.into())])), ("end", obj([("line", 0.into()), ("character", 10.into())]))]);
+        while let Ok(Some(m)) = read_content_length_frame(&mut sr, &mut rb) {
+          let meth = m.get("method").and_then(JsonValue::as_str).unwrap_or("").to_owned();
+          let Some(id) = m.get("id").cloned() else { continue };
+          let res = match meth.as_str() {
+            "initialize" => parse_json(r#"{"capabilities":{"positionEncoding":"utf-8","documentSymbolProvider":true,"callHierarchyProvider":false,"referencesProvider":true}}"#).unwrap_or(JsonValue::Null),
+            "textDocument/documentSymbol" => {
+              let uri = m.get("params").and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(JsonValue::as_str).unwrap_or("");
+              let name = uri.rsplit('/').next().unwrap_or("sym").trim_end_matches(".rs");
+              JsonValue::Array(vec![obj([("name", name.into()), ("kind", 12.into()), ("range", rng.clone()), ("selectionRange", rng.clone())])])
+            }
+            "textDocument/references" => {
+              let _ = path_to_file_uri(&ws_c);
+              JsonValue::Array(Vec::new())
+            }
+            "shutdown" => { let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, JsonValue::Null), &mut wb); break; }
+            _ => JsonValue::Null,
+          };
+          let _ = write_content_length_frame(&mut sw, &rpc_response_ok(id, res), &mut wb);
+        }
+      });
+      Ok(LspServerHandle::from_io(LspSpawnConfig::new(tool.bin_name(), PathBuf::from("/mock"), Vec::new(), root.to_owned(), subroot.to_path_buf()), ChR(rx2, Cursor::new(Vec::new())), ChW(tx1))?)
+    });
+
+    let sess = WorkspaceSession::with_spawner(AllowedRoots::new([&ws])?, &ws, Arc::clone(&spawner), 1 << 20)?
+      .with_trust_policy(TrustPolicy::untrusted());
+
+    // 1. Invalid params rejected before touching disk or spawning LSPs
+    for bad in [
+      obj(Vec::<(&str, JsonValue)>::new()),
+      obj([("mode", "bogus".into())]),
+      obj([("mode", "ego".into())]),
+      obj([("mode", "impact".into())]),
+      obj([("mode", "ego".into()), ("symbol", "   ".into())]),
+      obj([("mode", "ego".into()), ("symbol", "a\n".into())]),
+      obj([("mode", "ego".into()), ("symbol", "a\u{202E}".into())]),
+      obj([("mode", "ego".into()), ("symbol", "x".repeat(257).into())]),
+      obj([("mode", "hotspots".into()), ("hops", 0.into())]),
+      obj([("mode", "hotspots".into()), ("hops", 4.into())]),
+      obj([("mode", "hotspots".into()), ("limit", 0.into())]),
+      obj([("mode", "hotspots".into()), ("limit", 51.into())]),
+      obj([("mode", "hotspots".into()), ("wait_ready_ms", 5001.into())]),
+      obj([("mode", "hotspots".into()), ("extra", true.into())]),
+    ] {
+      assert!(explore_graph_with_state_dir(&sess, &bad, false, Some(&kvor_dir)).is_err(), "expected invalid params for {bad:?}");
+    }
+
+    // 2. read_only rejects refresh: true with ReadOnly and zero spawns / disk writes
+    let ro_err = explore_graph_with_state_dir(&sess, &obj([("mode", "hotspots".into()), ("refresh", true.into())]), true, Some(&kvor_dir));
+    assert!(matches!(ro_err, Err(CallErr::Domain(KvorError::ReadOnly))));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    assert!(!snap.exists());
+
+    // 3. Missing snapshot with refresh: false returns graph_status: "missing" + hint, zero spawns
+    let missing = explore_graph_with_state_dir(&sess, &obj([("mode", "hotspots".into())]), false, Some(&kvor_dir))
+      .map_err(|_| "missing failed")?;
+    assert_eq!(missing.get("graph_status").and_then(JsonValue::as_str), Some("missing"));
+    assert_eq!(missing.get("cache_missing").and_then(JsonValue::as_bool), Some(true));
+    assert!(missing.get("hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("kvor graph build")));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    // 4. Untrusted refresh: true returns skipped_untrusted + hint, zero spawns, no empty snapshot written
+    let ut = explore_graph_with_state_dir(&sess, &obj([("mode", "hotspots".into()), ("refresh", true.into())]), false, Some(&kvor_dir))
+      .map_err(|_| "untrusted refresh failed")?;
+    assert_eq!(ut.get("graph_status").and_then(JsonValue::as_str), Some("missing"));
+    assert_eq!(ut.get("skipped_untrusted"), Some(&JsonValue::Array(vec!["rust-analyzer".into()])));
+    assert!(ut.get("hint").and_then(JsonValue::as_str).is_some_and(|h| h.contains("kvor trust")));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    assert!(!snap.exists());
+
+    // 5. Save snapshot + verify all 4 modes, staleness capping (10), and <= 16 KiB payload truncation
+    let mut g = CodeGraph::new();
+    let fa = g.add_file("src/a.rs", [1; 32], "rust", true)?;
+    let fb = g.add_file("src/b.rs", [2; 32], "rust", true)?;
+    let sa = g.add_symbol(fa, &SymbolInput { kind: NodeKind::Function, name: "entry".into(), container: None, start_line: 1, start_col: 1, end_line: 2, end_col: 1, lang: "rust".into() })?;
+    let sb = g.add_symbol(fb, &SymbolInput { kind: NodeKind::Function, name: "leaf".into(), container: None, start_line: 1, start_col: 1, end_line: 2, end_col: 1, lang: "rust".into() })?;
+    g.add_edge(sa, sb, EdgeKind::Calls { site_count: 2 }, fa)?;
+    for i in 0..50u32 {
+      let long_name = format!("sym_{i:02}_{}", "z".repeat(420));
+      g.add_symbol(fa, &SymbolInput { kind: NodeKind::Function, name: long_name, container: Some("Mod".into()), start_line: 10 + i, start_col: 1, end_line: 10 + i, end_col: 50, lang: "rust".into() })?;
+    }
+    save_snapshot(&snap, &ws_id, &mut g, now_unix_secs())?;
+    for i in 0..12u32 {
+      fs::write(ws.join(format!("src/extra_{i:02}.rs")), "pub fn x() {}\n")?;
+    }
+
+    let hs = explore_graph_with_state_dir(&sess, &obj([("mode", "hotspots".into()), ("limit", 50.into())]), false, Some(&kvor_dir))
+      .map_err(|_| "hotspots failed")?;
+    let hs_bytes = to_json_string(&hs);
+    assert!(hs_bytes.len() <= MAX_DIAG_PAYLOAD_BYTES, "hotspots exceeded 16KiB: {}", hs_bytes.len());
+    assert_eq!(hs.get("graph_status").and_then(JsonValue::as_str), Some("stale"));
+    assert_eq!(hs.get("truncated").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(hs.get("stale_file_count").and_then(JsonValue::as_u64), Some(15));
+    assert_eq!(hs.get("stale_files").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(10));
+
+    let cp = explore_graph_with_state_dir(&sess, &obj([("mode", "file_coupling".into())]), false, Some(&kvor_dir))
+      .map_err(|_| "coupling failed")?;
+    assert_eq!(cp.get("coupling").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(1));
+
+    let eg = explore_graph_with_state_dir(&sess, &obj([("mode", "ego".into()), ("symbol", "entry".into()), ("hops", 1.into())]), false, Some(&kvor_dir))
+      .map_err(|_| "ego failed")?;
+    assert_eq!(eg.get("nodes").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(2));
+    assert_eq!(eg.get("edges").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(1));
+
+    let im = explore_graph_with_state_dir(&sess, &obj([("mode", "impact".into()), ("symbol", "leaf".into()), ("hops", 2.into())]), false, Some(&kvor_dir))
+      .map_err(|_| "impact failed")?;
+    assert_eq!(im.get("impacted").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(1));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    sess.shutdown();
+
+    // 6. Trusted bounded refresh: true refreshes <= 10 dirty files and persists snapshot
+    let t_tmp = Tmp::new("refresh")?;
+    let tws_raw = t_tmp.0.join("repo");
+    let tkvor = t_tmp.0.join("kvor");
+    fs::create_dir_all(tws_raw.join("src"))?;
+    fs::write(tws_raw.join("Cargo.toml"), "[package]\nname = \"rf\"\nversion = \"0.1.0\"\n")?;
+    for i in 0..12u32 {
+      fs::write(tws_raw.join(format!("src/f{i:02}.rs")), format!("pub fn f{i:02}() {{}}\n"))?;
+    }
+    let tws = strip_windows_verbatim_prefix(&fs::canonicalize(&tws_raw)?);
+    let tsess = WorkspaceSession::with_spawner(AllowedRoots::new([&tws])?, &tws, Arc::clone(&spawner), 1 << 20)?
+      .with_trust_policy(TrustPolicy::for_cli_root(&tws)?);
+    let rf = explore_graph_with_state_dir(&tsess, &obj([("mode", "hotspots".into()), ("refresh", true.into()), ("wait_ready_ms", 2000.into())]), false, Some(&tkvor))
+      .map_err(|_| "refresh failed")?;
+    assert_eq!(rf.get("refreshed").and_then(JsonValue::as_bool), Some(true));
+    assert!(rf.get("added_files").and_then(JsonValue::as_u64).is_some_and(|n| (1..=10).contains(&n)));
+    assert_eq!(rf.get("added_files"), rf.get("hydrated_files"));
+    assert_eq!(rf.get("refresh_capped").and_then(JsonValue::as_bool), Some(true));
+    assert!(rf.get("stale_file_count").and_then(JsonValue::as_u64).is_some_and(|n| n >= 3));
+    assert!(snapshot_path(&tkvor, &WorkspaceId::from_canonical_dir(&tws)).exists());
+    tsess.shutdown();
     Ok(())
   }
 }

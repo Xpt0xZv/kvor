@@ -25,7 +25,7 @@ pub const MAX_BUCKETS_PER_WORKSPACE: usize = 128;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_READ_DIR_ENTRIES: usize = 4096;
 
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 9] = [
   "set_workspace",
   "get_diagnostics",
   "apply_safe_fixes",
@@ -33,6 +33,7 @@ const TOOLS: [&str; 8] = [
   "validate_edit",
   "file_outline",
   "find_symbol",
+  "explore_graph",
   "invalid_call",
 ];
 pub const LSPS: [&str; 13] = [
